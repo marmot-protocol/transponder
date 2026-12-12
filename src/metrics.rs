@@ -160,6 +160,9 @@ pub struct Metrics {
     /// Number of currently connected relays.
     pub relays_connected: IntGaugeVec,
 
+    /// Number of relays with a live gift-wrap subscription (EOSE received).
+    pub relay_live_subscriptions: IntGauge,
+
     /// Total number of configured relays.
     pub relays_configured: IntGaugeVec,
 
@@ -586,6 +589,12 @@ impl Metrics {
         )?;
         registry.register(Box::new(relays_connected.clone()))?;
 
+        let relay_live_subscriptions = IntGauge::new(
+            "transponder_relay_live_subscriptions",
+            "Number of relays with a live gift-wrap subscription delivering triggers",
+        )?;
+        registry.register(Box::new(relay_live_subscriptions.clone()))?;
+
         let relays_configured = IntGaugeVec::new(
             Opts::new(
                 "transponder_relays_configured",
@@ -685,6 +694,7 @@ impl Metrics {
             push_response_status_total,
             auth_token_refreshes_total,
             relays_connected,
+            relay_live_subscriptions,
             relays_configured,
             relay_notifications_lagged_total,
             relay_notifications_dropped_total,
@@ -1138,6 +1148,14 @@ impl Metrics {
         self.relays_connected
             .with_label_values(&[relay_type])
             .set(count as i64);
+    }
+
+    /// Update the number of relays with a live gift-wrap subscription.
+    pub fn set_relay_live_subscriptions(&self, count: usize) {
+        if !self.enabled {
+            return;
+        }
+        self.relay_live_subscriptions.set(count as i64);
     }
 
     /// Record a lagged relay notification event.

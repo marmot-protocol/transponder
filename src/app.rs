@@ -59,31 +59,37 @@ const TOR_FEATURE_ENABLED: bool = false;
 /// interval behind real connection changes for typical orchestrator probe
 /// periods (10s+) while enumerating the relay pool rarely.
 const RELAY_STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-/// Grace period before rebuilding a live gift-wrap subscription that a relay closed
-/// with `auth-required`, so the client's NIP-42 response can land first. A rebuild
-/// that still races authentication is closed again and retried after a doubled
-/// delay, up to [`AUTH_REQUIRED_RESUBSCRIBE_MAX_DELAY`].
-const AUTH_REQUIRED_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(2);
-/// Upper bound on the retry delay for a relay that keeps rejecting the live
-/// subscription with `auth-required`, e.g. because NIP-42 never succeeds.
-const AUTH_REQUIRED_RESUBSCRIBE_MAX_DELAY: Duration = Duration::from_secs(60);
+/// Grace period before rebuilding a live gift-wrap subscription that a relay
+/// closed. For `auth-required` this lets the client's NIP-42 response land
+/// first; for `rate-limited` and similar reasons it avoids hammering the relay.
+/// A rebuild that is closed again is retried after a doubled delay, up to
+/// [`CLOSED_RESUBSCRIBE_MAX_DELAY`].
+const CLOSED_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(2);
+/// Upper bound on the retry delay for a relay that keeps closing the live
+/// subscription, e.g. because NIP-42 never succeeds or reads stay restricted.
+const CLOSED_RESUBSCRIBE_MAX_DELAY: Duration = Duration::from_secs(60);
 
-/// Consecutive `auth-required` closes from one relay and the subscription
-/// whose delayed retry is pending.
-struct AuthRequiredRetry {
+/// First retry delay after a kind 10050 inbox relay list reached no relay.
+const INBOX_RELAY_PUBLISH_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Upper bound on the kind 10050 publication retry delay.
+const INBOX_RELAY_PUBLISH_RETRY_MAX_DELAY: Duration = Duration::from_secs(30 * 60);
+
+/// Consecutive closes from one relay and the subscription whose delayed retry
+/// is pending.
+struct ClosedRetry {
     attempts: u32,
     subscription_id: SubscriptionId,
 }
 
-/// Record an `auth-required` close of a relay's current live subscription and
-/// return its 1-based attempt number, or `None` when a retry for this exact
+/// Record a close of a relay's current live subscription and return its
+/// 1-based attempt number, or `None` when a retry for this exact
 /// subscription is already pending.
 ///
 /// Relays may repeat CLOSED for one REQ, and the pool forwards every copy.
 /// Only distinct rejected subscriptions advance the backoff or schedule a
 /// retry, so duplicates cannot pile up sleeping tasks.
-fn record_auth_required_close(
-    retries: &mut BTreeMap<RelayUrl, AuthRequiredRetry>,
+fn record_subscription_close(
+    retries: &mut BTreeMap<RelayUrl, ClosedRetry>,
     relay_url: &RelayUrl,
     subscription_id: &SubscriptionId,
 ) -> Option<u32> {
@@ -97,7 +103,7 @@ fn record_auth_required_close(
         None => {
             retries.insert(
                 relay_url.clone(),
-                AuthRequiredRetry {
+                ClosedRetry {
                     attempts: 1,
                     subscription_id: subscription_id.clone(),
                 },
@@ -107,12 +113,26 @@ fn record_auth_required_close(
     }
 }
 
-/// Delay before re-subscribing after the `attempt`-th consecutive
-/// `auth-required` close from one relay (1-based).
-fn auth_required_resubscribe_delay(attempt: u32) -> Duration {
-    AUTH_REQUIRED_RESUBSCRIBE_DELAY
+/// Delay before re-subscribing after the `attempt`-th consecutive close from
+/// one relay (1-based).
+fn closed_resubscribe_delay(attempt: u32) -> Duration {
+    CLOSED_RESUBSCRIBE_DELAY
         .saturating_mul(2u32.saturating_pow(attempt.saturating_sub(1)))
-        .min(AUTH_REQUIRED_RESUBSCRIBE_MAX_DELAY)
+        .min(CLOSED_RESUBSCRIBE_MAX_DELAY)
+}
+
+/// The NIP-01 machine-readable prefix of a relay's CLOSED message (e.g.
+/// `rate-limited`), for logs. The relay's free-form text is not logged.
+fn closed_reason_prefix(message: &str) -> &str {
+    let prefix = message.split(':').next().unwrap_or_default().trim();
+    if !prefix.is_empty()
+        && prefix.len() <= 32
+        && prefix.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    {
+        prefix
+    } else {
+        "unknown"
+    }
 }
 
 fn validate_startup_config(
@@ -294,9 +314,9 @@ async fn run_event_loop(
     gift_wrap_subscriptions: LiveGiftWrapSubscriptions,
     metrics: Metrics,
 ) -> EventLoopExit {
-    // Consecutive `auth-required` closes per relay, cleared once the relay
-    // delivers EOSE. Keyed only by relays with a current live subscription.
-    let mut auth_required_retries: BTreeMap<RelayUrl, AuthRequiredRetry> = BTreeMap::new();
+    // Consecutive closes of the current subscription per relay, cleared once
+    // the relay delivers EOSE. Keyed only by relays with a current live subscription.
+    let mut closed_retries: BTreeMap<RelayUrl, ClosedRetry> = BTreeMap::new();
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -313,41 +333,44 @@ async fn run_event_loop(
                                         .mark_eose(&relay_url, subscription_id.as_ref())
                                         .await
                                     {
-                                        auth_required_retries.remove(&relay_url);
+                                        closed_retries.remove(&relay_url);
                                     }
                                     continue;
                                 }
-                                // A relay that gates kind 1059 behind NIP-42 (e.g. wok with
-                                // restricted_read_kinds) CLOSEs the raw live REQ with
-                                // "auth-required" before the client has answered AUTH; the
-                                // pool only re-sends subscriptions it tracks, so without this
-                                // the server never receives a trigger on such a relay. Only
-                                // the closing relay is rebuilt; other relays stay live.
+                                // A relay can CLOSE the raw live REQ while the socket stays
+                                // connected: "auth-required" before the client has answered
+                                // NIP-42 (e.g. wok with restricted_read_kinds), or
+                                // "rate-limited", "error", and so on. The pool only re-sends
+                                // subscriptions it tracks, so without this the server never
+                                // receives another trigger on that relay. Only the closing
+                                // relay is rebuilt; other relays stay live.
                                 RelayMessage::Closed { subscription_id, message } => {
-                                    if !message.starts_with("auth-required")
-                                        || !gift_wrap_subscriptions
-                                            .is_current(&relay_url, subscription_id.as_ref())
-                                            .await
+                                    if !gift_wrap_subscriptions
+                                        .is_current(&relay_url, subscription_id.as_ref())
+                                        .await
                                     {
                                         continue;
                                     }
-                                    if let Some(attempt) = record_auth_required_close(
-                                        &mut auth_required_retries,
+                                    if let Some(attempt) = record_subscription_close(
+                                        &mut closed_retries,
                                         &relay_url,
                                         subscription_id.as_ref(),
                                     ) {
-                                        let delay = auth_required_resubscribe_delay(attempt);
+                                        let delay = closed_resubscribe_delay(attempt);
+                                        let reason = closed_reason_prefix(&message);
                                         if attempt == 1 {
                                             warn!(
                                                 relay = %relay_url,
-                                                "Live gift-wrap subscription closed (auth-required); re-subscribing after NIP-42"
+                                                reason,
+                                                "Live gift-wrap subscription closed by relay; re-subscribing"
                                             );
                                         } else {
                                             debug!(
                                                 relay = %relay_url,
+                                                reason,
                                                 attempt,
                                                 delay_secs = delay.as_secs(),
-                                                "Live gift-wrap subscription closed (auth-required) again; retrying"
+                                                "Live gift-wrap subscription closed by relay again; retrying"
                                             );
                                         }
                                         let subscriptions = gift_wrap_subscriptions.clone();
@@ -495,17 +518,55 @@ async fn run_relay_status_refresher(
     }
 }
 
-async fn finish_relay_startup(relay_client: Arc<RelayClient>, public_key: PublicKey) -> Result<()> {
+async fn finish_relay_startup(
+    relay_client: Arc<RelayClient>,
+    public_key: PublicKey,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
     relay_client
         .subscribe(public_key)
         .await
         .context("Failed to subscribe to events")?;
 
-    if let Err(e) = relay_client.publish_inbox_relays().await {
-        warn!(error = %e, "Failed to publish inbox relay list");
-    }
+    std::mem::drop(tokio::spawn(publish_inbox_relays_with_retry(
+        relay_client,
+        shutdown,
+        INBOX_RELAY_PUBLISH_RETRY_DELAY,
+    )));
 
     Ok(())
+}
+
+/// Advertise the kind 10050 inbox relay list, retrying with capped backoff
+/// until a relay accepts it or shutdown begins.
+///
+/// Clients without a relay hint route triggers by this list, so a list that
+/// no relay accepted at startup must not wait for the next restart. Only the
+/// first failure is reported at `ERROR` (and so to GlitchTip).
+async fn publish_inbox_relays_with_retry(
+    relay_client: Arc<RelayClient>,
+    mut shutdown: watch::Receiver<bool>,
+    initial_delay: Duration,
+) {
+    let mut delay = initial_delay;
+    for attempt in 1u32.. {
+        match relay_client.publish_inbox_relays().await {
+            Ok(()) => return,
+            Err(error) if attempt == 1 => {
+                error!(error = %error, "Failed to publish inbox relay list; retrying");
+            }
+            Err(error) => {
+                warn!(error = %error, attempt, "Failed to publish inbox relay list; retrying");
+            }
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        delay = delay
+            .saturating_mul(2)
+            .min(INBOX_RELAY_PUBLISH_RETRY_MAX_DELAY);
+    }
 }
 
 /// Tear down the pipeline in dependency order, producers before consumers.
@@ -807,7 +868,11 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
     // the event loop and health server are already running, so use the normal
     // staged teardown to drain any work admitted while startup was completing.
     match run_startup_or_shutdown(
-        finish_relay_startup(relay_client.clone(), keys.public_key()),
+        finish_relay_startup(
+            relay_client.clone(),
+            keys.public_key(),
+            shutdown.subscribe(),
+        ),
         shutdown.wait_for_signal_or_trigger(),
     )
     .await
@@ -1899,42 +1964,39 @@ mod tests {
     }
 
     #[test]
-    fn auth_required_resubscribe_delay_doubles_up_to_cap() {
-        assert_eq!(auth_required_resubscribe_delay(1), Duration::from_secs(2));
-        assert_eq!(auth_required_resubscribe_delay(2), Duration::from_secs(4));
-        assert_eq!(auth_required_resubscribe_delay(5), Duration::from_secs(32));
+    fn closed_resubscribe_delay_doubles_up_to_cap() {
+        assert_eq!(closed_resubscribe_delay(1), Duration::from_secs(2));
+        assert_eq!(closed_resubscribe_delay(2), Duration::from_secs(4));
+        assert_eq!(closed_resubscribe_delay(5), Duration::from_secs(32));
+        assert_eq!(closed_resubscribe_delay(6), CLOSED_RESUBSCRIBE_MAX_DELAY);
         assert_eq!(
-            auth_required_resubscribe_delay(6),
-            AUTH_REQUIRED_RESUBSCRIBE_MAX_DELAY
-        );
-        assert_eq!(
-            auth_required_resubscribe_delay(u32::MAX),
-            AUTH_REQUIRED_RESUBSCRIBE_MAX_DELAY
+            closed_resubscribe_delay(u32::MAX),
+            CLOSED_RESUBSCRIBE_MAX_DELAY
         );
     }
 
     #[test]
-    fn record_auth_required_close_counts_distinct_subscriptions_only() {
+    fn record_subscription_close_counts_distinct_subscriptions_only() {
         let mut retries = BTreeMap::new();
         let relay_url = test_relay_url();
         let first = SubscriptionId::new("first");
         let second = SubscriptionId::new("second");
 
         assert_eq!(
-            record_auth_required_close(&mut retries, &relay_url, &first),
+            record_subscription_close(&mut retries, &relay_url, &first),
             Some(1)
         );
         assert_eq!(
-            record_auth_required_close(&mut retries, &relay_url, &first),
+            record_subscription_close(&mut retries, &relay_url, &first),
             None,
             "a duplicate close must not schedule another retry"
         );
         assert_eq!(
-            record_auth_required_close(&mut retries, &relay_url, &second),
+            record_subscription_close(&mut retries, &relay_url, &second),
             Some(2)
         );
         assert_eq!(
-            record_auth_required_close(&mut retries, &relay_url, &second),
+            record_subscription_close(&mut retries, &relay_url, &second),
             None
         );
     }
@@ -1958,7 +2020,7 @@ mod tests {
                 .unwrap();
         }
         tokio::time::timeout(
-            AUTH_REQUIRED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
+            CLOSED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
             subscriptions.wait_for_rebuild_request(),
         )
         .await
@@ -1972,7 +2034,7 @@ mod tests {
             .send(closed_notification(second, "auth-required: no"))
             .unwrap();
         tokio::time::timeout(
-            auth_required_resubscribe_delay(2) + Duration::from_millis(100),
+            closed_resubscribe_delay(2) + Duration::from_millis(100),
             subscriptions.wait_for_rebuild_request(),
         )
         .await
@@ -2007,7 +2069,7 @@ mod tests {
             ))
             .unwrap();
         tokio::time::timeout(
-            AUTH_REQUIRED_RESUBSCRIBE_DELAY + Duration::from_secs(1),
+            CLOSED_RESUBSCRIBE_DELAY + Duration::from_secs(1),
             subscriptions.wait_for_rebuild_request(),
         )
         .await
@@ -2059,7 +2121,7 @@ mod tests {
 
         assert!(
             tokio::time::timeout(
-                AUTH_REQUIRED_RESUBSCRIBE_DELAY * 3,
+                CLOSED_RESUBSCRIBE_DELAY * 3,
                 subscriptions.wait_for_rebuild_request(),
             )
             .await
@@ -2097,7 +2159,7 @@ mod tests {
 
         close_with_auth_required(1).await;
         tokio::time::timeout(
-            AUTH_REQUIRED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
+            CLOSED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
             subscriptions.wait_for_rebuild_request(),
         )
         .await
@@ -2106,7 +2168,7 @@ mod tests {
         close_with_auth_required(2).await;
         assert!(
             tokio::time::timeout(
-                AUTH_REQUIRED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
+                CLOSED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
                 subscriptions.wait_for_rebuild_request(),
             )
             .await
@@ -2114,7 +2176,7 @@ mod tests {
             "a repeated close must wait longer than the base delay"
         );
         tokio::time::timeout(
-            AUTH_REQUIRED_RESUBSCRIBE_DELAY,
+            CLOSED_RESUBSCRIBE_DELAY,
             subscriptions.wait_for_rebuild_request(),
         )
         .await
@@ -2136,13 +2198,173 @@ mod tests {
             .send(closed_notification(id, "auth-required: session expired"))
             .unwrap();
         tokio::time::timeout(
-            AUTH_REQUIRED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
+            CLOSED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
             subscriptions.wait_for_rebuild_request(),
         )
         .await
         .expect("EOSE must reset the backoff");
 
         shut_down_test_event_loop(shutdown_tx, loop_handle).await;
+    }
+
+    #[tokio::test]
+    async fn inbox_relay_publication_is_retried_until_shutdown() {
+        // A kind 10050 list that no relay accepted at startup must be retried,
+        // or clients that route by it keep using a stale inbox until restart.
+        use crate::test_metrics::counter_value;
+        use nostr_sdk::local_relay::MockRelay;
+
+        let mock = MockRelay::run().await.unwrap();
+        let relay_url = mock.url().await;
+        let metrics = Metrics::new().unwrap();
+        let relay_client = Arc::new(
+            RelayClient::with_metrics(
+                Keys::generate(),
+                crate::config::RelayConfig {
+                    clearnet: vec![relay_url.to_string()],
+                    allow_unencrypted_clearnet_relays: true,
+                    connection_timeout_secs: 1,
+                    ..test_relay_client_config()
+                },
+                metrics.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        relay_client.connect().await.unwrap();
+        mock.shutdown();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let failures = || {
+            counter_value(
+                &metrics,
+                "transponder_inbox_relay_publish_failed_total",
+                &[],
+            )
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = tokio::spawn(publish_inbox_relays_with_retry(
+            relay_client.clone(),
+            shutdown_rx,
+            Duration::from_millis(10),
+        ));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while failures() < 2.0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a failed publication must be retried");
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("the retry loop must stop on shutdown")
+            .unwrap();
+        relay_client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_startup_subscribes_and_advertises_the_inbox_list_once() {
+        // Startup subscribes, then advertises the kind 10050 list in the
+        // background; the retry loop ends as soon as a relay accepts it,
+        // without waiting for shutdown.
+        use nostr_sdk::local_relay::MockRelay;
+
+        let mock = MockRelay::run().await.unwrap();
+        let relay_url = mock.url().await;
+        let keys = Keys::generate();
+        let relay_client = Arc::new(
+            RelayClient::new(
+                keys.clone(),
+                crate::config::RelayConfig {
+                    clearnet: vec![relay_url.to_string()],
+                    allow_unencrypted_clearnet_relays: true,
+                    ..test_relay_client_config()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        relay_client.connect().await.unwrap();
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        finish_relay_startup(relay_client.clone(), keys.public_key(), shutdown_rx.clone())
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            publish_inbox_relays_with_retry(
+                relay_client.clone(),
+                shutdown_rx,
+                Duration::from_secs(3600),
+            ),
+        )
+        .await
+        .expect("an accepted publication must end the retry loop");
+
+        let observer = nostr_sdk::prelude::Client::default();
+        observer.add_relay(&relay_url).await.unwrap();
+        observer.connect().await;
+        let lists = observer
+            .fetch_events(
+                Filter::new()
+                    .kind(Kind::Custom(10050))
+                    .author(keys.public_key()),
+            )
+            .timeout(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!lists.is_empty(), "the inbox relay list must be published");
+
+        observer.disconnect().await;
+        relay_client.disconnect().await.unwrap();
+    }
+
+    #[test]
+    fn closed_reason_prefix_reports_only_machine_readable_prefixes() {
+        assert_eq!(
+            closed_reason_prefix("rate-limited: slow down"),
+            "rate-limited"
+        );
+        assert_eq!(closed_reason_prefix("Rate Limited: slow down"), "unknown");
+        assert_eq!(closed_reason_prefix(""), "unknown");
+        assert_eq!(closed_reason_prefix(&"a".repeat(33)), "unknown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_event_loop_rebuilds_after_any_close_of_the_current_subscription() {
+        // A relay may CLOSE a live REQ for reasons other than auth (rate
+        // limiting, overload, a restart of its subscription layer) while the
+        // socket stays connected. Nothing else re-sends the raw REQ, so
+        // without a rebuild that relay never delivers another trigger.
+        for reason in [
+            "rate-limited: slow down",
+            "error: shutting down",
+            "restricted: no",
+        ] {
+            let (notification_tx, notifications) = broadcast::channel(4);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let subscriptions = test_live_subscriptions().await;
+            let loop_handle = spawn_test_event_loop(notifications, shutdown_rx, &subscriptions);
+
+            notification_tx
+                .send(closed_notification(test_subscription_id(), reason))
+                .unwrap();
+            tokio::time::timeout(
+                CLOSED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
+                subscriptions.wait_for_rebuild_request(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("a `{reason}` close must request a rebuild"));
+            assert!(
+                !subscriptions
+                    .is_live(&test_relay_url(), &test_subscription_id())
+                    .await
+            );
+
+            shut_down_test_event_loop(shutdown_tx, loop_handle).await;
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2164,22 +2386,16 @@ mod tests {
             Metrics::disabled(),
         ));
 
-        // another subscription's auth-required close, and our own close for another reason
+        // a close of a subscription that is not the relay's current one
         notification_tx
             .send(closed_notification(
                 SubscriptionId::new("other"),
                 "auth-required: no",
             ))
             .unwrap();
-        notification_tx
-            .send(closed_notification(
-                test_subscription_id(),
-                "error: shutting down",
-            ))
-            .unwrap();
         assert!(
             tokio::time::timeout(
-                AUTH_REQUIRED_RESUBSCRIBE_DELAY * 3,
+                CLOSED_RESUBSCRIBE_DELAY * 3,
                 subscriptions.wait_for_rebuild_request(),
             )
             .await

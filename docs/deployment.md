@@ -239,7 +239,7 @@ curl http://127.0.0.1:<HEALTH_PORT>/metrics
 
 For Docker, `TRANSPONDER_PUBLISHED_PORT` defaults to `8080` if unset. For native deployments, use the port from `health.bind_address`; the production example defaults to `127.0.0.1:8080`.
 
-`/ready` should return HTTP 200 only when at least one relay is connected and at least one push provider is configured.
+`/ready` should return HTTP 200 only when at least one relay is connected with a live gift-wrap subscription and at least one push provider is configured and delivering.
 
 ## Upgrade Procedure
 

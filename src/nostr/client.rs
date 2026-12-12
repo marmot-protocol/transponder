@@ -118,10 +118,18 @@ impl LiveGiftWrapSubscriptions {
             .get(relay_url)
             .is_some_and(|subscription| subscription.id == *id)
         {
-            if let Some(previous) = previous {
-                subscriptions.insert(relay_url.clone(), previous);
-            } else {
-                subscriptions.remove(relay_url);
+            match previous {
+                Some(previous) => {
+                    subscriptions.insert(relay_url.clone(), previous);
+                }
+                // A failed first install must stay visible as invalidated:
+                // removing it would leave the monitor's retry timer nothing
+                // to retry, so a connected relay would stay deaf.
+                None => {
+                    if let Some(subscription) = subscriptions.get_mut(relay_url) {
+                        subscription.state = LiveGiftWrapSubscriptionState::Invalidated;
+                    }
+                }
             }
         }
     }
@@ -143,6 +151,17 @@ impl LiveGiftWrapSubscriptions {
     /// subscriptions.
     pub(crate) async fn wait_for_rebuild_request(&self) {
         self.rebuild.notified().await;
+    }
+
+    /// Number of relays whose current subscription has passed its EOSE
+    /// boundary, i.e. relays that can deliver triggers now.
+    async fn live_count(&self) -> usize {
+        self.subscriptions
+            .read()
+            .await
+            .values()
+            .filter(|subscription| subscription.state == LiveGiftWrapSubscriptionState::Live)
+            .count()
     }
 
     /// Return whether any relay still waits for a replacement subscription.
@@ -450,7 +469,12 @@ async fn run_live_subscription_monitor(
 ) {
     let rebuild_request = subscriptions.wait_for_rebuild_request();
     tokio::pin!(rebuild_request);
-    let mut install_retry_at: Option<tokio::time::Instant> = None;
+    // Arm the retry at start too: a relay whose install failed during the
+    // initial pass is already invalidated, and nothing else may wake us.
+    let mut install_retry_at = subscriptions
+        .has_invalidated()
+        .await
+        .then(|| tokio::time::Instant::now() + LIVE_SUBSCRIPTION_INSTALL_RETRY_DELAY);
 
     loop {
         tokio::select! {
@@ -571,6 +595,9 @@ pub struct RelayStatus {
     pub clearnet_connected: usize,
     /// Number of connected Tor relays.
     pub tor_connected: usize,
+    /// Number of relays with a live gift-wrap subscription (EOSE received),
+    /// i.e. relays that are actually delivering triggers.
+    pub live_subscriptions: usize,
     /// Total number of configured relays.
     pub total_configured: usize,
 }
@@ -696,6 +723,7 @@ impl RelayClient {
                 clearnet_connected: 0,
                 tor_connected: 0,
                 total_configured: total,
+                live_subscriptions: 0,
             })),
             origins: Mutex::new(BTreeMap::new()),
             gift_wrap_subscriptions: LiveGiftWrapSubscriptions::default(),
@@ -890,10 +918,14 @@ impl RelayClient {
 
         self.metrics.set_relays_connected("clearnet", clearnet);
         self.metrics.set_relays_connected("onion", tor);
+        let live_subscriptions = self.gift_wrap_subscriptions.live_count().await;
+        self.metrics
+            .set_relay_live_subscriptions(live_subscriptions);
 
         let mut status = self.status.write().await;
         status.clearnet_connected = clearnet;
         status.tor_connected = tor;
+        status.live_subscriptions = live_subscriptions;
     }
 
     /// Get the current relay connection status.
@@ -911,6 +943,15 @@ impl RelayClient {
     pub async fn is_connected(&self) -> bool {
         let status = self.get_status().await;
         status.clearnet_connected + status.tor_connected > 0
+    }
+
+    /// Check if at least one relay has a live gift-wrap subscription.
+    ///
+    /// A connected socket alone does not deliver triggers: a relay can CLOSE
+    /// the REQ or withhold EOSE while staying connected. Pure read of the
+    /// cached status snapshot (see [`Self::get_status`]).
+    pub async fn is_receiving(&self) -> bool {
+        self.get_status().await.live_subscriptions > 0
     }
 
     /// Disconnect from all relays.
@@ -957,12 +998,11 @@ impl RelayClient {
 
     /// Publish a kind 10050 event to advertise inbox relays.
     ///
-    /// Publication is best-effort and non-fatal: a failure to reach any relay
-    /// (either an outright send error or a send whose `success` set is empty) is
-    /// logged and signaled via the `transponder_inbox_relay_publish_failed_total`
-    /// metric, but this method still returns `Ok(())`. Callers therefore must not
-    /// treat `Ok(())` as proof that the inbox relay list was advertised; rely on
-    /// the metric/logs for that signal.
+    /// Returns `Ok(())` when a relay accepted the list, the published list is
+    /// already current, or no relays are configured. A failure to reach any
+    /// relay (an outright send error or a send whose `success` set is empty)
+    /// increments `transponder_inbox_relay_publish_failed_total` and returns
+    /// `Err` without logging, so the caller decides how to log and retry.
     pub async fn publish_inbox_relays(&self) -> Result<()> {
         let relay_urls = self.configured_inbox_relays();
 
@@ -989,21 +1029,22 @@ impl RelayClient {
             Ok(output) if !output.success.is_empty() => {
                 debug!(event_id = %output.id(), "Published kind 10050 inbox relay list");
                 info!("Published kind 10050 inbox relay list");
+                Ok(())
             }
             Ok(output) => {
-                error!(
-                    relays_failed = output.failed.len(),
-                    "Failed to publish kind 10050 event to any relay"
-                );
                 self.record_inbox_relay_publish_failed();
+                Err(Error::Nostr(format!(
+                    "kind 10050 event reached no relay ({} failed)",
+                    output.failed.len()
+                )))
             }
             Err(e) => {
-                error!(error = %e, "Failed to publish kind 10050 event");
                 self.record_inbox_relay_publish_failed();
+                Err(Error::Nostr(format!(
+                    "Failed to publish kind 10050 event: {e}"
+                )))
             }
         }
-
-        Ok(())
     }
 
     fn record_inbox_relay_publish_failed(&self) {
@@ -1343,6 +1384,7 @@ mod tests {
                     clearnet_connected: 0,
                     tor_connected: 1,
                     total_configured: 2,
+                    live_subscriptions: 0,
                 },
                 (true, false),
             ),
@@ -1351,6 +1393,7 @@ mod tests {
                     clearnet_connected: 1,
                     tor_connected: 0,
                     total_configured: 2,
+                    live_subscriptions: 0,
                 },
                 (false, true),
             ),
@@ -1359,6 +1402,7 @@ mod tests {
                     clearnet_connected: 1,
                     tor_connected: 1,
                     total_configured: 2,
+                    live_subscriptions: 0,
                 },
                 (false, false),
             ),
@@ -1383,11 +1427,13 @@ mod tests {
             clearnet_connected: 1,
             tor_connected: 0,
             total_configured: 2,
+            live_subscriptions: 0,
         };
         let all_classes = RelayStatus {
             clearnet_connected: 1,
             tor_connected: 1,
             total_configured: 2,
+            live_subscriptions: 0,
         };
 
         assert!(
@@ -2183,7 +2229,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_live_subscription_send_invalidates_pending_state() {
+    async fn failed_first_live_subscription_send_leaves_relay_marked_for_retry() {
         let client = Client::default();
         let relay_url = RelayUrl::parse("wss://relay.example.com").unwrap();
         client.add_relay(&relay_url).await.unwrap();
@@ -2192,7 +2238,7 @@ mod tests {
         let error = install_live_gift_wrap_subscription(
             &client,
             &subscriptions,
-            relay_url,
+            relay_url.clone(),
             Keys::generate().public_key(),
         )
         .await
@@ -2203,7 +2249,14 @@ mod tests {
                 .to_string()
                 .contains("Failed to send live subscription")
         );
-        assert!(subscriptions.subscriptions.read().await.is_empty());
+        // Removing the entry would leave nothing for the monitor's retry timer
+        // to find, so a connected relay whose first REQ failed stayed deaf.
+        assert!(subscriptions.has_invalidated().await);
+        assert!(
+            !subscriptions
+                .is_live(&relay_url, &SubscriptionId::new("any"))
+                .await
+        );
     }
 
     #[tokio::test]
@@ -2476,9 +2529,10 @@ mod tests {
     async fn live_subscription_monitor_retries_relays_left_invalidated() {
         use nostr_sdk::local_relay::MockRelay;
 
-        // A replacement REQ that fails to send restores the invalidated entry.
-        // No CLOSED or rebuild request follows, so the monitor must retry on its
-        // own or the relay stays connected but deaf.
+        // A failed install (a first REQ at startup, or a replacement) leaves an
+        // invalidated entry. No CLOSED, rebuild request, or status change
+        // follows, so the monitor must retry on its own from the moment it
+        // starts, or the relay stays connected but deaf.
         let mock = MockRelay::run().await.unwrap();
         let relay_url = mock.url().await;
         let client = Client::default();
@@ -2493,7 +2547,7 @@ mod tests {
             .await;
         subscriptions.invalidate_all_for_rebuild().await;
 
-        let (monitor_sender, monitor_notifications) = broadcast::channel(8);
+        let (_monitor_sender, monitor_notifications) = broadcast::channel(8);
         let mut relay_notifications = client.notification_receiver();
         let monitor_handle = tokio::spawn(run_live_subscription_monitor(
             monitor_notifications,
@@ -2501,14 +2555,6 @@ mod tests {
             subscriptions.clone(),
             Keys::generate().public_key(),
         ));
-
-        // Any monitor wakeup that leaves an invalidated entry arms the retry.
-        monitor_sender
-            .send(MonitorNotification::StatusChanged {
-                relay_url: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
-                status: NostrRelayStatus::Disconnected,
-            })
-            .unwrap();
 
         let replacement_id = receive_eose(
             &mut relay_notifications,
@@ -2752,9 +2798,9 @@ mod tests {
         mock.shutdown();
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        // Publication is best-effort, so the call still returns Ok(()).
+        // The failure is reported so the caller can retry the advertisement.
         let result = client.publish_inbox_relays().await;
-        assert!(result.is_ok());
+        assert!(result.is_err());
 
         assert_eq!(
             counter_value(
@@ -2858,10 +2904,10 @@ mod tests {
 
         let client = RelayClient::new(keys, config).await.unwrap();
 
-        // Should attempt to publish (will fail since no real connection, but tests the path)
+        // The onion relay is unreachable, so the advertisement reaches no relay
+        // and is reported as a failure the caller retries.
         let result = client.publish_inbox_relays().await;
-        // The function always returns Ok, even if publishing fails
-        assert!(result.is_ok());
+        assert!(result.is_err());
     }
 
     #[cfg(not(feature = "tor"))]
