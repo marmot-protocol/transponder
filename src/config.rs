@@ -516,7 +516,8 @@ pub struct FcmConfig {
     #[serde(default)]
     pub service_account_path: String,
 
-    /// FCM project ID.
+    /// FCM project ID override. Defaults to the service account's
+    /// `project_id` when empty.
     #[serde(default)]
     pub project_id: String,
 }
@@ -1455,25 +1456,14 @@ impl ApnsConfig {
 
 impl FcmConfig {
     /// Rejects enabled FCM configuration that is missing required credentials.
+    ///
+    /// `fcm.project_id` is not required: when blank, the client uses the
+    /// service account's `project_id`, which a service-account file must have.
     fn validate(&self) -> std::result::Result<(), config::ConfigError> {
-        if !self.enabled {
-            return Ok(());
-        }
-
-        let required_fields = [
-            (
-                "fcm.service_account_path",
-                self.service_account_path.as_str(),
-            ),
-            ("fcm.project_id", self.project_id.as_str()),
-        ];
-
-        for (field, value) in required_fields {
-            if value.trim().is_empty() {
-                return Err(config::ConfigError::Message(format!(
-                    "{field} must be set when fcm.enabled = true"
-                )));
-            }
+        if self.enabled && self.service_account_path.trim().is_empty() {
+            return Err(config::ConfigError::Message(
+                "fcm.service_account_path must be set when fcm.enabled = true".to_string(),
+            ));
         }
 
         Ok(())
@@ -1818,13 +1808,19 @@ mod tests {
             ("TRANSPONDER_FCM_PROJECT_ID", "my-project"),
         ];
 
-        for (field, env_key) in [
-            (
-                "fcm.service_account_path",
-                "TRANSPONDER_FCM_SERVICE_ACCOUNT_PATH",
-            ),
-            ("fcm.project_id", "TRANSPONDER_FCM_PROJECT_ID"),
-        ] {
+        // `fcm.project_id` is an optional override: the FCM client falls back
+        // to the service account's `project_id`.
+        let without_project_id = complete_fcm
+            .iter()
+            .copied()
+            .filter(|(key, _)| *key != "TRANSPONDER_FCM_PROJECT_ID")
+            .collect::<Vec<_>>();
+        assert!(from_test_env(&without_project_id).is_ok());
+
+        for (field, env_key) in [(
+            "fcm.service_account_path",
+            "TRANSPONDER_FCM_SERVICE_ACCOUNT_PATH",
+        )] {
             let vars = complete_fcm
                 .iter()
                 .copied()
