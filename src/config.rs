@@ -1817,25 +1817,20 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(from_test_env(&without_project_id).is_ok());
 
-        for (field, env_key) in [(
-            "fcm.service_account_path",
-            "TRANSPONDER_FCM_SERVICE_ACCOUNT_PATH",
-        )] {
-            let vars = complete_fcm
-                .iter()
-                .copied()
-                .filter(|(key, _)| *key != env_key)
-                .collect::<Vec<_>>();
+        let without_service_account = complete_fcm
+            .iter()
+            .copied()
+            .filter(|(key, _)| *key != "TRANSPONDER_FCM_SERVICE_ACCOUNT_PATH")
+            .collect::<Vec<_>>();
 
-            let error = from_test_env(&vars).unwrap_err();
-            let message = error.to_string();
+        let error = from_test_env(&without_service_account).unwrap_err();
+        let message = error.to_string();
 
-            assert!(message.contains(field), "{message}");
-            assert!(
-                message.contains("fcm.enabled = true"),
-                "expected error to mention enabled FCM, got: {message}"
-            );
-        }
+        assert!(message.contains("fcm.service_account_path"), "{message}");
+        assert!(
+            message.contains("fcm.enabled = true"),
+            "expected error to mention enabled FCM, got: {message}"
+        );
     }
 
     #[test]
@@ -2118,6 +2113,31 @@ mod tests {
         // than aborting startup.
         let config = from_test_env(&[("TRANSPONDER_SERVER", "value")]).unwrap();
         assert_eq!(config.server.private_key.as_str(), "");
+
+        // An empty section (`TRANSPONDER__KEY`) is just as malformed.
+        let config = from_test_env(&[("TRANSPONDER__PRIVATE_KEY", "value")]).unwrap();
+        assert_eq!(config.server.private_key.as_str(), "");
+    }
+
+    #[test]
+    fn test_from_env_ignores_non_unicode_variable_names() {
+        use std::os::unix::ffi::OsStringExt;
+
+        // A name that is not valid Unicode cannot be one of our overrides, so it
+        // is skipped instead of aborting startup, and later overrides still apply.
+        let env_iter = vec![
+            (
+                OsString::from_vec(b"TRANSPONDER_SERVER_\xffKEY".to_vec()),
+                OsString::from("value"),
+            ),
+            (
+                OsString::from("TRANSPONDER_SERVER_PRIVATE_KEY"),
+                OsString::from("real-private-key"),
+            ),
+        ];
+
+        let config = AppConfig::from_env_iter(env_iter).unwrap();
+        assert_eq!(config.server.private_key.as_str(), "real-private-key");
     }
 
     #[test]
