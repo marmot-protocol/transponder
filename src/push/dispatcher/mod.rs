@@ -2545,6 +2545,15 @@ mod tests {
         assert_eq!(dispatcher.available_live_task_permits(Platform::Fcm), 0);
         assert!(dispatcher.queue_capacity(Platform::Fcm) < MAX_PENDING_QUEUE_SIZE);
         // The slots hold sends FCM actually throttled, not local rejections.
+        // A live-task permit is taken before the request is spawned, so wait
+        // for the requests themselves rather than assume they have landed.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fcm_server.received_requests().await.unwrap().len() < MAX_LIVE_SEND_TASKS {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("every FCM live-task slot should hold a throttled send");
         assert_eq!(
             fcm_server.received_requests().await.unwrap().len(),
             MAX_LIVE_SEND_TASKS
