@@ -1,5 +1,5 @@
 # Transponder Configuration
-# Marmot Push v1 notification server
+# Marmot Push v1 and v2 notification server
 
 [server]
 # Server's Nostr private key (hex format).
@@ -18,6 +18,17 @@ private_key = ""
 # generate-keys writes.
 # Generate with: transponder generate-keys --output /run/secrets/transponder_private_key
 # private_key_file = "/run/secrets/transponder_private_key"
+
+# marmot-push-v2 server KEM private keys (MLKEM768-X25519 32-byte seeds, 64
+# hex characters each). Leave both options unset to disable marmot-push-v2.
+# The file holds one seed per line (`#` starts a comment) and must be mode
+# 0600. The first seed is active; later seeds are grace-retained from earlier
+# rotations and still decrypt tokens sealed to them.
+# Generate with: transponder generate-push-v2-key --output /run/secrets/transponder_push_v2_kem_keys
+# Print the client values with: transponder push-v2-public-key --config <this file>
+# push_v2_kem_keys_file = "/run/secrets/transponder_push_v2_kem_keys"
+# Inline alternative (comma- or whitespace-separated); prefer the file.
+# push_v2_kem_keys = ""
 
 # Graceful shutdown timeout in seconds. Must be >= 1; a value of 0 makes the
 # drain time out immediately and abandon in-flight push notifications.

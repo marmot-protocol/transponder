@@ -15,6 +15,8 @@ pub fn default_server_config() -> ServerConfig {
     ServerConfig {
         private_key: Zeroizing::new(String::new()),
         private_key_file: String::new(),
+        push_v2_kem_keys: Zeroizing::new(String::new()),
+        push_v2_kem_keys_file: String::new(),
         shutdown_timeout_secs: 10,
         max_dedup_cache_size: DEFAULT_MAX_DEDUP_CACHE_SIZE,
         dedup_retention_secs: DEFAULT_DEDUP_RETENTION_SECS,

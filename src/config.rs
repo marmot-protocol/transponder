@@ -20,12 +20,13 @@
 //! reaches those serde defaults even when a section is absent from every
 //! source.
 //!
-//! The server private key and GlitchTip DSN are special-cased for secret
-//! hygiene: inline TOML values or matching env overrides are extracted through
-//! dedicated [`Zeroizing`] paths *before* the remaining configuration is handed
-//! to the `config` crate, so those secrets never sit in the crate's
-//! un-zeroized `Value` tree. Prefer `server.private_key_file` in production;
-//! the file must not be group/other readable.
+//! The server private key, the `marmot-push-v2` KEM keys, and the GlitchTip
+//! DSN are special-cased for secret hygiene: inline TOML values or matching env
+//! overrides are extracted through dedicated [`Zeroizing`] paths *before* the
+//! remaining configuration is handed to the `config` crate, so those secrets
+//! never sit in the crate's un-zeroized `Value` tree. Prefer
+//! `server.private_key_file` and `server.push_v2_kem_keys_file` in production;
+//! the files must not be group/other readable.
 
 use config::{Config, ConfigBuilder, File, FileFormat, builder::DefaultState};
 use serde::{Deserialize, Deserializer};
@@ -128,6 +129,25 @@ pub struct ServerConfig {
     #[serde(default)]
     pub private_key_file: String,
 
+    /// `marmot-push-v2` server KEM private keys (`MLKEM768-X25519` 32-byte
+    /// seeds, 64 hex characters each), separated by commas or whitespace.
+    ///
+    /// The first key is active (the one clients are configured with); any
+    /// further keys are grace-retained from earlier rotations so tokens
+    /// sealed to them keep decrypting. Leaving both this and
+    /// `push_v2_kem_keys_file` empty disables `marmot-push-v2`.
+    ///
+    /// Extracted through the same [`Zeroizing`] path as `private_key`; prefer
+    /// `push_v2_kem_keys_file`.
+    #[serde(skip_deserializing, default = "default_private_key")]
+    pub push_v2_kem_keys: Zeroizing<String>,
+
+    /// Path to a file holding the `marmot-push-v2` KEM private keys, one
+    /// 64-character hex seed per line (`#` starts a comment). The first key
+    /// is active; the rest are grace-retained.
+    #[serde(default)]
+    pub push_v2_kem_keys_file: String,
+
     /// Graceful shutdown timeout in seconds.
     #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_secs: u64,
@@ -156,7 +176,7 @@ pub struct ServerConfig {
 
     /// Maximum encrypted tokens accepted in a single notification event.
     ///
-    /// Marmot Push v1 permits at most 32 chunks. This setting may lower that
+    /// Marmot Push (v1 and v2) permits at most 32 chunks. This setting may lower that
     /// operational limit but cannot raise the protocol ceiling. Default: 32.
     #[serde(default = "default_max_tokens_per_event")]
     pub max_tokens_per_event: usize,
@@ -219,6 +239,8 @@ impl std::fmt::Debug for ServerConfig {
         f.debug_struct("ServerConfig")
             .field("private_key", &"[REDACTED]")
             .field("private_key_file", &self.private_key_file)
+            .field("push_v2_kem_keys", &"[REDACTED]")
+            .field("push_v2_kem_keys_file", &self.push_v2_kem_keys_file)
             .field("shutdown_timeout_secs", &self.shutdown_timeout_secs)
             .field("max_dedup_cache_size", &self.max_dedup_cache_size)
             .field("dedup_retention_secs", &self.dedup_retention_secs)
@@ -698,6 +720,7 @@ fn base_config_builder() -> Result<ConfigBuilder<DefaultState>> {
 #[derive(Default)]
 struct SensitiveConfigValues {
     private_key: Option<Zeroizing<String>>,
+    push_v2_kem_keys: Option<Zeroizing<String>>,
     glitchtip_dsn: Option<Zeroizing<String>>,
 }
 
@@ -732,6 +755,11 @@ where
             continue;
         }
 
+        if config_key == PUSH_V2_KEM_KEYS_CONFIG_KEY {
+            sensitive.push_v2_kem_keys = Some(Zeroizing::new(value));
+            continue;
+        }
+
         if config_key == GLITCHTIP_DSN_CONFIG_KEY {
             // Presence is an explicit override, including blank values that
             // disable reporting. Only an absent variable preserves a file DSN.
@@ -757,6 +785,7 @@ where
 }
 
 const PRIVATE_KEY_CONFIG_KEY: &str = "server.private_key";
+const PUSH_V2_KEM_KEYS_CONFIG_KEY: &str = "server.push_v2_kem_keys";
 const GLITCHTIP_DSN_CONFIG_KEY: &str = "glitchtip.dsn";
 
 /// Remove an inline `server.private_key` from a parsed TOML document, moving
@@ -769,15 +798,30 @@ const GLITCHTIP_DSN_CONFIG_KEY: &str = "glitchtip.dsn";
 fn extract_inline_private_key(
     doc: &mut toml::Table,
 ) -> std::result::Result<Option<Zeroizing<String>>, config::ConfigError> {
+    extract_inline_server_secret(doc, "private_key")
+}
+
+/// Remove an inline `server.push_v2_kem_keys` from a parsed TOML document,
+/// moving the KEM seeds into a [`Zeroizing`] buffer.
+fn extract_inline_push_v2_kem_keys(
+    doc: &mut toml::Table,
+) -> std::result::Result<Option<Zeroizing<String>>, config::ConfigError> {
+    extract_inline_server_secret(doc, "push_v2_kem_keys")
+}
+
+fn extract_inline_server_secret(
+    doc: &mut toml::Table,
+    field: &str,
+) -> std::result::Result<Option<Zeroizing<String>>, config::ConfigError> {
     let Some(server) = doc.get_mut("server").and_then(toml::Value::as_table_mut) else {
         return Ok(None);
     };
 
-    match server.remove("private_key") {
+    match server.remove(field) {
         None => Ok(None),
         Some(toml::Value::String(key)) => Ok(Some(Zeroizing::new(key))),
         Some(other) => Err(config::ConfigError::Message(format!(
-            "server.private_key must be a string, got a TOML {}",
+            "server.{field} must be a string, got a TOML {}",
             other.type_str()
         ))),
     }
@@ -899,6 +943,8 @@ fn is_supported_config_key(config_key: &str) -> bool {
             config_key,
             "server.private_key"
                 | "server.private_key_file"
+                | "server.push_v2_kem_keys"
+                | "server.push_v2_kem_keys_file"
                 | "server.shutdown_timeout_secs"
                 | "server.max_dedup_cache_size"
                 | "server.dedup_retention_secs"
@@ -985,6 +1031,7 @@ impl AppConfig {
             config::ConfigError::Message(toml_parse_error_message(path, raw.as_str(), &error))
         })?;
         let file_private_key = extract_inline_private_key(&mut doc)?;
+        let file_push_v2_kem_keys = extract_inline_push_v2_kem_keys(&mut doc)?;
         let file_glitchtip_dsn = extract_inline_glitchtip_dsn(&mut doc)?;
         let sanitized = toml::to_string(&doc).map_err(|error| {
             config::ConfigError::Message(format!(
@@ -1004,6 +1051,10 @@ impl AppConfig {
             .private_key
             .or(file_private_key)
             .unwrap_or_default();
+        config.server.push_v2_kem_keys = env_sensitive
+            .push_v2_kem_keys
+            .or(file_push_v2_kem_keys)
+            .unwrap_or_default();
         config.glitchtip.dsn = env_sensitive
             .glitchtip_dsn
             .or(file_glitchtip_dsn)
@@ -1021,6 +1072,7 @@ impl AppConfig {
 
         let mut config: Self = config.try_deserialize()?;
         config.server.private_key = env_sensitive.private_key.unwrap_or_default();
+        config.server.push_v2_kem_keys = env_sensitive.push_v2_kem_keys.unwrap_or_default();
         config.glitchtip.dsn = env_sensitive.glitchtip_dsn.unwrap_or_default();
         config.validate()?;
         Ok(config)
@@ -1072,7 +1124,7 @@ impl ServerConfig {
     /// sizes, `max_tokens_per_event`, `shutdown_timeout_secs`, and
     /// `max_concurrent_event_processing` when set to `0`,
     /// `max_concurrent_event_processing` above [`MAX_CONCURRENT_EVENT_PROCESSING`],
-    /// and `max_tokens_per_event` above the Marmot Push v1 protocol ceiling.
+    /// and `max_tokens_per_event` above the Marmot Push protocol ceiling.
     ///
     /// A `0` per-minute/per-hour limit blocks every request for that limiter
     /// dimension, a `0` `max_tokens_per_event` rejects every notification
@@ -1473,6 +1525,8 @@ mod tests {
         ServerConfig {
             private_key: Zeroizing::new(private_key.to_string()),
             private_key_file: String::new(),
+            push_v2_kem_keys: Zeroizing::new(String::new()),
+            push_v2_kem_keys_file: String::new(),
             shutdown_timeout_secs: 10,
             max_dedup_cache_size: 100_000,
             dedup_retention_secs: DEFAULT_DEDUP_RETENTION_SECS,
@@ -1543,6 +1597,49 @@ mod tests {
         assert!(!config.apns.enabled);
         assert!(!config.fcm.enabled);
         assert!(config.metrics.enabled);
+    }
+
+    #[test]
+    fn test_push_v2_kem_keys_are_extracted_redacted_and_env_overridable() {
+        let config_content = r#"
+            [server]
+            push_v2_kem_keys = "inline-kem-seed"
+            push_v2_kem_keys_file = "/run/secrets/kem"
+        "#;
+
+        let file = create_temp_config(config_content);
+        let config = load_with_test_env(file.path(), &[]).unwrap();
+        assert_eq!(config.server.push_v2_kem_keys.as_str(), "inline-kem-seed");
+        assert_eq!(config.server.push_v2_kem_keys_file, "/run/secrets/kem");
+        let debug = format!("{:?}", config.server);
+        assert!(!debug.contains("inline-kem-seed"), "{debug}");
+
+        let config = load_with_test_env(
+            file.path(),
+            &[("TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS", "env-kem-seed")],
+        )
+        .unwrap();
+        assert_eq!(config.server.push_v2_kem_keys.as_str(), "env-kem-seed");
+
+        let config = from_test_env(&[
+            ("TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS", "env-only-seed"),
+            ("TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE", "/env/kem"),
+        ])
+        .unwrap();
+        assert_eq!(config.server.push_v2_kem_keys.as_str(), "env-only-seed");
+        assert_eq!(config.server.push_v2_kem_keys_file, "/env/kem");
+    }
+
+    #[test]
+    fn test_push_v2_kem_keys_must_be_a_string() {
+        let file = create_temp_config("[server]\npush_v2_kem_keys = 7\n");
+        let error = load_with_test_env(file.path(), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("server.push_v2_kem_keys must be a string"),
+            "{error}"
+        );
     }
 
     #[test]

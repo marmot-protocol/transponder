@@ -10,13 +10,19 @@
 private_key = ""
 # private_key_file = "/run/secrets/transponder_private_key"
 
+# Enable marmot-push-v2 (post-quantum tokens) with a 0600 KEM key file. The
+# first seed is active; later seeds are retained during a rotation.
+# TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE=/run/secrets/transponder_push_v2_kem_keys
+# Generate with: transponder generate-push-v2-key --output /run/secrets/transponder_push_v2_kem_keys
+# push_v2_kem_keys_file = "/run/secrets/transponder_push_v2_kem_keys"
+
 shutdown_timeout_secs = 20
 
 # These defaults are reasonable for small to medium deployments.
 # Reduce them if you are running on a very small VM.
 # max_dedup_cache_size = 100000
 # Short-lived volatile SHA-256 deduplication of decoded trigger content.
-# Marmot Push v1 never persists trigger or replay material.
+# Marmot Push never persists trigger or replay material.
 dedup_retention_secs = 300
 # Caps key cardinality separately from admitted-hit storage. Global crypto
 # rates control aggregate traffic; token rates bound each key's hit deque.
@@ -26,7 +32,7 @@ dedup_retention_secs = 300
 # same-shard eviction candidate exists, the new key is rate limited even if
 # another shard has room.
 # max_rate_limit_cache_size = 100000
-# Marmot Push v1 permits at most 32 chunks; this may be lowered but not raised.
+# Marmot Push permits at most 32 chunks; this may be lowered but not raised.
 # max_tokens_per_event = 32
 # Allowed: 1..=1000; larger overrides are rejected at startup.
 # encrypted_token_rate_limit_per_minute = 240

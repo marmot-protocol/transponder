@@ -3,7 +3,7 @@ name = "transponder"
 version = "0.2.1"
 edition = "2024"
 rust-version = "1.95"
-description = "Privacy-preserving push notification server implementing Marmot Push v1"
+description = "Privacy-preserving push notification server implementing Marmot Push v1 and v2"
 license = "MIT"
 
 [features]
@@ -37,6 +37,18 @@ chacha20poly1305 = "0.10.1"
 hmac = "0.12.1"
 sha2 = "0.10.9"
 secp256k1 = { version = "0.29", features = ["rand", "std"] }
+# Marmot Push v2: RFC 9180 HPKE Base mode over MLKEM768-X25519 (X-Wing,
+# kem_id 0x647a) / HKDF-SHA384 / ChaCha20Poly1305. The same hpke-rs provider
+# the MDK reference client uses, so both sides run one implementation of the
+# draft KEM; `experimental` is what exposes `XWingDraft06`.
+hpke-rs = { version = "0.8", default-features = false }
+hpke-rs-crypto = "0.8"
+hpke-rs-rust-crypto = { version = "0.8", default-features = false, features = ["experimental"] }
+# Feature unification only: hpke-rs-rust-crypto expands the X-Wing
+# decapsulation key from the 32-byte seed on every decrypt but does not enable
+# x-wing's `zeroize` feature, so turn it on here to wipe that expanded key (and
+# its ML-KEM and X25519 parts) on drop.
+x-wing = { version = "0.1", default-features = false, features = ["zeroize"] }
 
 # Push notifications
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }

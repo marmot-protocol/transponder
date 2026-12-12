@@ -6,11 +6,14 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use tracing::{error, info};
 
-use transponder::app::{generate_keys, init_logging, run, run_healthcheck};
+use transponder::app::{
+    generate_keys, generate_push_v2_key, init_logging, run, run_healthcheck,
+    show_push_v2_public_key,
+};
 use transponder::config::AppConfig;
 use transponder::telemetry;
 
-/// Transponder - Marmot Push v1 notification server.
+/// Transponder - Marmot Push v1 and v2 notification server.
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
@@ -34,6 +37,23 @@ enum Command {
         #[arg(long)]
         show_private_key: bool,
     },
+    /// Generate a new marmot-push-v2 server KEM keypair (MLKEM768-X25519)
+    GeneratePushV2Key {
+        /// Write the generated private seed to this file with 0600 permissions
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+
+        /// Print the generated private seed to stdout
+        #[arg(long)]
+        show_private_key: bool,
+    },
+    /// Print the marmot-push-v2 values clients need: the active server_kem_pk,
+    /// its server_key_id, and the server's Nostr pubkey (reads --config)
+    PushV2PublicKey {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Probe a running Transponder instance for container health checks
     Healthcheck {
         /// Health endpoint URL to probe
@@ -52,6 +72,15 @@ async fn main() -> Result<()> {
                 output,
                 show_private_key,
             } => generate_keys(output.as_deref(), show_private_key),
+            Command::GeneratePushV2Key {
+                output,
+                show_private_key,
+            } => generate_push_v2_key(output.as_deref(), show_private_key),
+            Command::PushV2PublicKey { json } => {
+                let mut config = AppConfig::load(&args.config)
+                    .with_context(|| format!("Failed to load config from {}", args.config))?;
+                show_push_v2_public_key(&mut config, json)
+            }
             Command::Healthcheck { url } => run_healthcheck(&url).await,
         };
     }

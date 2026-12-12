@@ -76,6 +76,10 @@ pub struct Metrics {
     /// Total number of entries evicted from dedup cache during cleanup.
     pub dedup_cache_evictions_total: IntCounter,
 
+    /// Total structurally valid triggers parsed, by Marmot Push version
+    /// (`v1` or `v2`).
+    pub triggers_parsed_total: IntCounterVec,
+
     // === Token Rate Limiting Metrics ===
     /// Total number of tokens rate limited (by cache type and reason).
     pub tokens_rate_limited_total: IntCounterVec,
@@ -371,6 +375,15 @@ impl Metrics {
         ))?;
         registry.register(Box::new(dedup_cache_evictions_total.clone()))?;
 
+        let triggers_parsed_total = IntCounterVec::new(
+            Opts::new(
+                "transponder_triggers_parsed_total",
+                "Total structurally valid notification triggers parsed, by Marmot Push version",
+            ),
+            &["version"],
+        )?;
+        registry.register(Box::new(triggers_parsed_total.clone()))?;
+
         // === Token Rate Limiting Metrics ===
         let tokens_rate_limited_total = IntCounterVec::new(
             Opts::new(
@@ -646,6 +659,7 @@ impl Metrics {
             notification_content_size_bytes,
             dedup_cache_size,
             dedup_cache_evictions_total,
+            triggers_parsed_total,
             tokens_rate_limited_total,
             rate_limit_cache_size,
             rate_limit_evictions_total,
@@ -871,6 +885,16 @@ impl Metrics {
             return;
         }
         self.dedup_cache_evictions_total.inc_by(count as u64);
+    }
+
+    /// Record a structurally valid trigger by Marmot Push version label.
+    pub fn record_trigger_version(&self, version: &str) {
+        if !self.enabled {
+            return;
+        }
+        self.triggers_parsed_total
+            .with_label_values(&[version])
+            .inc();
     }
 
     /// Record a rate limited token.

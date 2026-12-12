@@ -4,14 +4,41 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use lru::LruCache;
-use nostr_sdk::prelude::EventId;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::crypto::PushVersion;
 use crate::defaults::DEFAULT_DEDUP_RETENTION_SECS;
 
 pub(crate) const DEDUP_WINDOW: Duration = Duration::from_secs(DEFAULT_DEDUP_RETENTION_SECS);
 pub(crate) const CLEANUP_BATCH_SIZE: usize = 1000;
+
+/// Replay-dedup key for one trigger: the pair `(v, SHA-256(decoded content))`.
+///
+/// The hash covers every decoded chunk, padding included, and never the outer
+/// gift-wrap event ID, which a replayer can change by re-wrapping. Keying on
+/// the version too keeps v1 and v2 replay state in separate namespaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TriggerKey {
+    version: PushVersion,
+    content_hash: [u8; 32],
+}
+
+impl TriggerKey {
+    /// Key a trigger by its version and the SHA-256 of its decoded content.
+    pub(crate) const fn new(version: PushVersion, content_hash: [u8; 32]) -> Self {
+        Self {
+            version,
+            content_hash,
+        }
+    }
+
+    /// A `marmot-push-v1` key with the given content hash (test fixture).
+    #[cfg(test)]
+    pub(crate) const fn v1(content_hash: [u8; 32]) -> Self {
+        Self::new(PushVersion::V1, content_hash)
+    }
+}
 
 /// Result of trying to reserve a decoded trigger-content hash.
 pub(crate) enum Reservation {
@@ -107,10 +134,10 @@ enum Resident {
 
 /// Bounded, volatile content-hash state.
 ///
-/// Keys use [`EventId`] only as a convenient validated 32-byte wrapper. They
-/// are SHA-256 hashes of decoded kind 446 content, never Nostr event IDs.
+/// Keys are [`TriggerKey`]s: a version plus the SHA-256 of decoded kind 446
+/// content, never Nostr event IDs.
 pub(crate) struct SeenEventStore {
-    entries: LruCache<EventId, SeenTrigger>,
+    entries: LruCache<TriggerKey, SeenTrigger>,
 }
 
 impl SeenEventStore {
@@ -125,13 +152,13 @@ impl SeenEventStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn contains_terminal(&self, content_hash: &EventId) -> bool {
+    pub(crate) fn contains_terminal(&self, content_hash: &TriggerKey) -> bool {
         self.entries
             .peek(content_hash)
             .is_some_and(|entry| matches!(entry.state, EntryState::Terminal))
     }
 
-    pub(crate) fn reserve(&mut self, content_hash: EventId, now: Instant) -> Reservation {
+    pub(crate) fn reserve(&mut self, content_hash: TriggerKey, now: Instant) -> Reservation {
         let resident = self
             .entries
             .peek(&content_hash)
@@ -184,7 +211,7 @@ impl SeenEventStore {
     /// Overwriting is only reached for an abandoned reservation, whose
     /// receivers are dropped here; their waiters have already been woken by the
     /// previous owner's guard closing the channel.
-    fn install_reservation(&mut self, content_hash: EventId, now: Instant) -> ReservationGuard {
+    fn install_reservation(&mut self, content_hash: TriggerKey, now: Instant) -> ReservationGuard {
         let (completed, receiver) = watch::channel(());
         self.entries.put(
             content_hash,
@@ -229,7 +256,7 @@ impl SeenEventStore {
     /// its reservation; the state check keeps a stray call from deleting
     /// terminal replay state. Waiters are woken by the owner dropping its
     /// [`ReservationGuard`], not here.
-    pub(crate) fn release(&mut self, content_hash: &EventId) {
+    pub(crate) fn release(&mut self, content_hash: &TriggerKey) {
         if self
             .entries
             .peek(content_hash)
@@ -245,7 +272,7 @@ impl SeenEventStore {
     /// `false` when the entry already existed or every slot is still in flight.
     /// Concurrent duplicates are woken when the owner drops its
     /// [`ReservationGuard`]; they then re-reserve and see this terminal state.
-    pub(crate) fn mark_terminal(&mut self, content_hash: EventId, now: Instant) -> bool {
+    pub(crate) fn mark_terminal(&mut self, content_hash: TriggerKey, now: Instant) -> bool {
         if let Some(entry) = self.entries.peek_mut(&content_hash) {
             entry.state = EntryState::Terminal;
             entry.seen_at = now;
@@ -271,7 +298,7 @@ impl SeenEventStore {
     /// Abandoned reservations are included: an owner that vanished leaves state
     /// nothing will resolve, and it must not hold a slot past the retention
     /// window just because it still looks in flight.
-    pub(crate) fn expired_keys(&self, now: Instant, retention: Duration) -> Vec<EventId> {
+    pub(crate) fn expired_keys(&self, now: Instant, retention: Duration) -> Vec<TriggerKey> {
         self.entries
             .iter()
             .rev()
@@ -283,12 +310,12 @@ impl SeenEventStore {
             .collect()
     }
 
-    pub(crate) fn pop(&mut self, content_hash: &EventId) {
+    pub(crate) fn pop(&mut self, content_hash: &TriggerKey) {
         self.entries.pop(content_hash);
     }
 
     #[cfg(test)]
-    pub(crate) fn put_terminal(&mut self, content_hash: EventId, seen_at: Instant) {
+    pub(crate) fn put_terminal(&mut self, content_hash: TriggerKey, seen_at: Instant) {
         self.entries.put(
             content_hash,
             SeenTrigger {
@@ -302,7 +329,7 @@ impl SeenEventStore {
     #[cfg(test)]
     pub(crate) fn put_reservation(
         &mut self,
-        content_hash: EventId,
+        content_hash: TriggerKey,
         seen_at: Instant,
     ) -> ReservationGuard {
         self.install_reservation(content_hash, seen_at)
@@ -322,12 +349,12 @@ pub(crate) fn instant_to_unix_secs(seen_at: Instant, now_wall: u64, now_instant:
 mod tests {
     use super::*;
 
-    fn hash(byte: u8) -> EventId {
-        EventId::from_byte_array([byte; 32])
+    fn hash(byte: u8) -> TriggerKey {
+        TriggerKey::v1([byte; 32])
     }
 
     /// Acquire a reservation, asserting it was a fresh (non-reclaimed) one.
-    fn acquire(store: &mut SeenEventStore, content_hash: EventId) -> ReservationGuard {
+    fn acquire(store: &mut SeenEventStore, content_hash: TriggerKey) -> ReservationGuard {
         match store.reserve(content_hash, Instant::now()) {
             Reservation::Acquired { guard, reclaimed } => {
                 assert!(!reclaimed, "expected a fresh reservation");
