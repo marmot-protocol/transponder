@@ -469,7 +469,12 @@ async fn run_live_subscription_monitor(
 ) {
     let rebuild_request = subscriptions.wait_for_rebuild_request();
     tokio::pin!(rebuild_request);
-    let mut install_retry_at: Option<tokio::time::Instant> = None;
+    // Arm the retry at start too: a relay whose install failed during the
+    // initial pass is already invalidated, and nothing else may wake us.
+    let mut install_retry_at = subscriptions
+        .has_invalidated()
+        .await
+        .then(|| tokio::time::Instant::now() + LIVE_SUBSCRIPTION_INSTALL_RETRY_DELAY);
 
     loop {
         tokio::select! {
@@ -993,12 +998,11 @@ impl RelayClient {
 
     /// Publish a kind 10050 event to advertise inbox relays.
     ///
-    /// Publication is best-effort and non-fatal: a failure to reach any relay
-    /// (either an outright send error or a send whose `success` set is empty) is
-    /// logged and signaled via the `transponder_inbox_relay_publish_failed_total`
-    /// metric, but this method still returns `Ok(())`. Callers therefore must not
-    /// treat `Ok(())` as proof that the inbox relay list was advertised; rely on
-    /// the metric/logs for that signal.
+    /// Returns `Ok(())` when a relay accepted the list, the published list is
+    /// already current, or no relays are configured. A failure to reach any
+    /// relay (an outright send error or a send whose `success` set is empty)
+    /// increments `transponder_inbox_relay_publish_failed_total` and returns
+    /// `Err` without logging, so the caller decides how to log and retry.
     pub async fn publish_inbox_relays(&self) -> Result<()> {
         let relay_urls = self.configured_inbox_relays();
 
@@ -2525,9 +2529,10 @@ mod tests {
     async fn live_subscription_monitor_retries_relays_left_invalidated() {
         use nostr_sdk::local_relay::MockRelay;
 
-        // A replacement REQ that fails to send restores the invalidated entry.
-        // No CLOSED or rebuild request follows, so the monitor must retry on its
-        // own or the relay stays connected but deaf.
+        // A failed install (a first REQ at startup, or a replacement) leaves an
+        // invalidated entry. No CLOSED, rebuild request, or status change
+        // follows, so the monitor must retry on its own from the moment it
+        // starts, or the relay stays connected but deaf.
         let mock = MockRelay::run().await.unwrap();
         let relay_url = mock.url().await;
         let client = Client::default();
@@ -2542,7 +2547,7 @@ mod tests {
             .await;
         subscriptions.invalidate_all_for_rebuild().await;
 
-        let (monitor_sender, monitor_notifications) = broadcast::channel(8);
+        let (_monitor_sender, monitor_notifications) = broadcast::channel(8);
         let mut relay_notifications = client.notification_receiver();
         let monitor_handle = tokio::spawn(run_live_subscription_monitor(
             monitor_notifications,
@@ -2550,14 +2555,6 @@ mod tests {
             subscriptions.clone(),
             Keys::generate().public_key(),
         ));
-
-        // Any monitor wakeup that leaves an invalidated entry arms the retry.
-        monitor_sender
-            .send(MonitorNotification::StatusChanged {
-                relay_url: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
-                status: NostrRelayStatus::Disconnected,
-            })
-            .unwrap();
 
         let replacement_id = receive_eose(
             &mut relay_notifications,
