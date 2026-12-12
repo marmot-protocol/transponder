@@ -88,6 +88,9 @@ impl ArtiConnector {
                 if self.shutdown.is_cancelled() {
                     return Err(transport_error("Tor transport is shutting down"));
                 }
+                // rustls deprecates `ring` (no post-quantum key exchange); it is still the
+                // chosen provider so the build stays off aws-lc-rs. Behaviour is unchanged.
+                #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 let mut config = TorClientConfigBuilder::default();
                 config.address_filter().allow_onion_addrs(true);
@@ -264,6 +267,9 @@ impl WebSocketTransport for TorTransport {
                 .ok_or_else(|| transport_error("Missing onion port"))?;
             // Passing the hostname to Arti is essential: never resolve it locally.
             let stream = self.connector.connect(host, port).await?;
+            // rustls deprecates `ring` (no post-quantum key exchange); it is still the
+            // chosen provider so the build stays off aws-lc-rs. Behaviour is unchanged.
+            #[allow(deprecated)]
             let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),
             ))

@@ -9,6 +9,10 @@
 - Added `transponder generate-push-v2-key` to write a new KEM seed to a `0600` file, and `transponder push-v2-public-key [--json]` to print the client-facing values: the server Nostr pubkey, the active `server_kem_pk`, and its `server_key_id`.
 - Added the `transponder_triggers_parsed_total{version}` counter.
 
+### Security
+
+- Updated dependencies to clear the RustSec advisories published since 0.2.1, including rustls (TLS downgrade, secret-exposing `Debug`), rustls-webpki (distrusted intermediates), quinn, and negentropy (remote DoS) ([#404](https://github.com/marmot-protocol/transponder/issues/404)). The remaining advisories are unreachable in both server builds and are documented in `scripts/cargo-audit.sh`.
+
 ## 0.2.1 - 2026-10-13
 
 ### Added

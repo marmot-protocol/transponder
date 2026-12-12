@@ -115,6 +115,9 @@ fn glitchtip_http_client() -> reqwest13::Client {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
+    // rustls deprecates `ring` (no post-quantum key exchange); it is still the
+    // chosen provider so the build stays off aws-lc-rs. Behaviour is unchanged.
+    #[allow(deprecated)]
     let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
