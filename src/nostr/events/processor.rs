@@ -518,6 +518,19 @@ impl EventProcessor {
                 continue;
             }
 
+            // A chunk that fails the cheap structural precheck (a v2 chunk
+            // with a foreign `kem_id` or unknown `server_key_id`, such as
+            // random padding) is a permanent per-chunk failure, handled like
+            // a failed decrypt. It is rejected before any limiter is touched:
+            // it costs no crypto, and charging fresh random padding would fill
+            // the bounded per-token cache and evict real histories.
+            if let Err(e) = self.precheck_chunk(version, &bytes) {
+                trace!(error = %e, "Skipping token chunk that names no local key (ignoring)");
+                self.metrics.record_token_decryption_failed();
+
+                continue;
+            }
+
             // Rate limit check 1: encrypted token (replay protection)
             let encrypted_result = self
                 .encrypted_token_limiter
@@ -552,18 +565,6 @@ impl EventProcessor {
                 encrypted_key,
                 encrypted_reservation,
             );
-
-            // A chunk that fails the cheap structural precheck (a v2 chunk
-            // with a foreign `kem_id` or unknown `server_key_id`, such as
-            // random padding) is a permanent per-chunk failure, handled like
-            // a failed decrypt but without spending the global crypto budget.
-            if let Err(e) = self.precheck_chunk(version, &bytes) {
-                guard.keep_charge();
-                trace!(error = %e, "Skipping token chunk that names no local key (ignoring)");
-                self.metrics.record_token_decryption_failed();
-
-                continue;
-            }
 
             // The pre-unwrap global limiter charges once per event before
             // NIP-59 unwrap. Token decrypt also performs asymmetric ECDH, so
@@ -3695,6 +3696,9 @@ mod tests {
             // Padding, the foreign kem_id, and the unknown server_key_id are
             // rejected by the header check: only the two real tokens reach HPKE.
             assert_eq!(decrypt_attempts(&metrics), 2);
+            // ...and only they are tracked by the per-token limiter, so fresh
+            // random padding on every trigger cannot churn its bounded cache.
+            assert_eq!(processor.encrypted_token_limiter.len().await, 2);
             assert_eq!(
                 counter_value(
                     &metrics,
