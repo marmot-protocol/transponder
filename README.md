@@ -495,7 +495,7 @@ or directly:
 cargo audit
 ```
 
-`just audit` applies the repository audit policy: each ignored advisory is documented in `scripts/cargo-audit.sh` as unreachable in both server builds, most of them in the optional Arti dependency tree. The default build does not enable Tor. Use `just audit-strict` for the raw unfiltered report. SDK 0.45.4 is vendored with one additive receiver API so dropped notification ranges remain visible and live subscriptions can recover after overflow; see `vendor/nostr-sdk/TRANSPONDER-PATCH.md`.
+`just audit` applies the repository audit policy: each ignored advisory is documented in `scripts/cargo-audit.sh` with why it is not exploitable in either server build; most are in the optional Arti dependency tree and none of the ignored code runs in the default build. The default build does not enable Tor. Use `just audit-strict` for the raw unfiltered report. SDK 0.45.4 is vendored with one additive receiver API so dropped notification ranges remain visible and live subscriptions can recover after overflow; see `vendor/nostr-sdk/TRANSPONDER-PATCH.md`.
 
 ## Health Checks
 
