@@ -16,6 +16,9 @@
 - Retry a relay's first live subscription when the REQ cannot be sent, instead of leaving that connected relay deaf until it reconnects.
 - `/ready` now requires at least one relay with a live gift-wrap subscription (EOSE received), not just a connected socket, so a deaf instance no longer reports ready.
 - Retry the kind 10050 inbox relay list with capped backoff when no relay accepts it at startup, instead of waiting for the next restart.
+- Reject `marmot-push-v2` padding and other chunks that name no local key before charging the per-token rate limiter. Each v2 trigger used to add fresh, never-reused keys to its bounded cache, evicting real per-token histories.
+- Accept an enabled FCM configuration with a blank `fcm.project_id`, which falls back to the service account's project, as the configuration reference documents ([#260](https://github.com/marmot-protocol/transponder/issues/260) had made it required).
+- Deployment docs back up the `marmot-push-v2` KEM key and keep its native install step optional ([#406](https://github.com/marmot-protocol/transponder/issues/406)).
 
 ### Security
 

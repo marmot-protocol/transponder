@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Remaining exceptions belong to the optional embedded-Arti graph, not the
-# default server. Keep the unfiltered report available through just audit-strict.
+# Each exception below is unreachable in both server builds: most belong to
+# the optional embedded-Arti graph, and the rest are lockfile entries that are
+# never compiled or never run. Keep the unfiltered report available through
+# just audit-strict.
 #
 # RUSTSEC-2023-0071 (`rsa`): private-key timing leakage. Arti's tor-llcrypto
 # explicitly notes that Tor clients never need RSA private keys; this server
