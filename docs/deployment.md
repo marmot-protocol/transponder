@@ -157,6 +157,7 @@ Example host layout:
 - `/usr/local/bin/transponder`
 - `/etc/transponder/config.toml`
 - `/etc/transponder/secrets/server_private_key`
+- `/etc/transponder/secrets/push_v2_kem_keys` (only with `marmot-push-v2`)
 - `/etc/transponder/credentials/AuthKey_XXXXXXXXXX.p8`
 - `/etc/transponder/credentials/service-account.json`
 
@@ -173,8 +174,8 @@ install -m 0640 -o root -g transponder config/production.toml /etc/transponder/c
 # The server refuses key files that are group- or world-readable, so each
 # must be 0600 and owned by the service user.
 install -m 0600 -o transponder -g transponder secrets/server_private_key /etc/transponder/secrets/server_private_key
-# Optional, enables marmot-push-v2.
-install -m 0600 -o transponder -g transponder secrets/push_v2_kem_keys /etc/transponder/secrets/push_v2_kem_keys
+# Optional, enables marmot-push-v2; uncomment after `generate-push-v2-key`.
+# install -m 0600 -o transponder -g transponder secrets/push_v2_kem_keys /etc/transponder/secrets/push_v2_kem_keys
 ```
 
 For `marmot-push-v2`, also uncomment `TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE` in the service unit.
@@ -277,6 +278,7 @@ systemctl restart transponder
   - `config/production.toml`
   - `deploy/production.env`
   - `secrets/server_private_key`
+  - `secrets/push_v2_kem_keys`, if `marmot-push-v2` is enabled. Losing it breaks every v2 token sealed to it until a new `server_kem_pk` ships and clients refresh their tokens.
   - `credentials/`
 - Rotate the Transponder private key carefully because clients need the new public key
 - Keep logging at `info` unless debugging an issue
