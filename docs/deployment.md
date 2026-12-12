@@ -170,9 +170,10 @@ id -u transponder >/dev/null 2>&1 || useradd --system --gid transponder --home-d
 install -d -m 0750 -o root -g transponder /etc/transponder /etc/transponder/secrets /etc/transponder/credentials
 install -d -m 0750 -o transponder -g transponder /var/lib/transponder
 install -m 0640 -o root -g transponder config/production.toml /etc/transponder/config.toml
-install -m 0640 -o root -g transponder secrets/server_private_key /etc/transponder/secrets/server_private_key
-# Optional, enables marmot-push-v2. The server refuses a key file that is
-# group- or world-readable, so it must be 0600 and owned by the service user.
+# The server refuses key files that are group- or world-readable, so each
+# must be 0600 and owned by the service user.
+install -m 0600 -o transponder -g transponder secrets/server_private_key /etc/transponder/secrets/server_private_key
+# Optional, enables marmot-push-v2.
 install -m 0600 -o transponder -g transponder secrets/push_v2_kem_keys /etc/transponder/secrets/push_v2_kem_keys
 ```
 
@@ -200,8 +201,13 @@ If you need OpenRC or BSD jails, the same binary/config/credentials layout appli
 Clients cannot discover the v2 KEM public key over the protocol. The app ships it in its configuration, tied to the server's Nostr public key. Print the values from the deployed config:
 
 ```bash
-transponder push-v2-public-key --config /etc/transponder/config.toml
-# Docker Compose:
+# Native systemd: the unit's Environment= lines do not reach a shell, so pass
+# the key paths and run as the service user that can read them.
+sudo -u transponder env \
+  TRANSPONDER_SERVER_PRIVATE_KEY_FILE=/etc/transponder/secrets/server_private_key \
+  TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE=/etc/transponder/secrets/push_v2_kem_keys \
+  transponder push-v2-public-key --config /etc/transponder/config.toml
+# Docker Compose (exec inherits the container's environment):
 docker compose -f compose.prod.yml --env-file deploy/production.env exec transponder /bin/transponder push-v2-public-key --config /etc/transponder/config.toml
 ```
 

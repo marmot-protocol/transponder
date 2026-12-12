@@ -1061,7 +1061,8 @@ pub fn resolve_server_private_key(
 }
 
 /// Resolve the `marmot-push-v2` KEM key text from config or a mounted secret
-/// file. Returns an empty string when neither is set (v2 disabled).
+/// file. Returns an empty string when neither is set (v2 disabled); a
+/// configured file that is empty is an error.
 ///
 /// Mirrors [`resolve_server_private_key`]: a non-blank inline value wins over
 /// the file, and the file must not be group/other readable.
@@ -1079,7 +1080,14 @@ pub fn resolve_push_v2_kem_keys(
         return Ok(Zeroizing::new(String::new()));
     }
 
-    read_secret_file(Path::new(keys_file), PUSH_V2_KEM_KEYS_LABEL)
+    let path = Path::new(keys_file);
+    let text = read_secret_file(path, PUSH_V2_KEM_KEYS_LABEL)?;
+    // A configured file must hold a key: an empty one would silently disable
+    // v2 instead of reporting the misconfiguration.
+    if text.trim().is_empty() {
+        anyhow::bail!("{PUSH_V2_KEM_KEYS_LABEL} file {} is empty", path.display());
+    }
+    Ok(text)
 }
 
 /// Build the `marmot-push-v2` keyring bound to the server's Nostr account, or
@@ -2861,6 +2869,29 @@ mod tests {
         assert_eq!(
             resolve_server_private_key(&mut config).unwrap().as_str(),
             "abc123"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_push_v2_keyring_rejects_blank_configured_key_file() {
+        // A configured key file that is empty must fail startup, not silently
+        // disable v2; only an unset key source means "v2 off".
+        let file = write_key_file_with_mode(0o600);
+        std::fs::write(file.path(), " \n").unwrap();
+        let mut config = server_config_with(default_server_config(), |config| {
+            config.push_v2_kem_keys_file = file.path().display().to_string();
+        });
+
+        let error = load_push_v2_keyring(&mut config, &Keys::generate())
+            .expect_err("a blank configured KEM key file must refuse to load");
+        assert!(error.to_string().contains("is empty"), "{error}");
+
+        let mut unset = default_server_config();
+        assert!(
+            load_push_v2_keyring(&mut unset, &Keys::generate())
+                .unwrap()
+                .is_none()
         );
     }
 
