@@ -574,7 +574,11 @@ impl Metrics {
                 "transponder_push_request_duration_seconds",
                 "Duration of push notification requests in seconds",
             )
-            .buckets(vec![0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]),
+            // A logical push includes retry backoff, which for FCM can run to
+            // the five-minute delivery deadline.
+            .buckets(vec![
+                0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+            ]),
             &["platform"],
         )?;
         registry.register(Box::new(push_request_duration_seconds.clone()))?;
