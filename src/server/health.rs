@@ -63,6 +63,7 @@ struct HealthResponse {
 struct ReadyResponse {
     status: String,
     relays_connected: bool,
+    relays_subscribed: bool,
     apns_configured: bool,
     fcm_configured: bool,
     apns_delivering: bool,
@@ -236,9 +237,12 @@ async fn health_handler() -> impl IntoResponse {
 ///    (and by startup polling). The probe itself is side-effect-free: it
 ///    performs no relay-pool enumeration, takes no write locks, and rewrites
 ///    no gauges.
-/// 2. **Push configured** — at least one push provider (APNs/FCM) is
+/// 2. **Relays subscribed** — at least one relay has a live gift-wrap
+///    subscription (its EOSE arrived). A connected relay that CLOSEd the REQ
+///    or never sent EOSE delivers nothing, so a socket alone is not enough.
+/// 3. **Push configured** — at least one push provider (APNs/FCM) is
 ///    configured.
-/// 3. **Providers delivering** — at least one configured provider has a healthy
+/// 4. **Providers delivering** — at least one configured provider has a healthy
 ///    delivery score. A single-provider outage does not depool a dual-provider
 ///    instance that can still deliver the other platform. This signal is
 ///    passive: it is derived from real send outcomes and never probes the
@@ -250,6 +254,7 @@ async fn health_handler() -> impl IntoResponse {
 /// push traffic, the delivery-health signal retains its last observed state.
 async fn ready_handler(State(state): State<Arc<HealthState>>) -> impl IntoResponse {
     let relays_connected = state.relay_client.is_connected().await;
+    let relays_subscribed = state.relay_client.is_receiving().await;
     let apns_configured = state.push_dispatcher.has_apns();
     let fcm_configured = state.push_dispatcher.has_fcm();
     let apns_delivering = apns_configured && state.push_dispatcher.is_apns_delivering();
@@ -258,11 +263,12 @@ async fn ready_handler(State(state): State<Arc<HealthState>>) -> impl IntoRespon
     let push_configured = apns_configured || fcm_configured;
     let providers_delivering = apns_delivering || fcm_delivering;
 
-    let is_ready = relays_connected && push_configured && providers_delivering;
+    let is_ready = relays_connected && relays_subscribed && push_configured && providers_delivering;
 
     let response = ReadyResponse {
         status: if is_ready { "ready" } else { "not_ready" }.to_string(),
         relays_connected,
+        relays_subscribed,
         apns_configured,
         fcm_configured,
         apns_delivering,
@@ -443,6 +449,7 @@ mod tests {
         let response = ReadyResponse {
             status: "ready".to_string(),
             relays_connected: true,
+            relays_subscribed: true,
             apns_configured: true,
             fcm_configured: false,
             apns_delivering: true,
@@ -750,6 +757,95 @@ mod tests {
         let _ = server_task.await;
     }
 
+    /// Stand in for the event loop marking a relay's live subscription live
+    /// at EOSE, then refresh the cached status `/ready` reads.
+    async fn mark_relay_live(relay_client: &RelayClient, relay_url: &RelayUrl) {
+        let subscriptions = relay_client.gift_wrap_subscriptions();
+        let id = SubscriptionId::new("live");
+        subscriptions
+            .replace_pending(relay_url.clone(), id.clone())
+            .await;
+        assert!(subscriptions.mark_eose(relay_url, &id).await);
+        relay_client.refresh_status().await;
+    }
+
+    #[tokio::test]
+    async fn test_ready_requires_a_live_gift_wrap_subscription() {
+        // A connected socket is not enough: a relay that CLOSEd our REQ, or
+        // never sent its EOSE, delivers no triggers while staying connected.
+        use crate::config::ApnsConfig;
+        use crate::push::ApnsClient;
+        use nostr_sdk::local_relay::MockRelay;
+
+        let mock = MockRelay::run().await.unwrap();
+        let relay_url = mock.url().await;
+        let relay_config = RelayConfig {
+            clearnet: vec![relay_url.to_string()],
+            allow_unencrypted_clearnet_relays: true,
+            onion: vec![],
+            tor_data_dir: String::new(),
+            reconnect_interval_secs: 5,
+            max_reconnect_attempts: 10,
+            connection_timeout_secs: 5,
+        };
+        let relay_client = Arc::new(
+            RelayClient::new(Keys::generate(), relay_config)
+                .await
+                .unwrap(),
+        );
+        relay_client.connect().await.unwrap();
+
+        let apns_config = ApnsConfig {
+            enabled: true,
+            key_id: "KEY123".to_string(),
+            team_id: "TEAM456".to_string(),
+            private_key_path: String::new(),
+            environment: crate::config::ApnsEnvironment::Sandbox,
+            bundle_id: "com.example.app".to_string(),
+            payload_mode: Default::default(),
+            alert_title: String::new(),
+            alert_body: String::new(),
+            collapse_id: String::new(),
+        };
+        let push_dispatcher = Arc::new(PushDispatcher::new(
+            Some(ApnsClient::mock(apns_config, true)),
+            None,
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let config = HealthConfig {
+            enabled: true,
+            bind_address: addr.to_string(),
+        };
+        let server = HealthServer::new(
+            config,
+            relay_client.clone(),
+            push_dispatcher,
+            Metrics::disabled(),
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_handle = tokio::spawn(async move { server.run(shutdown_rx).await });
+        let client = reqwest::Client::new();
+        let url = format!("http://{}/ready", addr);
+
+        let response = wait_for_server_response(&client, url.clone()).await;
+        assert_eq!(response.status(), 503);
+        let body: ReadyResponse = response.json().await.unwrap();
+        assert!(body.relays_connected);
+        assert!(!body.relays_subscribed);
+
+        mark_relay_live(&relay_client, &relay_url).await;
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: ReadyResponse = response.json().await.unwrap();
+        assert!(body.relays_subscribed);
+
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    }
+
     #[tokio::test]
     async fn test_ready_endpoint_ready() {
         use crate::config::ApnsConfig;
@@ -775,6 +871,7 @@ mod tests {
         let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
         // Connect to the relay so is_connected() returns true
         relay_client.connect().await.unwrap();
+        mark_relay_live(&relay_client, &relay_url).await;
 
         // Create mock APNs client that is configured
         let apns_config = ApnsConfig {
@@ -850,6 +947,7 @@ mod tests {
 
         let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
         relay_client.connect().await.unwrap();
+        mark_relay_live(&relay_client, &relay_url).await;
 
         let apns_config = ApnsConfig {
             enabled: true,

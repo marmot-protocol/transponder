@@ -136,7 +136,7 @@ src/
 
 ### Health Server (server/health.rs)
 - `/health` - Always returns 200 OK (liveness)
-- `/ready` - Returns 200 if relays connected AND at least one push service configured
+- `/ready` - Returns 200 if a relay has a live gift-wrap subscription (EOSE received) AND at least one push service is configured and delivering
 - `/metrics` - Prometheus metrics endpoint (when metrics enabled)
 
 ### Metrics (metrics.rs)

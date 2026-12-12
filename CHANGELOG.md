@@ -8,6 +8,14 @@
 - Added `server.push_v2_kem_keys_file` / `TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE` (and an inline `server.push_v2_kem_keys` secret). The file holds the active KEM seed first and any grace-retained seeds after it, so tokens sealed to a rotated-out key keep decrypting. Without a key, v2 stays disabled and startup logs a warning.
 - Added `transponder generate-push-v2-key` to write a new KEM seed to a `0600` file, and `transponder push-v2-public-key [--json]` to print the client-facing values: the server Nostr pubkey, the active `server_kem_pk`, and its `server_key_id`.
 - Added the `transponder_triggers_parsed_total{version}` counter.
+- Added the `transponder_relay_live_subscriptions` gauge and the `relays_subscribed` readiness field.
+
+### Fixed
+
+- Re-subscribe on any relay `CLOSED` of the live gift-wrap subscription, not only `auth-required`. A relay that closed it for another reason, such as `rate-limited`, stayed connected but delivered no triggers until it disconnected.
+- Retry a relay's first live subscription when the REQ cannot be sent, instead of leaving that connected relay deaf until it reconnects.
+- `/ready` now requires at least one relay with a live gift-wrap subscription (EOSE received), not just a connected socket, so a deaf instance no longer reports ready.
+- Retry the kind 10050 inbox relay list with capped backoff when no relay accepts it at startup, instead of waiting for the next restart.
 
 ### Security
 
