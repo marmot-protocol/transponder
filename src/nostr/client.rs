@@ -2003,6 +2003,36 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
+    #[test]
+    fn a_maximal_gift_wrap_fits_the_relay_limit_after_relay_escaping() {
+        use base64::prelude::*;
+
+        // Random base64 at the gift-wrap ceiling, as a relay that escapes
+        // every `+` and `/` would frame it.
+        let content = BASE64_STANDARD.encode(
+            (0..crate::crypto::nip59::MAX_GIFT_WRAP_CONTENT_LEN / 4 * 3)
+                .map(|_| rand::random::<u8>())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            content.len(),
+            crate::crypto::nip59::MAX_GIFT_WRAP_CONTENT_LEN
+        );
+        let event = EventBuilder::new(Kind::GiftWrap, content)
+            .tag(Tag::public_key(Keys::generate().public_key()))
+            .finalize(&Keys::generate())
+            .unwrap();
+        let message = format!(r#"["EVENT","{}",{}]"#, "a".repeat(64), event.as_json())
+            .replace('+', "\\u002B")
+            .replace('/', "\\u002F");
+
+        assert!(
+            message.len() <= MAX_RELAY_MESSAGE_LEN,
+            "{} > {MAX_RELAY_MESSAGE_LEN}",
+            message.len()
+        );
+    }
+
     #[tokio::test]
     async fn oversized_relay_messages_never_reach_the_event_loop() {
         use nostr_sdk::local_relay::LocalRelay;
