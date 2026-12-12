@@ -576,6 +576,12 @@ impl PushDispatcher {
                         });
                     }
                     Some(PushMessage::Shutdown) => {
+                        // Every notification admitted ahead of the marker has
+                        // now been spawned. Close this lane's active-HTTP
+                        // semaphore here rather than after every lane stops,
+                        // so its retries parked in backoff cannot reacquire a
+                        // slot and send again while another lane still drains.
+                        ctx.semaphore.close();
                         debug!("Push dispatcher received shutdown signal");
                         break;
                     }
@@ -832,10 +838,19 @@ impl PushDispatcher {
             // bounded-channel send; concurrent dispatchers can now observe
             // shutdown and fail fast. Each marker is placed behind every
             // previously admitted notification in its lane, so each loop spawns
-            // all of them before it exits. Lanes drain independently, so a send
-            // that waits for room in one lane never blocks another.
+            // all of them, then closes its own semaphore, before it exits.
+            // Offer every lane its marker before waiting on any full lane, so
+            // one backed-up lane cannot delay another lane's shutdown.
+            let mut full_lanes = Vec::new();
             for lane in &self.lanes {
-                let _ = lane.sender.send(PushMessage::Shutdown).await;
+                if let Err(mpsc::error::TrySendError::Full(marker)) =
+                    lane.sender.try_send(PushMessage::Shutdown)
+                {
+                    full_lanes.push((lane, marker));
+                }
+            }
+            for (lane, marker) in full_lanes {
+                let _ = lane.sender.send(marker).await;
             }
 
             for handle in dispatcher_handles.drain(..) {
@@ -844,9 +859,9 @@ impl PushDispatcher {
                 }
             }
 
-            // Every queued send has now become an in-flight task. Close the
-            // active-HTTP semaphores only at this point, waking retries parked
-            // in backoff without causing a queue loop to shed admitted work.
+            // Every queued send has now become an in-flight task. Each loop
+            // closed its semaphore on its marker; close them again here for a
+            // loop that exited because its channel closed instead.
             for lane in &self.lanes {
                 lane.semaphore.close();
             }
@@ -1724,6 +1739,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lane_closes_its_semaphore_as_soon_as_its_own_loop_stops() {
+        let fcm_config = crate::config::FcmConfig {
+            enabled: true,
+            service_account_path: String::new(),
+            project_id: "test-project".to_string(),
+        };
+        let dispatcher = PushDispatcher::new(
+            Some(ApnsClient::mock(mock_apns_config(), true)),
+            Some(FcmClient::mock(fcm_config, true)),
+        );
+
+        // Stopping FCM's loop must stop its parked retries from reacquiring a
+        // slot, even while the APNs lane is still running.
+        dispatcher.close_lane_for_test(Platform::Fcm).await;
+
+        assert!(dispatcher.test_lane(Platform::Fcm).semaphore.is_closed());
+        assert!(!dispatcher.test_lane(Platform::Apns).semaphore.is_closed());
+    }
+
+    #[tokio::test]
     async fn test_has_apns_unconfigured_client() {
         use crate::config::ApnsConfig;
         use crate::push::ApnsClient;
@@ -2317,15 +2352,19 @@ mod tests {
             let payloads = repeated_apns_payloads(4);
             assert_eq!(dispatcher.dispatch(payloads).await.unwrap().admitted, 4);
 
-            // Let the worker pool fully drain the batch.
-            tokio::time::sleep(Duration::from_millis(5)).await;
-
-            // The queue is genuinely empty now; the gauge must read exactly 0.
-            // Any value above 0 means decrements were lost to the race and the
-            // counter has drifted upward.
-            assert_eq!(
-                queue_size_metric_value(&metrics),
-                0,
+            // Once the worker drains the batch, the gauge must settle at
+            // exactly 0. Lost decrements leave it above 0 for good, so a bounded
+            // wait still catches the race without relying on a fixed delay.
+            let settled = tokio::time::timeout(Duration::from_secs(2), async {
+                while dispatcher.queue_capacity(Platform::Apns) < MAX_PENDING_QUEUE_SIZE
+                    || queue_size_metric_value(&metrics) != 0
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            assert!(
+                settled.is_ok(),
                 "queue_size gauge drifted above 0 — decrement-after-send race regressed"
             );
         }

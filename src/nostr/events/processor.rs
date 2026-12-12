@@ -1734,7 +1734,10 @@ mod tests {
     async fn a_rejected_provider_share_is_refunded_while_the_rest_is_dispatched() {
         use crate::config::FcmConfig;
         use crate::push::FcmClient;
-        use crate::test_vectors::{GiftWrapBuilder, TestToken};
+        use crate::test_vectors::{
+            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
+        };
+        use base64::prelude::*;
 
         let server_keys = Keys::generate();
         let sender_keys = Keys::generate();
@@ -1770,8 +1773,17 @@ mod tests {
         let processor = EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
             .metrics(metrics.clone())
             .build();
-        let event = GiftWrapBuilder::new(server_keys, sender_keys)
-            .build_with_tokens(vec![TestToken::apns_random(), TestToken::fcm_random()])
+        let encryptor = TokenEncryptor::from_keys(&server_keys);
+        let apns_token = TestToken::apns_random();
+        let fcm_token = TestToken::fcm_random();
+        let apns_encrypted = encryptor.encrypt(&apns_token);
+        let fcm_encrypted = encryptor.encrypt(&fcm_token);
+        let content = NotificationContentBuilder::new(&server_keys)
+            .with_raw_token(BASE64_STANDARD.encode(&apns_encrypted))
+            .with_raw_token(BASE64_STANDARD.encode(&fcm_encrypted))
+            .build();
+        let event = GiftWrapBuilder::new(server_keys.clone(), sender_keys)
+            .build(&content)
             .await;
 
         assert!(processor.process(&event).await.unwrap());
@@ -1785,9 +1797,37 @@ mod tests {
         };
         assert_eq!(dispatched("apns"), 1.0);
         assert_eq!(dispatched("fcm"), 0.0);
-        // Only the queued APNs token keeps its rate-limit charges.
-        assert_eq!(processor.encrypted_token_limiter.len().await, 1);
-        assert_eq!(processor.device_token_limiter.len().await, 1);
+        // Only the queued APNs token keeps its rate-limit charges; the rejected
+        // FCM token's charges are refunded.
+        let hits = |counts: Option<(u32, u32)>| counts.map_or(0, |(_, hour)| hour);
+        for (encrypted, platform, token, expected) in [
+            (&apns_encrypted, Platform::Apns, apns_token, 1),
+            (&fcm_encrypted, Platform::Fcm, fcm_token, 0),
+        ] {
+            let encrypted_key = EventProcessor::hash_bytes(encrypted);
+            let device_key = EventProcessor::hash_device_token_key(&TokenPayload {
+                platform,
+                device_token: token.device_token,
+            });
+            assert_eq!(
+                hits(
+                    processor
+                        .encrypted_token_limiter
+                        .peek_counts(&encrypted_key)
+                        .await
+                ),
+                expected
+            );
+            assert_eq!(
+                hits(
+                    processor
+                        .device_token_limiter
+                        .peek_counts(&device_key)
+                        .await
+                ),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
