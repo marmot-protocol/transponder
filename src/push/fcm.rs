@@ -438,6 +438,10 @@ pub struct FcmClient {
     /// Test-only override for the FCM v1 API base URL (scheme + host + port).
     #[cfg(test)]
     pub(crate) test_fcm_api_base_url: Option<String>,
+    /// Test-only override for [`RetryConfig::fcm`], so tests that exercise
+    /// retries for other contracts need not wait out production backoff.
+    #[cfg(test)]
+    pub(crate) test_retry_config: Option<RetryConfig>,
 }
 
 impl FcmClient {
@@ -494,6 +498,8 @@ impl FcmClient {
             metrics,
             #[cfg(test)]
             test_fcm_api_base_url: None,
+            #[cfg(test)]
+            test_retry_config: None,
         })
     }
 
@@ -534,7 +540,10 @@ impl FcmClient {
     /// or `Err` for other failures.
     ///
     /// This method automatically retries transient failures (408, 429, 5xx)
-    /// with exponential backoff.
+    /// with exponential backoff under [`RetryConfig::fcm`]: it honors
+    /// `Retry-After`, waits at least 60 seconds after a `429` without one and
+    /// at least 10 seconds before any other retry, and drops the push once a
+    /// retry would land past [`retry::FCM_DELIVERY_DEADLINE`].
     ///
     /// When `backoff_permit` is `Some`, the dispatcher concurrency permit is
     /// released during backoff sleeps and re-acquired before each retry, so a
@@ -558,7 +567,13 @@ impl FcmClient {
         // push_request_duration_seconds counts notifications rather than HTTP
         // attempts (issue #168). Per-attempt HTTP status stays in
         // handle_response.
-        let retry_config = RetryConfig::default();
+        #[cfg(test)]
+        let retry_config = self
+            .test_retry_config
+            .clone()
+            .unwrap_or_else(RetryConfig::fcm);
+        #[cfg(not(test))]
+        let retry_config = RetryConfig::fcm();
         let start = Instant::now();
         let result = retry::with_retry(
             &retry_config,
@@ -901,6 +916,8 @@ impl FcmClient {
             token_cache,
             metrics: Metrics::disabled(),
             test_fcm_api_base_url: None,
+            #[cfg(test)]
+            test_retry_config: None,
         }
     }
 
@@ -933,6 +950,12 @@ mod tests {
     use crate::test_metrics::{counter_value, histogram_sample_count};
     use wiremock::matchers::{body_partial_json, header, method, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Production FCM backoff waits 10-60s; tests of other contracts use the
+    /// shared 100 ms curve instead. FCM retry timing is covered in `retry`.
+    fn fast_retry_config() -> RetryConfig {
+        RetryConfig::default()
+    }
 
     fn zeroizing_token(token: &str) -> Zeroizing<String> {
         Zeroizing::new(token.to_owned())
@@ -1449,6 +1472,7 @@ mod tests {
         let mut client = FcmClient::mock(config, true);
         client.metrics = metrics.clone();
         client.test_fcm_api_base_url = Some(mock_server.uri());
+        client.test_retry_config = Some(fast_retry_config());
         client
             .seed_token("cached", SystemTime::now() + Duration::from_secs(3600))
             .await;
@@ -2745,6 +2769,8 @@ LTP/MQIxLydQxT4+jx2NBu0=
             token_cache,
             metrics: Metrics::disabled(),
             test_fcm_api_base_url: None,
+            #[cfg(test)]
+            test_retry_config: None,
         }
     }
 
@@ -3147,6 +3173,7 @@ LTP/MQIxLydQxT4+jx2NBu0=
         let mut client = mock_client_with_rsa_service_account("test-project");
         client.set_test_oauth_token_url(mock_server.uri());
         client.test_fcm_api_base_url = Some(mock_server.uri());
+        client.test_retry_config = Some(fast_retry_config());
 
         let result = client.send(zeroizing_token("device-token-123"), None).await;
         assert!(

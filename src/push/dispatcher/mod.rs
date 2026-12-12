@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 use zeroize::Zeroizing;
 
@@ -108,6 +109,8 @@ struct DispatchWorkerContext {
     /// Live-task limit (held for a task's whole life; see [`MAX_LIVE_SEND_TASKS`]).
     live_task_semaphore: Arc<Semaphore>,
     inflight: Arc<InFlightTracker>,
+    /// Cancelled at shutdown so retries parked in provider backoff are shed.
+    backoff_shutdown: CancellationToken,
     /// Passive per-provider delivery-health signal (see [`DeliveryHealth`]).
     delivery_health: Arc<DeliveryHealth>,
     metrics: Metrics,
@@ -177,6 +180,7 @@ pub struct PushDispatcher {
     admission_lock: tokio::sync::Mutex<()>,
     dispatcher_handles: tokio::sync::Mutex<Vec<JoinHandle<()>>>,
     inflight: Arc<InFlightTracker>,
+    backoff_shutdown: CancellationToken,
     delivery_health: Arc<DeliveryHealth>,
     metrics: Metrics,
 }
@@ -212,6 +216,7 @@ impl PushDispatcher {
         let fcm_client = fcm_client.map(Arc::new);
         let shutting_down = Arc::new(AtomicBool::new(false));
         let inflight = Arc::new(InFlightTracker::new());
+        let backoff_shutdown = CancellationToken::new();
         let delivery_health = Arc::new(DeliveryHealth::default());
 
         let mut lanes = Vec::new();
@@ -244,6 +249,7 @@ impl PushDispatcher {
                 semaphore: semaphore.clone(),
                 live_task_semaphore: live_task_semaphore.clone(),
                 inflight: inflight.clone(),
+                backoff_shutdown: backoff_shutdown.clone(),
                 delivery_health: delivery_health.clone(),
                 metrics: metrics.clone(),
             };
@@ -269,6 +275,7 @@ impl PushDispatcher {
             admission_lock: tokio::sync::Mutex::new(()),
             dispatcher_handles: tokio::sync::Mutex::new(dispatcher_handles),
             inflight,
+            backoff_shutdown,
             delivery_health,
             metrics,
         }
@@ -548,10 +555,10 @@ impl PushDispatcher {
                             platform: ctx.platform,
                             // Backoff can release the active-HTTP slot while
                             // the live-task permit remains held throughout.
-                            backoff_permit: Some(crate::push::retry::BackoffPermit::new(
-                                semaphore.clone(),
-                                permit,
-                            )),
+                            backoff_permit: Some(
+                                crate::push::retry::BackoffPermit::new(semaphore.clone(), permit)
+                                    .with_shutdown(ctx.backoff_shutdown.clone()),
+                            ),
                             live_task_permit: Some(live_task_permit),
                             semaphore,
                             live_task_semaphore,
@@ -828,6 +835,13 @@ impl PushDispatcher {
             let _admission_guard = self.admission_lock.lock().await;
             self.shutting_down.store(true, Ordering::SeqCst);
         }
+
+        // Shed retries parked in provider backoff now, before waiting on the
+        // queue loops. FCM backoff lasts minutes, and when sleeping retries hold
+        // every live-task slot of a lane its queue loop cannot reach the
+        // shutdown marker until they wake. Queued first attempts still run; one
+        // that is answered with a retriable status is not retried.
+        self.backoff_shutdown.cancel();
 
         // Serialize shutdown coordination by retaining the handle lock until
         // every queue loop has stopped. A concurrent caller must not close a
@@ -2439,6 +2453,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 3,
             initial_backoff: Duration::from_millis(600),
+            ..RetryConfig::default()
         };
         let attempts = Arc::new(AtomicU32::new(0));
         let attempts_op = attempts.clone();
@@ -2648,6 +2663,91 @@ mod tests {
             dispatcher.dispatch(fcm_test_payloads(1)).await.is_err(),
             "a batch no lane can admit is an error"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_sheds_retries_parked_in_provider_backoff() {
+        // Sends parked in a long provider backoff must not hold graceful
+        // shutdown open until their sleeps end: FCM backoff can last minutes,
+        // far beyond the shutdown timeout. Fill every live-task slot with
+        // sleeping retries and keep more work queued behind them, so the queue
+        // loop itself is blocked until the retries are shed.
+        use crate::config::ApnsConfig;
+        use crate::push::ApnsClient;
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/3/device/[a-f0-9]+"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "30"))
+            .mount(&mock_server)
+            .await;
+        let apns_config = ApnsConfig {
+            enabled: true,
+            key_id: "KEY123".to_string(),
+            team_id: "TEAM456".to_string(),
+            private_key_path: String::new(),
+            environment: crate::config::ApnsEnvironment::Sandbox,
+            bundle_id: "com.example.app".to_string(),
+            payload_mode: Default::default(),
+            alert_title: String::new(),
+            alert_body: String::new(),
+            collapse_id: String::new(),
+        };
+        let mut client = ApnsClient::mock(apns_config, true);
+        client.test_base_url = Some(mock_server.uri());
+        client
+            .seed_token(
+                "cached",
+                std::time::SystemTime::now() + Duration::from_secs(3600),
+            )
+            .await;
+        let dispatcher = PushDispatcher::new(Some(client), None);
+        let queued_behind = 5;
+        let batch = MAX_LIVE_SEND_TASKS + queued_behind;
+        assert_eq!(
+            dispatcher
+                .dispatch(repeated_apns_payloads(batch))
+                .await
+                .unwrap()
+                .admitted,
+            batch
+        );
+
+        // Wait until every live-task slot holds a send sleeping in backoff
+        // (all active-HTTP permits released) and the rest are still queued.
+        for _ in 0..500 {
+            if dispatcher.available_live_task_permits(Platform::Apns) == 0
+                && dispatcher
+                    .test_lane(Platform::Apns)
+                    .semaphore
+                    .available_permits()
+                    == MAX_CONCURRENT_PUSHES
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(dispatcher.available_live_task_permits(Platform::Apns), 0);
+        assert_eq!(
+            dispatcher
+                .test_lane(Platform::Apns)
+                .semaphore
+                .available_permits(),
+            MAX_CONCURRENT_PUSHES
+        );
+        assert!(dispatcher.queue_capacity(Platform::Apns) < MAX_PENDING_QUEUE_SIZE);
+
+        tokio::time::timeout(Duration::from_secs(5), dispatcher.wait_for_completion())
+            .await
+            .expect("shutdown must not wait out parked provider backoff");
+        assert_eq!(
+            dispatcher.available_live_task_permits(Platform::Apns),
+            MAX_LIVE_SEND_TASKS
+        );
+        // Queued sends still got their first attempt before shutdown finished.
+        assert_eq!(mock_server.received_requests().await.unwrap().len(), batch);
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::error::Error;
@@ -20,6 +21,7 @@ use crate::metrics::Metrics;
 pub struct BackoffPermit {
     semaphore: Arc<Semaphore>,
     permit: Option<OwnedSemaphorePermit>,
+    shutdown: Option<CancellationToken>,
 }
 
 impl BackoffPermit {
@@ -30,6 +32,37 @@ impl BackoffPermit {
         Self {
             semaphore,
             permit: Some(permit),
+            shutdown: None,
+        }
+    }
+
+    /// Abandon backoff sleeps as soon as `shutdown` is cancelled.
+    ///
+    /// Provider backoff can last minutes (FCM asks for at least 60 seconds
+    /// after a `429`), far longer than the graceful-shutdown timeout. The
+    /// dispatcher cancels this token when it closes the active-HTTP semaphore,
+    /// so a parked retry is shed immediately instead of holding the drain open
+    /// until its sleep ends.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Sleep for `duration`, returning `false` if shutdown interrupted it.
+    async fn sleep_unless_shutdown(&self, duration: Duration) -> bool {
+        match &self.shutdown {
+            Some(shutdown) => {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => false,
+                    () = sleep(duration) => true,
+                }
+            }
+            None => {
+                sleep(duration).await;
+                true
+            }
         }
     }
 
@@ -92,6 +125,29 @@ const MIN_RETRY_BACKOFF: Duration = DEFAULT_INITIAL_BACKOFF;
 /// Maximum randomized jitter applied to a retry sleep.
 const MAX_RETRY_JITTER: Duration = Duration::from_secs(1);
 
+/// FCM's minimum wait after a `429` that carries no `Retry-After`.
+///
+/// Google: "If no retry-after header is set, default to 60 seconds."
+pub const FCM_THROTTLE_INITIAL_BACKOFF: Duration = Duration::from_secs(60);
+
+/// FCM's minimum wait before retrying any other failed request.
+///
+/// Google: "Wait at least 10 seconds before retrying a failed request."
+pub const FCM_INITIAL_BACKOFF: Duration = Duration::from_secs(10);
+
+/// Largest single locally computed FCM backoff sleep.
+pub const FCM_MAX_BACKOFF: Duration = Duration::from_secs(240);
+
+/// How long an FCM push may keep retrying before it is no longer worth sending.
+///
+/// Google asks senders to "set a maximum interval for dropping requests that
+/// are no longer timely". A content-free wake is useful only while it is
+/// close to the message that caused it; the next message sends a fresh wake.
+/// Five minutes allows two throttled retries (60s, then 120s) or three
+/// server-error retries (10s, 20s, 40s), and bounds how long a send task holds
+/// a decrypted device token and a live-task slot.
+pub const FCM_DELIVERY_DEADLINE: Duration = Duration::from_secs(300);
+
 /// Configuration for retry behavior.
 #[derive(Debug, Clone)]
 pub struct RetryConfig {
@@ -99,6 +155,19 @@ pub struct RetryConfig {
     pub max_retries: u32,
     /// Initial backoff duration (doubles with each retry).
     pub initial_backoff: Duration,
+    /// Initial backoff for a `429` that carries no `Retry-After`, doubling
+    /// with each retry. `None` uses [`Self::initial_backoff`].
+    pub throttle_initial_backoff: Option<Duration>,
+    /// Cap on a single locally computed backoff sleep.
+    pub max_backoff: Duration,
+    /// Total backoff a logical push may spend before it is dropped.
+    ///
+    /// When `Some`, a provider `Retry-After` is honored in full (never
+    /// shortened) and any retry whose sleep would take the cumulative wait
+    /// past this deadline is dropped instead of sent early. When `None`,
+    /// provider hints share the [`MAX_RETRY_AFTER`] budget and retries continue
+    /// on local backoff once it is spent.
+    pub delivery_deadline: Option<Duration>,
 }
 
 impl Default for RetryConfig {
@@ -106,6 +175,9 @@ impl Default for RetryConfig {
         Self {
             max_retries: DEFAULT_MAX_RETRIES,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
+            throttle_initial_backoff: None,
+            max_backoff: MAX_BACKOFF,
+            delivery_deadline: None,
         }
     }
 }
@@ -121,7 +193,58 @@ impl RetryConfig {
         Self {
             max_retries: TRANSPORT_MAX_RETRIES,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
+            throttle_initial_backoff: None,
+            max_backoff: MAX_BACKOFF,
+            delivery_deadline: None,
         }
+    }
+
+    /// Provider retry policy for FCM HTTP v1 sends.
+    ///
+    /// Follows Google's published retry guidance: honor `Retry-After`, wait 60
+    /// seconds after a `429` without one, wait at least 10 seconds before any
+    /// other retry, back off exponentially with jitter, and drop requests that
+    /// are no longer timely (see [`FCM_DELIVERY_DEADLINE`]).
+    #[must_use]
+    pub const fn fcm() -> Self {
+        Self {
+            max_retries: DEFAULT_MAX_RETRIES,
+            initial_backoff: FCM_INITIAL_BACKOFF,
+            throttle_initial_backoff: Some(FCM_THROTTLE_INITIAL_BACKOFF),
+            max_backoff: FCM_MAX_BACKOFF,
+            delivery_deadline: Some(FCM_DELIVERY_DEADLINE),
+        }
+    }
+
+    /// Locally computed backoff before retry number `retry` (1-based).
+    fn fallback_backoff(&self, status_code: u16, retry: u32) -> Duration {
+        let initial = if status_code == 429 {
+            self.throttle_initial_backoff
+                .unwrap_or(self.initial_backoff)
+        } else {
+            self.initial_backoff
+        };
+        self.doubled_backoff(initial, retry)
+    }
+
+    fn doubled_backoff(&self, initial: Duration, retry: u32) -> Duration {
+        let factor = 2_u32.saturating_pow(retry.saturating_sub(1));
+        initial.saturating_mul(factor).min(self.max_backoff)
+    }
+}
+
+/// `408` and `429` are provider backpressure; everything else retriable is a
+/// provider fault.
+const fn is_throttle_status(status_code: u16) -> bool {
+    matches!(status_code, 408 | 429)
+}
+
+/// Outcome reported when a retriable failure is not retried again.
+const fn exhausted_outcome(status_code: u16) -> PushSendOutcome {
+    if is_throttle_status(status_code) {
+        PushSendOutcome::Throttled
+    } else {
+        PushSendOutcome::RetriesExhausted
     }
 }
 
@@ -191,8 +314,8 @@ where
     Fut: std::future::Future<Output = SendAttemptResult>,
 {
     let mut retries = 0;
-    let mut backoff = config.initial_backoff;
     let mut retry_after_budget_remaining = MAX_RETRY_AFTER;
+    let mut waited = Duration::ZERO;
     // One-shot budget for retrying after a provider auth rejection with a
     // freshly minted credential (issue #85). Tracked separately from the
     // transient-retry budget so an auth recovery does not consume (or get
@@ -230,23 +353,49 @@ where
                 status_code,
                 retry_after,
             } if retries < config.max_retries => {
-                retries += 1;
+                let retry = retries + 1;
+                let wait_duration = match config.delivery_deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_sub(waited);
+                        let Some(wait) = deadline_sleep_duration(
+                            config,
+                            remaining,
+                            status_code,
+                            retry,
+                            retry_after,
+                        ) else {
+                            warn!(
+                                service = service_name,
+                                status_code = status_code,
+                                retries = retries,
+                                "Dropping push notification: next retry would miss its delivery deadline"
+                            );
+                            return Ok(exhausted_outcome(status_code));
+                        };
+                        wait
+                    }
+                    None => {
+                        // Honor provider-supplied Retry-After values, but floor
+                        // zero or tiny values, cap at MAX_RETRY_AFTER (untrusted
+                        // input), and jitter every sleep so concurrent failures
+                        // do not retry in synchronized waves. Locally-computed
+                        // exponential backoff is capped separately. The fallback
+                        // advances on every retry so repeated tiny Retry-After
+                        // values degrade gracefully once the header stops.
+                        let sleep_plan = retry_sleep_duration_with_budget(
+                            retry_after,
+                            config.fallback_backoff(status_code, retry),
+                            retry_after_budget_remaining,
+                        );
+                        retry_after_budget_remaining = retry_after_budget_remaining
+                            .saturating_sub(sleep_plan.retry_after_budget_used);
+                        sleep_plan.duration
+                    }
+                };
+                retries = retry;
+                waited = waited.saturating_add(wait_duration);
 
                 metrics.record_push_retry(retry_metric_platform(service_name), "provider");
-
-                // Honor provider-supplied Retry-After values, but floor zero
-                // or tiny values, cap at MAX_RETRY_AFTER (untrusted input),
-                // and jitter every sleep so concurrent failures do not retry
-                // in synchronized waves. Locally-computed exponential backoff
-                // is capped separately at MAX_BACKOFF.
-                let sleep_plan = retry_sleep_duration_with_budget(
-                    retry_after,
-                    backoff,
-                    retry_after_budget_remaining,
-                );
-                retry_after_budget_remaining =
-                    retry_after_budget_remaining.saturating_sub(sleep_plan.retry_after_budget_used);
-                let wait_duration = sleep_plan.duration;
 
                 warn!(
                     service = service_name,
@@ -262,20 +411,16 @@ where
                 if let Some(permit) = backoff_permit.as_deref_mut() {
                     permit.release();
                     permit.update_available_metric(&metrics, retry_metric_platform(service_name));
-                    sleep(wait_duration).await;
-                    if permit.reacquire().await.is_err() {
-                        // Semaphore closed (shutdown): shed this request without
-                        // classifying it as a dead device token.
+                    let slept = permit.sleep_unless_shutdown(wait_duration).await;
+                    if !slept || permit.reacquire().await.is_err() {
+                        // Shutdown: shed this request without classifying it
+                        // as a dead device token.
                         return Ok(PushSendOutcome::RetriesExhausted);
                     }
                     permit.update_available_metric(&metrics, retry_metric_platform(service_name));
                 } else {
                     sleep(wait_duration).await;
                 }
-
-                // Advance the fallback backoff every time so repeated tiny
-                // Retry-After values degrade gracefully once the header stops.
-                backoff = (backoff * 2).min(MAX_BACKOFF);
             }
             SendAttemptResult::Retriable { status_code, .. } => {
                 warn!(
@@ -284,15 +429,39 @@ where
                     retries = retries,
                     "Max retries exceeded for push notification"
                 );
-                return Ok(if matches!(status_code, 408 | 429) {
-                    PushSendOutcome::Throttled
-                } else {
-                    PushSendOutcome::RetriesExhausted
-                });
+                return Ok(exhausted_outcome(status_code));
             }
             SendAttemptResult::Permanent(e) => return Err(e),
         }
     }
+}
+
+/// Sleep before retry number `retry` under a delivery-deadline policy, or
+/// `None` when the provider's minimum wait does not fit in `remaining`.
+///
+/// A provider `Retry-After` is a minimum and is never shortened; it is floored
+/// at the provider's general retry curve so repeated tiny hints still back off
+/// exponentially (issue #269). Without a hint, a `429` uses the throttle curve
+/// (FCM: 60s, 120s, ...). Jitter is always additive here, because every base
+/// is a provider-requested minimum. It spans up to a quarter of the base, so a
+/// burst of throttled sends spreads its retries over seconds rather than
+/// retrying in one wave, but never pushes a retry that fits past the deadline.
+fn deadline_sleep_duration(
+    config: &RetryConfig,
+    remaining: Duration,
+    status_code: u16,
+    retry: u32,
+    retry_after: Option<Duration>,
+) -> Option<Duration> {
+    let base = match retry_after {
+        Some(hint) => hint.max(config.doubled_backoff(config.initial_backoff, retry)),
+        None => config.fallback_backoff(status_code, retry),
+    };
+    if base > remaining {
+        return None;
+    }
+    let jitter = (base / 4).mul_f64(rand::random_range(0.0..1.0));
+    Some(base.saturating_add(jitter.min(remaining - base)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -850,6 +1019,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 2,
             initial_backoff: Duration::from_millis(1),
+            ..RetryConfig::default()
         };
         let attempt_count = Arc::new(AtomicU32::new(0));
         let attempt_count_clone = attempt_count.clone();
@@ -891,6 +1061,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 1,
             initial_backoff: Duration::from_millis(1),
+            ..RetryConfig::default()
         };
         let client = Client::new();
         let metrics = Metrics::disabled();
@@ -932,6 +1103,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 3,
             initial_backoff: Duration::from_millis(1),
+            ..RetryConfig::default()
         };
         let client = Client::new();
         let metrics = Metrics::disabled();
@@ -995,6 +1167,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 3,
             initial_backoff: Duration::from_millis(1), // Very short for testing
+            ..RetryConfig::default()
         };
         let attempt_count = Arc::new(AtomicU32::new(0));
         let attempt_count_clone = attempt_count.clone();
@@ -1031,6 +1204,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 2,
             initial_backoff: Duration::from_millis(1),
+            ..RetryConfig::default()
         };
         let attempt_count = Arc::new(AtomicU32::new(0));
         let attempt_count_clone = attempt_count.clone();
@@ -1091,6 +1265,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 1,
             initial_backoff: Duration::from_millis(1),
+            ..RetryConfig::default()
         };
 
         let start = std::time::Instant::now();
@@ -1157,6 +1332,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 3,
             initial_backoff: Duration::from_millis(100),
+            ..RetryConfig::default()
         };
         let attempt_count = Arc::new(AtomicU32::new(0));
         let attempt_count_clone = attempt_count.clone();
@@ -1255,6 +1431,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 2,
             initial_backoff: Duration::from_millis(1),
+            ..RetryConfig::default()
         };
         let metrics = Metrics::new().unwrap();
         let attempt_count = Arc::new(AtomicU32::new(0));
@@ -1291,6 +1468,192 @@ mod tests {
         assert!(!families.is_empty());
     }
 
+    /// Run `with_retry` under the FCM policy against a scripted sequence of
+    /// attempt results (the last one repeats), on a paused clock. Returns the
+    /// outcome and the paused-clock offset of each attempt.
+    async fn run_fcm_script(
+        script: Vec<(u16, Option<Duration>)>,
+    ) -> (crate::error::Result<PushSendOutcome>, Vec<Duration>) {
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let attempts_op = attempts.clone();
+        let outcome = with_retry(
+            &RetryConfig::fcm(),
+            "FCM",
+            || {
+                let attempts = attempts_op.clone();
+                let script = script.clone();
+                async move {
+                    let mut attempts = attempts.lock().unwrap();
+                    let index = attempts.len().min(script.len() - 1);
+                    attempts.push(start.elapsed());
+                    match script[index] {
+                        (200, _) => SendAttemptResult::Success(true),
+                        (status_code, retry_after) => SendAttemptResult::Retriable {
+                            status_code,
+                            retry_after,
+                        },
+                    }
+                }
+            },
+            None,
+            Metrics::disabled(),
+        )
+        .await;
+        let attempts = attempts.lock().unwrap().clone();
+        (outcome, attempts)
+    }
+
+    fn assert_gap(attempts: &[Duration], index: usize, min: Duration, max: Duration) {
+        let gap = attempts[index] - attempts[index - 1];
+        assert!(
+            gap >= min && gap <= max,
+            "gap before attempt {index} was {gap:?}, expected {min:?}..={max:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fcm_waits_a_minute_after_a_429_without_retry_after() {
+        let (outcome, attempts) = run_fcm_script(vec![(429, None), (200, None)]).await;
+
+        assert_eq!(outcome.unwrap(), PushSendOutcome::Sent);
+        assert_eq!(attempts.len(), 2);
+        assert_gap(
+            &attempts,
+            1,
+            Duration::from_secs(60),
+            Duration::from_secs(75),
+        );
+    }
+
+    #[tokio::test]
+    async fn fcm_backs_off_exponentially_and_drops_a_throttled_push_at_its_deadline() {
+        let (outcome, attempts) = run_fcm_script(vec![(429, None)]).await;
+
+        // 60s, then 120s; a third retry after another 240s would land past
+        // the five-minute delivery deadline, so the push is dropped instead.
+        assert_eq!(outcome.unwrap(), PushSendOutcome::Throttled);
+        assert_eq!(attempts.len(), 3);
+        assert_gap(
+            &attempts,
+            1,
+            Duration::from_secs(60),
+            Duration::from_secs(75),
+        );
+        assert_gap(
+            &attempts,
+            2,
+            Duration::from_secs(120),
+            Duration::from_secs(150),
+        );
+        assert!(attempts[2] <= FCM_DELIVERY_DEADLINE);
+    }
+
+    #[tokio::test]
+    async fn fcm_honors_a_retry_after_longer_than_the_legacy_cap() {
+        let hint = MAX_RETRY_AFTER + Duration::from_secs(30);
+        let (outcome, attempts) = run_fcm_script(vec![(429, Some(hint)), (200, None)]).await;
+
+        assert_eq!(outcome.unwrap(), PushSendOutcome::Sent);
+        assert_gap(&attempts, 1, hint, hint + hint / 4);
+    }
+
+    #[tokio::test]
+    async fn fcm_drops_a_push_whose_retry_after_lands_past_the_deadline() {
+        let hint = FCM_DELIVERY_DEADLINE + Duration::from_secs(1);
+        let (outcome, attempts) = run_fcm_script(vec![(429, Some(hint)), (200, None)]).await;
+
+        assert_eq!(outcome.unwrap(), PushSendOutcome::Throttled);
+        assert_eq!(attempts, vec![Duration::ZERO]);
+    }
+
+    #[tokio::test]
+    async fn fcm_waits_ten_seconds_before_retrying_a_server_error() {
+        let (outcome, attempts) =
+            run_fcm_script(vec![(503, None), (503, Some(Duration::ZERO)), (200, None)]).await;
+
+        assert_eq!(outcome.unwrap(), PushSendOutcome::Sent);
+        assert_gap(
+            &attempts,
+            1,
+            Duration::from_secs(10),
+            Duration::from_millis(12_500),
+        );
+        // A zero Retry-After does not shorten the doubling server-error curve.
+        assert_gap(
+            &attempts,
+            2,
+            Duration::from_secs(20),
+            Duration::from_secs(25),
+        );
+    }
+
+    #[tokio::test]
+    async fn fcm_retries_a_request_timeout_on_the_server_error_curve() {
+        let (outcome, attempts) = run_fcm_script(vec![(408, None), (200, None)]).await;
+
+        assert_eq!(outcome.unwrap(), PushSendOutcome::Sent);
+        assert_gap(
+            &attempts,
+            1,
+            Duration::from_secs(10),
+            Duration::from_millis(12_500),
+        );
+    }
+
+    #[tokio::test]
+    async fn fcm_retries_a_retry_after_that_fits_the_deadline_only_without_jitter() {
+        // The hint fits the five-minute deadline, but hint + hint/4 would not.
+        // Jitter must shrink to fit rather than drop the retry.
+        let hint = FCM_DELIVERY_DEADLINE - Duration::from_secs(1);
+        let (outcome, attempts) = run_fcm_script(vec![(429, Some(hint)), (200, None)]).await;
+
+        assert_eq!(outcome.unwrap(), PushSendOutcome::Sent);
+        // Tokio timers round up to the next millisecond.
+        let timer_resolution = Duration::from_millis(1);
+        assert_gap(&attempts, 1, hint, FCM_DELIVERY_DEADLINE + timer_resolution);
+    }
+
+    #[tokio::test]
+    async fn backoff_sleep_is_abandoned_when_shutdown_is_cancelled() {
+        tokio::time::pause();
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let shutdown = CancellationToken::new();
+        let mut bp = BackoffPermit::new(sem.clone(), permit).with_shutdown(shutdown.clone());
+        let attempt_count = Arc::new(AtomicU32::new(0));
+        let attempt_count_op = attempt_count.clone();
+        let start = tokio::time::Instant::now();
+
+        let task = tokio::spawn(async move {
+            with_retry(
+                &RetryConfig::fcm(),
+                "FCM",
+                || {
+                    let count = attempt_count_op.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        SendAttemptResult::Retriable {
+                            status_code: 429,
+                            retry_after: None,
+                        }
+                    }
+                },
+                Some(&mut bp),
+                Metrics::disabled(),
+            )
+            .await
+        });
+        wait_for_attempt_count(&attempt_count, 1).await;
+        shutdown.cancel();
+
+        let outcome = task.await.unwrap().unwrap();
+        assert_eq!(outcome, PushSendOutcome::RetriesExhausted);
+        assert_eq!(attempt_count.load(Ordering::SeqCst), 1);
+        assert!(start.elapsed() < FCM_THROTTLE_INITIAL_BACKOFF);
+    }
+
     #[tokio::test]
     async fn test_with_retry_releases_permit_during_backoff() {
         // A single-permit semaphore models one concurrency slot. While the
@@ -1303,6 +1666,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 1,
             initial_backoff: Duration::from_millis(50),
+            ..RetryConfig::default()
         };
 
         let attempt_count = Arc::new(AtomicU32::new(0));
@@ -1375,6 +1739,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 1,
             initial_backoff: Duration::from_millis(50),
+            ..RetryConfig::default()
         };
 
         let attempt_count = Arc::new(AtomicU32::new(0));
@@ -1451,6 +1816,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 3,
             initial_backoff: Duration::from_millis(1),
+            ..RetryConfig::default()
         };
         let attempt_count = Arc::new(AtomicU32::new(0));
         let attempt_count_clone = attempt_count.clone();
@@ -1487,6 +1853,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 2,
             initial_backoff: Duration::from_millis(1),
+            ..RetryConfig::default()
         };
         let attempt_count = Arc::new(AtomicU32::new(0));
         let attempt_count_clone = attempt_count.clone();
@@ -1518,6 +1885,7 @@ mod tests {
         let config = RetryConfig {
             max_retries: 3,
             initial_backoff: Duration::from_millis(1),
+            ..RetryConfig::default()
         };
         let attempt_count = Arc::new(AtomicU32::new(0));
         let attempt_count_clone = attempt_count.clone();

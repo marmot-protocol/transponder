@@ -975,6 +975,7 @@ mod tests {
         let retry_config = RetryConfig {
             max_retries: 3,
             initial_backoff: Duration::from_millis(1),
+            ..RetryConfig::default()
         };
 
         let request_parts = ApnsRequestParts::for_config(&client.config).unwrap();

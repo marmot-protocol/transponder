@@ -19,11 +19,13 @@
 - Reject `marmot-push-v2` padding and other chunks that name no local key before charging the per-token rate limiter. Each v2 trigger used to add fresh, never-reused keys to its bounded cache, evicting real per-token histories.
 - Accept an enabled FCM configuration with a blank `fcm.project_id`, which falls back to the service account's project, as the configuration reference documents ([#260](https://github.com/marmot-protocol/transponder/issues/260) had made it required).
 - Deployment docs back up the `marmot-push-v2` KEM key and keep its native install step optional ([#406](https://github.com/marmot-protocol/transponder/issues/406)).
+- Graceful shutdown no longer waits out push retries parked in provider backoff. Shutdown drops parked retries at once, and queued notifications still get their first attempt.
 
 ### Changed
 
 - APNs and FCM now have separate dispatch lanes, each with its own queue, concurrency limit and live-task limit. Before, the providers shared one queue and one pool, so a throttled or failing FCM could hold every slot and stall APNs delivery. A full lane rejects only its own share of a trigger; the rest is still delivered, and the rejected tokens' rate-limit charges are refunded. Each lane keeps the previous limits, so total capacity doubles when both providers are configured.
 - The push capacity gauges (`transponder_push_queue_size`, `_queue_capacity`, `_semaphore_available`, `_concurrency_limit`, `_live_tasks_available` and `_live_tasks_limit`) now carry a `platform` label, with one series per configured provider. Dashboards and alerts that read them without a label need to sum or select by `platform`.
+- FCM retries now follow Google's published retry guidance. Transponder honors `Retry-After` in full, waits 60 seconds after a `429` without one and at least 10 seconds before any other retry, doubles each wait with jitter, and drops the push once its total backoff would pass five minutes. Previously FCM retried after 100 ms and could retry sooner than a long `Retry-After` asked, which invites further throttling. APNs retry timing is unchanged. `transponder_push_request_duration_seconds`, which includes retry backoff, gains 30, 60, 120 and 300 second buckets.
 
 ### Security
 
