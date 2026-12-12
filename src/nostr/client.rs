@@ -30,18 +30,20 @@ const TOR_FEATURE_ENABLED: bool = false;
 const RELAY_MONITOR_CHANNEL_SIZE: usize = 64;
 
 /// Largest relay message accepted: the largest gift wrap a valid trigger can
-/// produce, plus room for the rest of the event (id, keys, signature, tags)
-/// and the `["EVENT", <subscription id>, ...]` frame.
+/// produce, with the relay's own JSON escaping allowed for, plus room for the
+/// rest of the event (id, keys, signature, tags) and the
+/// `["EVENT", <subscription id>, ...]` frame. About 399 KB.
 ///
 /// The SDK default is 5 MiB. Every relay message is parsed and buffered in
 /// the notification channel before any trigger check runs, so a relay passing
 /// large events could otherwise hold gigabytes in that buffer.
 pub(crate) const MAX_RELAY_MESSAGE_LEN: usize =
-    crate::crypto::nip59::MAX_GIFT_WRAP_CONTENT_LEN + 16 * 1024;
+    crate::crypto::nip59::json_escaped_len_bound(crate::crypto::nip59::MAX_GIFT_WRAP_CONTENT_LEN)
+        + 16 * 1024;
 
 /// Relay notifications buffered for the event loop before it reports lag.
 ///
-/// With [`MAX_RELAY_MESSAGE_LEN`] this bounds the buffer to about 230 MiB of
+/// With [`MAX_RELAY_MESSAGE_LEN`] this bounds the buffer to about 390 MiB of
 /// maximum-size gift wraps. Ordinary triggers are a few kilobytes, and the
 /// event loop drains the buffer with up to 64 concurrent processors.
 const NOTIFICATION_CHANNEL_SIZE: std::num::NonZeroUsize =

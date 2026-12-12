@@ -121,25 +121,43 @@ const MAX_CHUNK_SIZE: usize = if ENCRYPTED_TOKEN_V2_SIZE > ENCRYPTED_TOKEN_SIZE 
 };
 
 /// JSON allowance around a rumor's or seal's content: ids, keys, signature,
-/// timestamp, kind, tags, and any escaping a sender's serializer adds.
+/// timestamp, kind, and tags.
 const NIP59_LAYER_JSON_SLACK: usize = 4096;
 
+/// Upper bound on the length of JSON text that serializes base64-heavy
+/// strings totalling `len` unescaped bytes.
+///
+/// JSON lets a serializer escape any character, and common ones escape some
+/// of the base64 alphabet: .NET writes `+` as `\u002B`, and PHP writes `/` as
+/// `\/`. Escaping every `+` and `/` as a six-byte `\u` sequence grows
+/// ciphertext-derived base64 by about 16% (2/64 of characters, five extra
+/// bytes each), so a 25% allowance keeps such senders' maximal triggers
+/// inside every ceiling below. Serializers that escape more than that are
+/// not supported at the protocol ceiling.
+pub(crate) const fn json_escaped_len_bound(len: usize) -> usize {
+    len.saturating_add(len / 4)
+}
+
 /// Longest rumor JSON a valid notification trigger can produce.
-const MAX_RUMOR_JSON_LEN: usize =
-    max_encoded_token_blob_len(MAX_TOKENS_PER_EVENT, MAX_CHUNK_SIZE) + NIP59_LAYER_JSON_SLACK;
+const MAX_RUMOR_JSON_LEN: usize = json_escaped_len_bound(
+    max_encoded_token_blob_len(MAX_TOKENS_PER_EVENT, MAX_CHUNK_SIZE) + NIP59_LAYER_JSON_SLACK,
+);
 
 /// Longest seal content (the NIP-44 payload carrying the rumor) a valid
 /// notification trigger can produce.
 const MAX_SEAL_CONTENT_LEN: usize = nip44_encoded_len(MAX_RUMOR_JSON_LEN);
 
+/// Longest seal JSON a valid notification trigger can produce.
+const MAX_SEAL_JSON_LEN: usize =
+    json_escaped_len_bound(MAX_SEAL_CONTENT_LEN + NIP59_LAYER_JSON_SLACK);
+
 /// Longest gift-wrap content (the NIP-44 payload carrying the seal) a valid
-/// notification trigger can produce: about 219 KB for 32 v2 chunks.
+/// notification trigger can produce: about 306 KB for 32 v2 chunks.
 ///
 /// Anything longer cannot decrypt to a trigger `parse_trigger` would accept,
 /// so [`Nip59Handler::unwrap`] rejects it before decrypting, and the relay
 /// client sizes its message limit from it.
-pub const MAX_GIFT_WRAP_CONTENT_LEN: usize =
-    nip44_encoded_len(MAX_SEAL_CONTENT_LEN + NIP59_LAYER_JSON_SLACK);
+pub const MAX_GIFT_WRAP_CONTENT_LEN: usize = nip44_encoded_len(MAX_SEAL_JSON_LEN);
 
 /// Base64 length of a NIP-44 v2 payload for a plaintext of `len` bytes.
 ///
@@ -599,6 +617,49 @@ mod tests {
         let gift_wrap = maximal_v2_gift_wrap(&server_keys, &sender_keys);
 
         assert!(gift_wrap.content.len() <= MAX_GIFT_WRAP_CONTENT_LEN);
+        let trigger = handler
+            .unwrap(&gift_wrap)
+            .await
+            .unwrap()
+            .parse_trigger(MAX_TOKENS_PER_EVENT, &[PushVersion::V2])
+            .unwrap();
+        assert_eq!(trigger.version, PushVersion::V2);
+    }
+
+    /// Escape every `+` and `/` as a `\u` sequence, as .NET's default encoder
+    /// does for `+`. Both characters only occur inside base64 strings here.
+    fn escape_base64_json(json: &str) -> String {
+        json.replace('+', "\\u002B").replace('/', "\\u002F")
+    }
+
+    #[tokio::test]
+    async fn test_unwrap_accepts_a_maximal_trigger_from_an_escaping_serializer() {
+        let server_keys = Keys::generate();
+        let sender_keys = Keys::generate();
+        let handler = Nip59Handler::new(server_keys.clone());
+        let blob: Vec<u8> = (0..MAX_TOKENS_PER_EVENT * ENCRYPTED_TOKEN_V2_SIZE)
+            .map(|_| rand::random::<u8>())
+            .collect();
+        let mut rumor = EventBuilder::new(
+            Kind::Custom(KIND_NOTIFICATION_REQUEST),
+            BASE64_STANDARD.encode(blob),
+        )
+        .tag(Tag::parse([TAG_VERSION, VERSION_MARMOT_PUSH_V2]).unwrap())
+        .finalize_unsigned(sender_keys.public_key());
+        rumor.ensure_id();
+
+        let rumor_json = escape_base64_json(&rumor.as_json());
+        assert!(rumor_json.len() > rumor.as_json().len());
+        let seal = EventBuilder::new(
+            Kind::Seal,
+            sender_keys
+                .nip44_encrypt(&server_keys.public_key(), &rumor_json)
+                .unwrap(),
+        )
+        .finalize(&sender_keys)
+        .unwrap();
+        let gift_wrap = wrap_seal_json(&server_keys, &escape_base64_json(&seal.as_json())).await;
+
         let trigger = handler
             .unwrap(&gift_wrap)
             .await
