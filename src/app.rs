@@ -314,8 +314,8 @@ async fn run_event_loop(
     gift_wrap_subscriptions: LiveGiftWrapSubscriptions,
     metrics: Metrics,
 ) -> EventLoopExit {
-    // Consecutive `auth-required` closes per relay, cleared once the relay
-    // delivers EOSE. Keyed only by relays with a current live subscription.
+    // Consecutive closes of the current subscription per relay, cleared once
+    // the relay delivers EOSE. Keyed only by relays with a current live subscription.
     let mut closed_retries: BTreeMap<RelayUrl, ClosedRetry> = BTreeMap::new();
     loop {
         tokio::select! {
@@ -2262,6 +2262,74 @@ mod tests {
             .expect("the retry loop must stop on shutdown")
             .unwrap();
         relay_client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_startup_subscribes_and_advertises_the_inbox_list_once() {
+        // Startup subscribes, then advertises the kind 10050 list in the
+        // background; the retry loop ends as soon as a relay accepts it,
+        // without waiting for shutdown.
+        use nostr_sdk::local_relay::MockRelay;
+
+        let mock = MockRelay::run().await.unwrap();
+        let relay_url = mock.url().await;
+        let keys = Keys::generate();
+        let relay_client = Arc::new(
+            RelayClient::new(
+                keys.clone(),
+                crate::config::RelayConfig {
+                    clearnet: vec![relay_url.to_string()],
+                    allow_unencrypted_clearnet_relays: true,
+                    ..test_relay_client_config()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        relay_client.connect().await.unwrap();
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        finish_relay_startup(relay_client.clone(), keys.public_key(), shutdown_rx.clone())
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            publish_inbox_relays_with_retry(
+                relay_client.clone(),
+                shutdown_rx,
+                Duration::from_secs(3600),
+            ),
+        )
+        .await
+        .expect("an accepted publication must end the retry loop");
+
+        let observer = nostr_sdk::prelude::Client::default();
+        observer.add_relay(&relay_url).await.unwrap();
+        observer.connect().await;
+        let lists = observer
+            .fetch_events(
+                Filter::new()
+                    .kind(Kind::Custom(10050))
+                    .author(keys.public_key()),
+            )
+            .timeout(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!lists.is_empty(), "the inbox relay list must be published");
+
+        observer.disconnect().await;
+        relay_client.disconnect().await.unwrap();
+    }
+
+    #[test]
+    fn closed_reason_prefix_reports_only_machine_readable_prefixes() {
+        assert_eq!(
+            closed_reason_prefix("rate-limited: slow down"),
+            "rate-limited"
+        );
+        assert_eq!(closed_reason_prefix("Rate Limited: slow down"), "unknown");
+        assert_eq!(closed_reason_prefix(""), "unknown");
+        assert_eq!(closed_reason_prefix(&"a".repeat(33)), "unknown");
     }
 
     #[tokio::test(start_paused = true)]
