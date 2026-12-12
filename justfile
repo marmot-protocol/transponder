@@ -63,7 +63,8 @@ check-tor:
 
 # Run clippy lints
 lint:
-    cargo clippy -- -D warnings
+    cargo clippy --all-targets -- -D warnings
+    cargo clippy --all-targets --features tor -- -D warnings
 
 # Run dependency vulnerability audit
 audit:

@@ -516,7 +516,8 @@ pub struct FcmConfig {
     #[serde(default)]
     pub service_account_path: String,
 
-    /// FCM project ID.
+    /// FCM project ID override. Defaults to the service account's
+    /// `project_id` when empty.
     #[serde(default)]
     pub project_id: String,
 }
@@ -1455,25 +1456,14 @@ impl ApnsConfig {
 
 impl FcmConfig {
     /// Rejects enabled FCM configuration that is missing required credentials.
+    ///
+    /// `fcm.project_id` is not required: when blank, the client uses the
+    /// service account's `project_id`, which a service-account file must have.
     fn validate(&self) -> std::result::Result<(), config::ConfigError> {
-        if !self.enabled {
-            return Ok(());
-        }
-
-        let required_fields = [
-            (
-                "fcm.service_account_path",
-                self.service_account_path.as_str(),
-            ),
-            ("fcm.project_id", self.project_id.as_str()),
-        ];
-
-        for (field, value) in required_fields {
-            if value.trim().is_empty() {
-                return Err(config::ConfigError::Message(format!(
-                    "{field} must be set when fcm.enabled = true"
-                )));
-            }
+        if self.enabled && self.service_account_path.trim().is_empty() {
+            return Err(config::ConfigError::Message(
+                "fcm.service_account_path must be set when fcm.enabled = true".to_string(),
+            ));
         }
 
         Ok(())
@@ -1818,28 +1808,29 @@ mod tests {
             ("TRANSPONDER_FCM_PROJECT_ID", "my-project"),
         ];
 
-        for (field, env_key) in [
-            (
-                "fcm.service_account_path",
-                "TRANSPONDER_FCM_SERVICE_ACCOUNT_PATH",
-            ),
-            ("fcm.project_id", "TRANSPONDER_FCM_PROJECT_ID"),
-        ] {
-            let vars = complete_fcm
-                .iter()
-                .copied()
-                .filter(|(key, _)| *key != env_key)
-                .collect::<Vec<_>>();
+        // `fcm.project_id` is an optional override: the FCM client falls back
+        // to the service account's `project_id`.
+        let without_project_id = complete_fcm
+            .iter()
+            .copied()
+            .filter(|(key, _)| *key != "TRANSPONDER_FCM_PROJECT_ID")
+            .collect::<Vec<_>>();
+        assert!(from_test_env(&without_project_id).is_ok());
 
-            let error = from_test_env(&vars).unwrap_err();
-            let message = error.to_string();
+        let without_service_account = complete_fcm
+            .iter()
+            .copied()
+            .filter(|(key, _)| *key != "TRANSPONDER_FCM_SERVICE_ACCOUNT_PATH")
+            .collect::<Vec<_>>();
 
-            assert!(message.contains(field), "{message}");
-            assert!(
-                message.contains("fcm.enabled = true"),
-                "expected error to mention enabled FCM, got: {message}"
-            );
-        }
+        let error = from_test_env(&without_service_account).unwrap_err();
+        let message = error.to_string();
+
+        assert!(message.contains("fcm.service_account_path"), "{message}");
+        assert!(
+            message.contains("fcm.enabled = true"),
+            "expected error to mention enabled FCM, got: {message}"
+        );
     }
 
     #[test]
@@ -2122,6 +2113,31 @@ mod tests {
         // than aborting startup.
         let config = from_test_env(&[("TRANSPONDER_SERVER", "value")]).unwrap();
         assert_eq!(config.server.private_key.as_str(), "");
+
+        // An empty section (`TRANSPONDER__KEY`) is just as malformed.
+        let config = from_test_env(&[("TRANSPONDER__PRIVATE_KEY", "value")]).unwrap();
+        assert_eq!(config.server.private_key.as_str(), "");
+    }
+
+    #[test]
+    fn test_from_env_ignores_non_unicode_variable_names() {
+        use std::os::unix::ffi::OsStringExt;
+
+        // A name that is not valid Unicode cannot be one of our overrides, so it
+        // is skipped instead of aborting startup, and later overrides still apply.
+        let env_iter = vec![
+            (
+                OsString::from_vec(b"TRANSPONDER_SERVER_\xffKEY".to_vec()),
+                OsString::from("value"),
+            ),
+            (
+                OsString::from("TRANSPONDER_SERVER_PRIVATE_KEY"),
+                OsString::from("real-private-key"),
+            ),
+        ];
+
+        let config = AppConfig::from_env_iter(env_iter).unwrap();
+        assert_eq!(config.server.private_key.as_str(), "real-private-key");
     }
 
     #[test]
