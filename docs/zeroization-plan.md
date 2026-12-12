@@ -114,6 +114,13 @@ no zeroize integration:
   `Nip59Handler` is deliberately non-`Clone`, but a complete fix requires
   upstream zeroization support in `nostr-sdk`.
 
+- `marmot-push-v2` KEM seeds are held in `Zeroizing` buffers, and the
+  decrypted plaintext is zeroized after parsing. hpke-rs wipes its
+  `HpkePrivateKey` copy and key-schedule context on drop, and Transponder
+  enables `x-wing`'s `zeroize` feature so the expanded decapsulation key is
+  wiped too. Provider-internal intermediates, such as HKDF-SHA384 hash state
+  inside hpke-rs, are not guaranteed to be erased.
+
 These temporaries are scoped to a single `decrypt` call, but their remnants
 after drop are not zeroed — the memory-dump/swap/core-dump protection this
 plan provides covers all *named* buffers, not these crate-internal

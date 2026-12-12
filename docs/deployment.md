@@ -90,6 +90,12 @@ chmod 700 credentials secrets
 ./target/release/transponder generate-keys --output secrets/server_private_key
 ```
 
+   To serve `marmot-push-v2` (required for push in post-quantum groups), also create the KEM key file:
+
+```bash
+./target/release/transponder generate-push-v2-key --output secrets/push_v2_kem_keys
+```
+
 3. Place push credentials in `credentials/`:
 
 - APNs: `credentials/AuthKey_XXXXXXXXXX.p8`
@@ -128,7 +134,9 @@ docker login dhi.io
 docker build --build-arg CARGO_FEATURES='--features tor' -t transponder:tor .
 ```
 
-The Dockerfile pins the DHI base images by digest, and `compose.prod.yml` runs only the Transponder container. Marmot Push v1 does not require a writable persistent data mount.
+The Dockerfile pins the DHI base images by digest, and `compose.prod.yml` runs only the Transponder container. Marmot Push does not require a writable persistent data mount.
+
+To enable `marmot-push-v2`, uncomment `TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE` and the two `transponder_push_v2_kem_keys` secret entries in `compose.prod.yml`. They are commented out so existing deployments keep starting without a KEM key file. Set `TRANSPONDER_PUSH_V2_KEM_KEYS_SECRET_FILE` in `deploy/production.env` if the file is not at `./secrets/push_v2_kem_keys`.
 
 Start the service:
 
@@ -163,7 +171,12 @@ install -d -m 0750 -o root -g transponder /etc/transponder /etc/transponder/secr
 install -d -m 0750 -o transponder -g transponder /var/lib/transponder
 install -m 0640 -o root -g transponder config/production.toml /etc/transponder/config.toml
 install -m 0640 -o root -g transponder secrets/server_private_key /etc/transponder/secrets/server_private_key
+# Optional, enables marmot-push-v2. The server refuses a key file that is
+# group- or world-readable, so it must be 0600 and owned by the service user.
+install -m 0600 -o transponder -g transponder secrets/push_v2_kem_keys /etc/transponder/secrets/push_v2_kem_keys
 ```
+
+For `marmot-push-v2`, also uncomment `TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE` in the service unit.
 
 If you need onion relay support, build with:
 
@@ -181,6 +194,20 @@ journalctl -u transponder -f
 ```
 
 If you need OpenRC or BSD jails, the same binary/config/credentials layout applies, but this repository currently provides a first-class example only for `systemd`.
+
+### Publishing the marmot-push-v2 key to clients
+
+Clients cannot discover the v2 KEM public key over the protocol. The app ships it in its configuration, tied to the server's Nostr public key. Print the values from the deployed config:
+
+```bash
+transponder push-v2-public-key --config /etc/transponder/config.toml
+# Docker Compose:
+docker compose -f compose.prod.yml --env-file deploy/production.env exec transponder /bin/transponder push-v2-public-key --config /etc/transponder/config.toml
+```
+
+At startup the server logs `marmot-push-v2 enabled` with the active `server_key_id`. If no KEM key is configured, it logs a warning that v2 is disabled instead.
+
+To rotate the KEM key, put the new seed first in the key file and keep the old seed on a later line until clients have refreshed their token records; see "Rotating the v2 key" in the README.
 
 ## Verify the Deployment
 

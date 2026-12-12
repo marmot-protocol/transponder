@@ -18,6 +18,15 @@ fn family(metrics: &Metrics, name: &str) -> MetricFamily {
         .unwrap_or_else(|| panic!("metric family {name} not found"))
 }
 
+/// Whether the registry currently exports a family with this name.
+///
+/// Labeled families appear only once a sample has been recorded, so a test
+/// asserting "nothing happened" checks this before reading a value. The other
+/// helpers keep panicking on a missing family to catch misspelled names.
+pub(crate) fn has_family(metrics: &Metrics, name: &str) -> bool {
+    metrics.gather().iter().any(|family| family.name() == name)
+}
+
 fn metric<'a>(family: &'a MetricFamily, labels: &[(&str, &str)]) -> Option<&'a Metric> {
     family
         .get_metric()

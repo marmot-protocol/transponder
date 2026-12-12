@@ -1,4 +1,4 @@
-//! Test vectors and utilities for testing the Marmot Push v1 notification flow.
+//! Test vectors and utilities for testing the Marmot Push v1 and v2 notification flows.
 //!
 //! This module provides:
 //! - Token encryption (the inverse of what the server does for decryption)
@@ -18,8 +18,12 @@ use chacha20poly1305::{
 use nostr_sdk::prelude::*;
 use sha2::Sha256;
 
+use crate::crypto::ServerKemKeypair;
 use crate::crypto::token::{
     ENCRYPTED_TOKEN_SIZE, MAX_DEVICE_TOKEN_SIZE, PLATFORM_APNS, PLATFORM_FCM, TOKEN_PLAINTEXT_SIZE,
+};
+use crate::crypto::token_v2::{
+    ENCRYPTED_TOKEN_V2_SIZE, KEM_ID_XWING, SERVER_KEM_PUBLIC_KEY_SIZE, seal_token_v2,
 };
 
 /// Marmot Push v1 HKDF salt for key derivation (same as in token.rs).
@@ -33,6 +37,7 @@ pub const KIND_NOTIFICATION_REQUEST: u16 = 446;
 
 const TAG_VERSION: &str = "v";
 const VERSION_MARMOT_PUSH_V1: &str = "marmot-push-v1";
+const VERSION_MARMOT_PUSH_V2: &str = "marmot-push-v2";
 
 /// A test token that can be encrypted for the server.
 #[derive(Debug, Clone)]
@@ -106,6 +111,54 @@ impl TestToken {
         getrandom::fill(&mut plaintext[(3 + token_length)..]).expect("random bytes");
         plaintext
     }
+}
+
+/// `marmot-push-v2` token encryptor, mirroring MDK's `encrypted_push_token_v2`.
+pub struct TokenEncryptorV2 {
+    server_pubkey: [u8; 32],
+    server_kem_pk: [u8; SERVER_KEM_PUBLIC_KEY_SIZE],
+}
+
+#[allow(dead_code)]
+impl TokenEncryptorV2 {
+    /// Seal tokens to `keypair`'s public key, bound to `server_keys`' Nostr account.
+    #[must_use]
+    pub fn new(server_keys: &Keys, keypair: &ServerKemKeypair) -> Self {
+        Self {
+            server_pubkey: server_keys.public_key().to_bytes(),
+            server_kem_pk: *keypair.public_key(),
+        }
+    }
+
+    /// Encrypt a token into a 2,170-byte `EncryptedTokenV2`.
+    #[must_use]
+    pub fn encrypt(&self, token: &TestToken) -> Vec<u8> {
+        let plaintext: [u8; TOKEN_PLAINTEXT_SIZE] = token
+            .to_plaintext()
+            .try_into()
+            .expect("plaintext is 1,024 bytes");
+        seal_token_v2(&self.server_pubkey, &self.server_kem_pk, &plaintext)
+    }
+}
+
+/// A fresh random `marmot-push-v2` padding chunk.
+///
+/// Its first two bytes are forced off `0x647a` so the chunk fails the header
+/// check deterministically, as all but a 2^-16 fraction of real padding does.
+#[must_use]
+pub fn random_v2_padding_chunk() -> Vec<u8> {
+    let mut chunk = vec![0u8; ENCRYPTED_TOKEN_V2_SIZE];
+    getrandom::fill(&mut chunk).expect("random bytes");
+    if u16::from_be_bytes([chunk[0], chunk[1]]) == KEM_ID_XWING {
+        chunk[0] ^= 0x01;
+    }
+    chunk
+}
+
+/// Concatenate trigger chunks into standard base64 kind 446 content.
+#[must_use]
+pub fn trigger_content(chunks: &[Vec<u8>]) -> String {
+    BASE64_STANDARD.encode(chunks.concat())
 }
 
 /// Token encryptor for creating test tokens.
@@ -295,6 +348,23 @@ impl GiftWrapBuilder {
     #[must_use = "event must be used or creation effort is wasted"]
     pub async fn build(&self, content: &str) -> Event {
         self.build_with_created_at_option(content, None).await
+    }
+
+    /// Build a gift-wrapped `marmot-push-v2` notification request event.
+    #[must_use = "event must be used or creation effort is wasted"]
+    pub async fn build_v2(&self, content: &str) -> Event {
+        self.build_with_version_tag(content, VERSION_MARMOT_PUSH_V2)
+    }
+
+    /// Build a gift-wrapped notification request with an arbitrary `v` tag value.
+    #[must_use = "event must be used or creation effort is wasted"]
+    pub fn build_with_version_tag(&self, content: &str, version: &str) -> Event {
+        let rumor = EventBuilder::new(Kind::Custom(KIND_NOTIFICATION_REQUEST), content)
+            .tags([Tag::parse([TAG_VERSION, version]).expect("valid version tag")])
+            .finalize_unsigned(self.sender_keys.public_key());
+        nostr_sdk::prelude::GiftWrapBuilder::new(self.server_keys.public_key(), rumor)
+            .finalize(&self.sender_keys)
+            .expect("gift wrap creation should not fail")
     }
 
     /// Build a gift-wrapped notification request with a custom rumor timestamp.

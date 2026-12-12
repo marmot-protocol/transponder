@@ -15,8 +15,9 @@ use super::admission::{
     AdmissionGuard, AdmittedCharges, InFlightEventGuard, ProcessOutcome, StageTimer,
     platform_metric_label,
 };
-use super::dedup::{DEDUP_WINDOW, Reservation, SeenEventStore};
-use crate::crypto::{Nip59Handler, TokenDecryptor, TokenPayload};
+use super::dedup::{DEDUP_WINDOW, Reservation, SeenEventStore, TriggerKey};
+use crate::crypto::nip59::ParsedTrigger;
+use crate::crypto::{Nip59Handler, PushV2Keyring, PushVersion, TokenDecryptor, TokenPayload};
 use crate::defaults::DEFAULT_MAX_DEDUP_CACHE_SIZE;
 use crate::defaults::{
     DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_HOUR, DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_MINUTE, DEFAULT_MAX_SIZE,
@@ -30,7 +31,11 @@ use crate::rate_limiter::{RateLimitConfig, RateLimiter};
 /// Event processor for handling incoming gift-wrapped notifications.
 pub struct EventProcessor {
     nip59_handler: Nip59Handler,
+    /// `marmot-push-v1` token decryptor (the server's Nostr secp256k1 key).
     token_decryptor: TokenDecryptor,
+    /// `marmot-push-v2` KEM keyring. `None` disables v2: v2 triggers are
+    /// then rejected as an unsupported version.
+    push_v2_keyring: Option<PushV2Keyring>,
     push_dispatcher: Arc<PushDispatcher>,
     /// Short-lived SHA-256 deduplication state for decoded trigger content.
     seen_events: Arc<RwLock<SeenEventStore>>,
@@ -174,6 +179,7 @@ impl EventProcessor {
         Ok(Self {
             nip59_handler,
             token_decryptor,
+            push_v2_keyring: None,
             push_dispatcher,
             seen_events,
             dedup_retention: replay_config.dedup_retention,
@@ -196,6 +202,26 @@ impl EventProcessor {
             max_tokens_per_event: rate_limit_config.max_tokens_per_event.get(),
             metrics,
         })
+    }
+
+    /// Enable `marmot-push-v2` with the given KEM keyring, or keep it
+    /// disabled with `None`.
+    ///
+    /// The keyring must be bound to the same Nostr account as the NIP-59
+    /// handler: v2 tokens are sealed to `info` containing that public key.
+    #[must_use]
+    pub fn with_push_v2_keyring(mut self, keyring: Option<PushV2Keyring>) -> Self {
+        self.push_v2_keyring = keyring;
+        self
+    }
+
+    /// Marmot Push versions this processor accepts.
+    fn enabled_versions(&self) -> &'static [PushVersion] {
+        if self.push_v2_keyring.is_some() {
+            &[PushVersion::V1, PushVersion::V2]
+        } else {
+            &[PushVersion::V1]
+        }
     }
 
     /// Process an incoming event.
@@ -233,7 +259,7 @@ impl EventProcessor {
             return Ok(false);
         }
 
-        let (content_hash, token_bytes) = match self.parse_trigger(event).await {
+        let (content_hash, trigger) = match self.parse_trigger(event).await {
             Ok(parsed) => parsed,
             Err(error) => {
                 warn!(error = %error, "Failed to process event");
@@ -295,7 +321,7 @@ impl EventProcessor {
             }
         };
 
-        match self.process_inner(token_bytes).await {
+        match self.process_inner(trigger).await {
             Ok(ProcessOutcome::Admitted) => {
                 self.mark_seen(content_hash).await;
 
@@ -374,7 +400,7 @@ impl EventProcessor {
     }
 
     /// Unwrap, validate, and parse a trigger before it can enter the content-hash cache.
-    async fn parse_trigger(&self, event: &Event) -> Result<(EventId, Vec<Vec<u8>>)> {
+    async fn parse_trigger(&self, event: &Event) -> Result<(TriggerKey, ParsedTrigger)> {
         // Unwrap the gift wrap to get the notification request
         let unwrap_started_at = StageTimer::start();
         let notification = match self.nip59_handler.unwrap(event).await {
@@ -400,40 +426,79 @@ impl EventProcessor {
 
         // Parse the encrypted tokens from the content
         let parse_started_at = StageTimer::start();
-        let token_bytes = match notification.parse_tokens_with_limit(self.max_tokens_per_event) {
-            Ok(token_bytes) => {
-                self.metrics.observe_notification_parse_duration(
-                    OperationOutcome::Success,
-                    parse_started_at.elapsed_secs(),
-                );
-                self.metrics.observe_tokens_per_event(token_bytes.len());
-                self.metrics
-                    .observe_notification_content_size_bytes(notification.content.len());
+        let trigger =
+            match notification.parse_trigger(self.max_tokens_per_event, self.enabled_versions()) {
+                Ok(trigger) => {
+                    self.metrics.observe_notification_parse_duration(
+                        OperationOutcome::Success,
+                        parse_started_at.elapsed_secs(),
+                    );
+                    self.metrics.observe_tokens_per_event(trigger.chunks.len());
+                    self.metrics
+                        .observe_notification_content_size_bytes(notification.content.len());
+                    self.metrics
+                        .record_trigger_version(trigger.version.metric_label());
 
-                token_bytes
-            }
-            Err(e) => {
-                self.metrics.observe_notification_parse_duration(
-                    OperationOutcome::Failed,
-                    parse_started_at.elapsed_secs(),
-                );
+                    trigger
+                }
+                Err(e) => {
+                    self.metrics.observe_notification_parse_duration(
+                        OperationOutcome::Failed,
+                        parse_started_at.elapsed_secs(),
+                    );
 
-                return Err(e);
-            }
-        };
+                    return Err(e);
+                }
+            };
 
+        // Dedup key `(v, SHA-256(decoded content))`: the chunks concatenate
+        // back to the decoded content, padding included.
         let mut hasher = Sha256::new();
-        for token in &token_bytes {
-            hasher.update(token);
+        for chunk in &trigger.chunks {
+            hasher.update(chunk);
         }
-        let content_hash = EventId::from_byte_array(hasher.finalize().into());
+        let content_hash = TriggerKey::new(trigger.version, hasher.finalize().into());
 
-        Ok((content_hash, token_bytes))
+        Ok((content_hash, trigger))
+    }
+
+    /// Cheap structural checks that run before a chunk may spend the global
+    /// crypto budget.
+    ///
+    /// `marmot-push-v2` chunks name their KEM by `kem_id` and their keypair by
+    /// `server_key_id`; a chunk naming anything else (including almost every
+    /// random padding chunk) is rejected here without HPKE work. v1 chunks
+    /// have no such header and always proceed to decryption.
+    fn precheck_chunk(&self, version: PushVersion, bytes: &[u8]) -> Result<()> {
+        match version {
+            PushVersion::V1 => Ok(()),
+            PushVersion::V2 => self.push_v2_keyring()?.select(bytes).map(|_| ()),
+        }
+    }
+
+    /// Decrypt one chunk under the trigger's version.
+    fn decrypt_chunk(&self, version: PushVersion, bytes: &[u8]) -> Result<TokenPayload> {
+        match version {
+            PushVersion::V1 => self.token_decryptor.decrypt_bytes(bytes),
+            PushVersion::V2 => self.push_v2_keyring()?.decrypt_bytes(bytes),
+        }
+    }
+
+    fn push_v2_keyring(&self) -> Result<&PushV2Keyring> {
+        // `parse_trigger` rejects v2 triggers when v2 is disabled, so this is
+        // unreachable in practice; fail closed rather than panic.
+        self.push_v2_keyring.as_ref().ok_or_else(|| {
+            Error::InvalidToken("marmot-push-v2 is not enabled on this server".to_string())
+        })
     }
 
     /// Decrypt, admit, and dispatch the already validated token chunks.
-    async fn process_inner(&self, token_bytes: Vec<Vec<u8>>) -> Result<ProcessOutcome> {
-        // `parse_tokens_with_limit` rejects empty blobs with `InvalidToken`, so
+    async fn process_inner(&self, trigger: ParsedTrigger) -> Result<ProcessOutcome> {
+        let ParsedTrigger {
+            version,
+            chunks: token_bytes,
+        } = trigger;
+        // `parse_trigger` rejects empty blobs with `InvalidToken`, so
         // `token_bytes` is non-empty on the `Ok` path; the "nothing admitted"
         // case is handled after the per-token loop.
         debug!(token_count = token_bytes.len(), "Decrypting tokens");
@@ -488,6 +553,18 @@ impl EventProcessor {
                 encrypted_reservation,
             );
 
+            // A chunk that fails the cheap structural precheck (a v2 chunk
+            // with a foreign `kem_id` or unknown `server_key_id`, such as
+            // random padding) is a permanent per-chunk failure, handled like
+            // a failed decrypt but without spending the global crypto budget.
+            if let Err(e) = self.precheck_chunk(version, &bytes) {
+                guard.keep_charge();
+                trace!(error = %e, "Skipping token chunk that names no local key (ignoring)");
+                self.metrics.record_token_decryption_failed();
+
+                continue;
+            }
+
             // The pre-unwrap global limiter charges once per event before
             // NIP-59 unwrap. Token decrypt also performs asymmetric ECDH, so
             // charge the same global budget once per actual decrypt attempt as
@@ -511,7 +588,7 @@ impl EventProcessor {
 
             // Decrypt the token
             let decrypt_started_at = StageTimer::start();
-            let payload = match self.token_decryptor.decrypt_bytes(&bytes) {
+            let payload = match self.decrypt_chunk(version, &bytes) {
                 Ok(p) => {
                     self.metrics.record_token_decrypted();
                     self.metrics.observe_token_decrypt_duration(
@@ -686,19 +763,19 @@ impl EventProcessor {
 
     /// Read-only check for terminal trigger-content state.
     #[cfg(test)]
-    async fn contains_seen(&self, content_hash: &EventId) -> bool {
+    async fn contains_seen(&self, content_hash: &TriggerKey) -> bool {
         let seen = self.seen_events.read().await;
         seen.contains_terminal(content_hash)
     }
 
     /// Test-facing duplicate check.
     #[cfg(test)]
-    async fn is_duplicate(&self, event_id: &EventId) -> bool {
+    async fn is_duplicate(&self, event_id: &TriggerKey) -> bool {
         self.contains_seen(event_id).await
     }
 
     /// Atomically reserve a decoded trigger-content hash for processing.
-    async fn try_reserve(&self, content_hash: EventId) -> Reservation {
+    async fn try_reserve(&self, content_hash: TriggerKey) -> Reservation {
         let mut seen = self.seen_events.write().await;
         let previous_len = seen.len();
         let reservation = seen.reserve(content_hash, Instant::now());
@@ -719,7 +796,7 @@ impl EventProcessor {
     /// Only removes the entry: waiting duplicates are woken by the reservation
     /// guard dropping, so an owner that never reaches this call still releases
     /// them.
-    async fn release_reservation(&self, content_hash: &EventId) {
+    async fn release_reservation(&self, content_hash: &TriggerKey) {
         let mut seen = self.seen_events.write().await;
         seen.release(content_hash);
 
@@ -734,7 +811,7 @@ impl EventProcessor {
     /// [`Self::try_reserve`]; this updates its timestamp so the dedup window is
     /// measured from completion. Kept distinct from `try_reserve` for clarity
     /// at the call sites.
-    async fn mark_seen(&self, content_hash: EventId) {
+    async fn mark_seen(&self, content_hash: TriggerKey) {
         let now = Instant::now();
         {
             let mut seen = self.seen_events.write().await;
@@ -1802,31 +1879,19 @@ mod tests {
         let processor = create_processor(&server_keys);
 
         // Add an event
-        processor.mark_seen(EventId::from_byte_array([0; 32])).await;
-        assert!(
-            processor
-                .is_duplicate(&EventId::from_byte_array([0; 32]))
-                .await
-        );
+        processor.mark_seen(TriggerKey::v1([0; 32])).await;
+        assert!(processor.is_duplicate(&TriggerKey::v1([0; 32])).await);
 
         // Cleanup shouldn't remove it (it's recent)
         processor.cleanup().await;
-        assert!(
-            processor
-                .is_duplicate(&EventId::from_byte_array([0; 32]))
-                .await
-        );
+        assert!(processor.is_duplicate(&TriggerKey::v1([0; 32])).await);
 
         // Advance time past the dedup window
         tokio::time::advance(DEDUP_WINDOW + Duration::from_secs(1)).await;
 
         // Now cleanup should remove it
         processor.cleanup().await;
-        assert!(
-            !processor
-                .is_duplicate(&EventId::from_byte_array([0; 32]))
-                .await
-        );
+        assert!(!processor.is_duplicate(&TriggerKey::v1([0; 32])).await);
     }
 
     #[tokio::test]
@@ -1853,11 +1918,11 @@ mod tests {
         let server_keys = Keys::generate();
         let processor = create_processor_with_cache_size(&server_keys, 3);
 
-        let event_ids: Vec<EventId> = (0..5)
+        let event_ids: Vec<TriggerKey> = (0..5)
             .map(|i| {
                 let mut bytes = [0u8; 32];
                 bytes[0] = i;
-                EventId::from_byte_array(bytes)
+                TriggerKey::v1(bytes)
             })
             .collect();
 
@@ -1895,11 +1960,11 @@ mod tests {
         let server_keys = Keys::generate();
         let processor = create_processor_with_cache_size(&server_keys, 3);
 
-        let event_ids: Vec<EventId> = (0..4)
+        let event_ids: Vec<TriggerKey> = (0..4)
             .map(|i| {
                 let mut bytes = [0u8; 32];
                 bytes[0] = i;
-                EventId::from_byte_array(bytes)
+                TriggerKey::v1(bytes)
             })
             .collect();
 
@@ -1935,7 +2000,7 @@ mod tests {
             for i in 0..num_entries {
                 let mut bytes = [0u8; 32];
                 bytes[0..4].copy_from_slice(&(i as u32).to_le_bytes());
-                let event_id = EventId::from_byte_array(bytes);
+                let event_id = TriggerKey::v1(bytes);
                 seen.put_terminal(event_id, old_time);
             }
         }
@@ -1977,7 +2042,7 @@ mod tests {
         let event_id = |i: usize| {
             let mut bytes = [0u8; 32];
             bytes[0..4].copy_from_slice(&(i as u32).to_le_bytes());
-            EventId::from_byte_array(bytes)
+            TriggerKey::v1(bytes)
         };
         let stale_ids: Vec<_> = (0..stale_count).map(event_id).collect();
         let recent_ids: Vec<_> = (stale_count..stale_count + recent_count)
@@ -2028,7 +2093,7 @@ mod tests {
             for i in 0..100 {
                 let mut bytes = [0u8; 32];
                 bytes[0..4].copy_from_slice(&(i as u32).to_le_bytes());
-                let event_id = EventId::from_byte_array(bytes);
+                let event_id = TriggerKey::v1(bytes);
                 seen.put_terminal(event_id, old_time);
             }
 
@@ -2036,7 +2101,7 @@ mod tests {
             for i in 100..150 {
                 let mut bytes = [0u8; 32];
                 bytes[0..4].copy_from_slice(&(i as u32).to_le_bytes());
-                let event_id = EventId::from_byte_array(bytes);
+                let event_id = TriggerKey::v1(bytes);
                 seen.put_terminal(event_id, recent_time);
             }
         }
@@ -2742,7 +2807,7 @@ mod tests {
     async fn test_panic_while_holding_a_reservation_gives_it_up() {
         let server_keys = Keys::generate();
         let processor = Arc::new(create_processor(&server_keys));
-        let content_hash = EventId::from_byte_array([7u8; 32]);
+        let content_hash = TriggerKey::v1([7u8; 32]);
 
         let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
         let (unwind_tx, unwind_rx) = tokio::sync::oneshot::channel();
@@ -2947,7 +3012,11 @@ mod tests {
         assert!(!processor.process(&event).await.unwrap());
 
         // The event was NOT marked terminally seen, so it stays retryable.
-        assert!(!processor.is_duplicate(&event.id).await);
+        assert!(
+            !processor
+                .is_duplicate(&TriggerKey::v1(event.id.to_bytes()))
+                .await
+        );
         assert_eq!(processor.cache_len(), 1); // only `warmup` remains terminal
         assert_eq!(
             counter_value(&metrics, "transponder_events_processed_total", &[]),
@@ -3066,7 +3135,11 @@ mod tests {
         // Zero admitted, but one token was transiently rate-limited, so the
         // event stays retryable despite its permanently invalid sibling.
         assert!(!processor.process(&event).await.unwrap());
-        assert!(!processor.is_duplicate(&event.id).await);
+        assert!(
+            !processor
+                .is_duplicate(&TriggerKey::v1(event.id.to_bytes()))
+                .await
+        );
         assert_eq!(
             counter_value(&metrics, "transponder_events_rate_limited_total", &[]),
             1.0
@@ -3353,7 +3426,11 @@ mod tests {
         let flood_event =
             scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
         assert!(!processor.process(&flood_event).await.unwrap());
-        assert!(!processor.is_duplicate(&flood_event.id).await);
+        assert!(
+            !processor
+                .is_duplicate(&TriggerKey::v1(flood_event.id.to_bytes()))
+                .await
+        );
 
         // After the window resets, the previously shed event is admitted.
         tokio::time::advance(Duration::from_secs(61)).await;
@@ -3485,5 +3562,367 @@ mod tests {
             ),
             1.0
         );
+    }
+
+    // === marmot-push-v2 ===
+
+    mod push_v2 {
+        use super::*;
+        use crate::config::FcmConfig;
+        use crate::crypto::ServerKemKeypair;
+        use crate::crypto::token_v2::ENCRYPTED_TOKEN_V2_SIZE;
+        use crate::push::FcmClient;
+        use crate::test_metrics::has_family;
+        use crate::test_vectors::{
+            GiftWrapBuilder, TestToken, TokenEncryptorV2, random_v2_padding_chunk, trigger_content,
+        };
+
+        const APNS_A: &str = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11";
+        const APNS_B: &str = "bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22";
+
+        fn keyring(server_keys: &Keys, keys: Vec<ServerKemKeypair>) -> PushV2Keyring {
+            PushV2Keyring::new(server_keys.public_key().to_bytes(), keys).unwrap()
+        }
+
+        /// A processor with mocked APNs and FCM clients and `marmot-push-v2`
+        /// enabled with `keyring` (or disabled with `None`).
+        fn processor(
+            server_keys: &Keys,
+            keyring: Option<PushV2Keyring>,
+        ) -> (EventProcessor, Metrics) {
+            let nip59_handler = Nip59Handler::new(server_keys.clone());
+            let mut secp_secret_key =
+                secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
+                    .expect("valid secret key");
+            let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+            let apns_config = ApnsConfig {
+                enabled: true,
+                key_id: "KEY123".to_string(),
+                team_id: "TEAM456".to_string(),
+                private_key_path: String::new(),
+                environment: crate::config::ApnsEnvironment::Sandbox,
+                bundle_id: "com.example.app".to_string(),
+                payload_mode: Default::default(),
+                alert_title: String::new(),
+                alert_body: String::new(),
+                collapse_id: String::new(),
+            };
+            let fcm_config = FcmConfig {
+                enabled: true,
+                service_account_path: String::new(),
+                project_id: "test-project".to_string(),
+            };
+            let metrics = Metrics::new().expect("metrics");
+            let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
+                Some(ApnsClient::mock(apns_config, true)),
+                Some(FcmClient::mock(fcm_config, true)),
+                metrics.clone(),
+            ));
+            let processor =
+                EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
+                    .metrics(metrics.clone())
+                    .build()
+                    .with_push_v2_keyring(keyring);
+            (processor, metrics)
+        }
+
+        // Labeled families are absent until first recorded; the non-zero
+        // assertions on these same names in sibling tests catch typos.
+        fn dispatched(metrics: &Metrics, platform: &str) -> f64 {
+            if !has_family(metrics, "transponder_push_dispatched_total") {
+                return 0.0;
+            }
+            counter_value(
+                metrics,
+                "transponder_push_dispatched_total",
+                &[("platform", platform)],
+            )
+        }
+
+        fn decrypt_attempts(metrics: &Metrics) -> u64 {
+            if !has_family(metrics, "transponder_token_decrypt_duration_seconds") {
+                return 0;
+            }
+            [OperationOutcome::Success, OperationOutcome::Failed]
+                .iter()
+                .map(|outcome| {
+                    histogram_count(
+                        metrics,
+                        "transponder_token_decrypt_duration_seconds",
+                        &[("outcome", outcome.as_str())],
+                    )
+                })
+                .sum()
+        }
+
+        #[tokio::test]
+        async fn mixed_trigger_dispatches_only_valid_tokens() {
+            let server_keys = Keys::generate();
+            let active = ServerKemKeypair::generate().unwrap();
+            let stranger = ServerKemKeypair::generate().unwrap();
+            let encryptor = TokenEncryptorV2::new(&server_keys, &active);
+
+            let valid_a = encryptor.encrypt(&TestToken::apns(APNS_A));
+            let valid_b = encryptor.encrypt(&TestToken::apns(APNS_B));
+            let mut wrong_kem = encryptor.encrypt(&TestToken::apns_random());
+            wrong_kem[1] ^= 0x01;
+            let unknown_key_id =
+                TokenEncryptorV2::new(&server_keys, &stranger).encrypt(&TestToken::apns_random());
+            let chunks = vec![
+                valid_a,
+                random_v2_padding_chunk(),
+                wrong_kem,
+                valid_b,
+                unknown_key_id,
+            ];
+
+            let (processor, metrics) =
+                processor(&server_keys, Some(keyring(&server_keys, vec![active])));
+            let event = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
+                .build_v2(&trigger_content(&chunks))
+                .await;
+
+            assert!(processor.process(&event).await.unwrap());
+            assert_eq!(dispatched(&metrics, "apns"), 2.0);
+            assert_eq!(
+                counter_value(&metrics, "transponder_tokens_decrypted_total", &[]),
+                2.0
+            );
+            assert_eq!(
+                counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
+                3.0
+            );
+            // Padding, the foreign kem_id, and the unknown server_key_id are
+            // rejected by the header check: only the two real tokens reach HPKE.
+            assert_eq!(decrypt_attempts(&metrics), 2);
+            assert_eq!(
+                counter_value(
+                    &metrics,
+                    "transponder_triggers_parsed_total",
+                    &[("version", "v2")]
+                ),
+                1.0
+            );
+        }
+
+        #[tokio::test]
+        async fn rewrapped_v2_trigger_is_deduplicated() {
+            let server_keys = Keys::generate();
+            let active = ServerKemKeypair::generate().unwrap();
+            let token =
+                TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
+            let content = trigger_content(&[token, random_v2_padding_chunk()]);
+
+            let (processor, metrics) =
+                processor(&server_keys, Some(keyring(&server_keys, vec![active])));
+            // A replayer re-wraps the same rumor content under a fresh outer
+            // event (and even a different seal key).
+            let first = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
+                .build_v2(&content)
+                .await;
+            let second = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
+                .build_v2(&content)
+                .await;
+            assert_ne!(first.id, second.id);
+
+            assert!(processor.process(&first).await.unwrap());
+            assert!(!processor.process(&second).await.unwrap());
+            assert_eq!(dispatched(&metrics, "apns"), 1.0);
+            assert_eq!(
+                counter_value(&metrics, "transponder_events_deduplicated_total", &[]),
+                1.0
+            );
+        }
+
+        #[tokio::test]
+        async fn v1_and_v2_replay_state_are_separate_namespaces() {
+            let key = TriggerKey::new(PushVersion::V2, [9; 32]);
+            let server_keys = Keys::generate();
+            let (processor, _) = processor(&server_keys, None);
+            processor.mark_seen(key).await;
+            assert!(processor.is_duplicate(&key).await);
+            assert!(!processor.is_duplicate(&TriggerKey::v1([9; 32])).await);
+        }
+
+        #[tokio::test]
+        async fn grace_retained_key_still_dispatches() {
+            let server_keys = Keys::generate();
+            let old = ServerKemKeypair::generate().unwrap();
+            let new = ServerKemKeypair::generate().unwrap();
+            let cached =
+                TokenEncryptorV2::new(&server_keys, &old).encrypt(&TestToken::apns(APNS_A));
+            let fresh = TokenEncryptorV2::new(&server_keys, &new).encrypt(&TestToken::apns(APNS_B));
+
+            let (processor, metrics) =
+                processor(&server_keys, Some(keyring(&server_keys, vec![new, old])));
+            let event = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
+                .build_v2(&trigger_content(&[
+                    cached,
+                    fresh,
+                    random_v2_padding_chunk(),
+                ]))
+                .await;
+
+            assert!(processor.process(&event).await.unwrap());
+            assert_eq!(dispatched(&metrics, "apns"), 2.0);
+        }
+
+        #[tokio::test]
+        async fn bad_lengths_are_rejected_before_any_hpke_work() {
+            let server_keys = Keys::generate();
+            let active = ServerKemKeypair::generate().unwrap();
+            let token =
+                TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
+            let (processor, metrics) =
+                processor(&server_keys, Some(keyring(&server_keys, vec![active])));
+            let builder = GiftWrapBuilder::new(server_keys.clone(), Keys::generate());
+
+            let mut truncated = token.clone();
+            truncated.pop();
+            let mut extended = token.clone();
+            extended.extend_from_slice(&[0u8; 7]);
+            let too_many: Vec<Vec<u8>> = std::iter::once(token.clone())
+                .chain((0..32).map(|_| random_v2_padding_chunk()))
+                .collect();
+            let v1_sized = vec![0x5au8; ENCRYPTED_TOKEN_SIZE];
+
+            let contents = [
+                String::new(),
+                trigger_content(&[truncated]),
+                trigger_content(&[extended]),
+                trigger_content(&too_many),
+                trigger_content(&[v1_sized]),
+            ];
+            for content in &contents {
+                let event = builder.build_v2(content).await;
+                assert!(!processor.process(&event).await.unwrap());
+            }
+
+            // Every trigger failed parsing; none of them, not even the valid
+            // token riding in an over-long trigger, reached decryption.
+            assert_eq!(
+                counter_value(&metrics, "transponder_events_failed_total", &[]),
+                contents.len() as f64
+            );
+            assert_eq!(decrypt_attempts(&metrics), 0);
+            assert_eq!(
+                counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
+                0.0
+            );
+            assert_eq!(dispatched(&metrics, "apns"), 0.0);
+            assert_eq!(processor.cache_len(), 0);
+        }
+
+        #[tokio::test]
+        async fn v2_trigger_is_rejected_when_v2_is_disabled() {
+            let server_keys = Keys::generate();
+            let active = ServerKemKeypair::generate().unwrap();
+            let token =
+                TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
+
+            let (processor, metrics) = processor(&server_keys, None);
+            let event = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
+                .build_v2(&trigger_content(&[token, random_v2_padding_chunk()]))
+                .await;
+
+            assert!(!processor.process(&event).await.unwrap());
+            assert_eq!(dispatched(&metrics, "apns"), 0.0);
+            assert_eq!(decrypt_attempts(&metrics), 0);
+        }
+
+        #[tokio::test]
+        async fn unknown_versions_are_rejected() {
+            let server_keys = Keys::generate();
+            let active = ServerKemKeypair::generate().unwrap();
+            let token =
+                TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
+            let (processor, metrics) =
+                processor(&server_keys, Some(keyring(&server_keys, vec![active])));
+            let builder = GiftWrapBuilder::new(server_keys.clone(), Keys::generate());
+
+            // v2 chunks under a v1 tag, and under an unknown version.
+            for version in ["marmot-push-v1", "marmot-push-v3"] {
+                let event = builder.build_with_version_tag(
+                    &trigger_content(std::slice::from_ref(&token)),
+                    version,
+                );
+                assert!(!processor.process(&event).await.unwrap());
+            }
+            assert_eq!(dispatched(&metrics, "apns"), 0.0);
+        }
+
+        #[tokio::test]
+        async fn v1_triggers_still_dispatch_with_v2_enabled() {
+            let server_keys = Keys::generate();
+            let sender_keys = Keys::generate();
+            let active = ServerKemKeypair::generate().unwrap();
+            let (processor, metrics) =
+                processor(&server_keys, Some(keyring(&server_keys, vec![active])));
+
+            let event =
+                scenarios::single_apns_notification(&server_keys, &sender_keys, APNS_A).await;
+            assert!(processor.process(&event).await.unwrap());
+            assert!(!processor.process(&event).await.unwrap());
+            assert_eq!(dispatched(&metrics, "apns"), 1.0);
+            assert_eq!(
+                counter_value(
+                    &metrics,
+                    "transponder_triggers_parsed_total",
+                    &[("version", "v1")]
+                ),
+                2.0
+            );
+        }
+
+        #[tokio::test]
+        async fn chunk_layout_matches_spec() {
+            assert_eq!(ENCRYPTED_TOKEN_V2_SIZE, 2_170);
+            assert_eq!(PushVersion::V2.chunk_size(), 2_170);
+            assert_eq!(PushVersion::V1.chunk_size(), 1_084);
+        }
+
+        /// Cross-implementation vector: a trigger built end to end by MDK's
+        /// `marmot-push-v2` sender (sealed tokens, padding chunk, rumor, and
+        /// NIP-59 wrap). See the fixture's `_comment` for provenance.
+        #[tokio::test]
+        async fn mdk_built_trigger_dispatches_both_tokens() {
+            let fixture: serde_json::Value = serde_json::from_str(include_str!(
+                "../../crypto/fixtures/mdk_push_v2_interop.json"
+            ))
+            .unwrap();
+            let field = |name: &str| fixture[name].as_str().unwrap().to_string();
+
+            let server_keys = Keys::parse(&field("server_nostr_secret_hex")).unwrap();
+            assert_eq!(server_keys.public_key().to_hex(), field("server_pubkey"));
+            let keypair = ServerKemKeypair::from_seed_hex(&field("kem_sk")).unwrap();
+            assert_eq!(hex::encode(keypair.key_id()), field("key_id"));
+            assert_eq!(
+                hex::encode(Sha256::digest(keypair.public_key())),
+                field("kem_pk_sha256")
+            );
+
+            let keyring = keyring(&server_keys, vec![keypair]);
+            let apns = keyring
+                .decrypt_bytes(&hex::decode(field("apns_blob")).unwrap())
+                .unwrap();
+            assert_eq!(apns.platform, Platform::Apns);
+            assert_eq!(hex::encode(&apns.device_token), field("apns_token_hex"));
+            let fcm = keyring
+                .decrypt_bytes(&hex::decode(field("fcm_blob")).unwrap())
+                .unwrap();
+            assert_eq!(fcm.platform, Platform::Fcm);
+            assert_eq!(fcm.device_token, field("fcm_token").into_bytes());
+
+            let event = Event::from_json(fixture["gift_wrap"].to_string()).unwrap();
+            let (processor, metrics) = processor(&server_keys, Some(keyring));
+            assert!(processor.process(&event).await.unwrap());
+            assert_eq!(dispatched(&metrics, "apns"), 1.0);
+            assert_eq!(dispatched(&metrics, "fcm"), 1.0);
+            // MDK's padding chunk was discarded through the per-chunk path.
+            assert_eq!(
+                counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
+                1.0
+            );
+        }
     }
 }

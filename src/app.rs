@@ -17,7 +17,7 @@ use tracing_subscriber::{EnvFilter, Layer, fmt, prelude::*};
 use zeroize::Zeroizing;
 
 use crate::config::AppConfig;
-use crate::crypto::{Nip59Handler, TokenDecryptor};
+use crate::crypto::{Nip59Handler, PushV2Keyring, ServerKemKeypair, TokenDecryptor};
 use crate::metrics::Metrics;
 use crate::nostr::client::{LiveGiftWrapSubscriptions, RelayClient};
 use crate::nostr::events::EventProcessor;
@@ -609,6 +609,18 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
     let mut secp_secret_key = secp256k1::SecretKey::from_slice(secret_bytes.as_ref())
         .context("Failed to create secp256k1 secret key")?;
     let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+    let push_v2_keyring = load_push_v2_keyring(&mut config.server, &keys)?;
+    match &push_v2_keyring {
+        Some(keyring) => info!(
+            server_key_id = %hex::encode(keyring.active().key_id()),
+            retained_keys = keyring.retained().len(),
+            "marmot-push-v2 enabled"
+        ),
+        None => warn!(
+            "marmot-push-v2 disabled: no server KEM key configured (server.push_v2_kem_keys_file); \
+             post-quantum groups get no push notifications from this server"
+        ),
+    }
 
     // Initialize push clients
     let apns_client = if config.apns.enabled {
@@ -671,7 +683,8 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
             replay_config,
             metrics.clone(),
         )
-        .context("Failed to initialize event replay protection")?,
+        .context("Failed to initialize event replay protection")?
+        .with_push_v2_keyring(push_v2_keyring),
     );
 
     // Initialize relay client
@@ -978,19 +991,24 @@ pub fn generate_keys(output: Option<&Path>, show_private_key: bool) -> Result<()
 /// startup makes the exposure visible instead of silently loading the key.
 #[cfg(unix)]
 pub fn verify_private_key_file_permissions(file: &File, path: &Path) -> Result<()> {
+    verify_secret_file_permissions(file, path, SERVER_PRIVATE_KEY_LABEL)
+}
+
+const SERVER_PRIVATE_KEY_LABEL: &str = "server private key";
+const PUSH_V2_KEM_KEYS_LABEL: &str = "marmot-push-v2 KEM key";
+
+#[cfg(unix)]
+fn verify_secret_file_permissions(file: &File, path: &Path, label: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let metadata = file.metadata().with_context(|| {
-        format!(
-            "Failed to inspect server private key file {}",
-            path.display()
-        )
-    })?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to inspect {label} file {}", path.display()))?;
 
     let mode = metadata.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         anyhow::bail!(
-            "Refusing to load server private key file {path}: permissions {mode:03o} allow group/other access; restrict with `chmod 600 {path}`",
+            "Refusing to load {label} file {path}: permissions {mode:03o} allow group/other access; restrict with `chmod 600 {path}`",
             path = path.display(),
             mode = mode
         );
@@ -999,16 +1017,16 @@ pub fn verify_private_key_file_permissions(file: &File, path: &Path) -> Result<(
     Ok(())
 }
 
-fn read_server_private_key_file(path: &Path) -> Result<Zeroizing<String>> {
+fn read_secret_file(path: &Path, label: &str) -> Result<Zeroizing<String>> {
     let mut file = File::open(path)
-        .with_context(|| format!("Failed to read server private key file {}", path.display()))?;
+        .with_context(|| format!("Failed to read {label} file {}", path.display()))?;
 
     #[cfg(unix)]
-    verify_private_key_file_permissions(&file, path)?;
+    verify_secret_file_permissions(&file, path, label)?;
 
     let mut key = Zeroizing::new(String::new());
     file.read_to_string(&mut key)
-        .with_context(|| format!("Failed to read server private key file {}", path.display()))?;
+        .with_context(|| format!("Failed to read {label} file {}", path.display()))?;
     Ok(key)
 }
 
@@ -1033,13 +1051,173 @@ pub fn resolve_server_private_key(
     }
 
     let key_path = Path::new(private_key_file);
-    let key = read_server_private_key_file(key_path)?;
+    let key = read_secret_file(key_path, SERVER_PRIVATE_KEY_LABEL)?;
 
     if key.trim().len() == key.len() {
         Ok(key)
     } else {
         Ok(Zeroizing::new(key.trim().to_string()))
     }
+}
+
+/// Resolve the `marmot-push-v2` KEM key text from config or a mounted secret
+/// file. Returns an empty string when neither is set (v2 disabled).
+///
+/// Mirrors [`resolve_server_private_key`]: a non-blank inline value wins over
+/// the file, and the file must not be group/other readable.
+pub fn resolve_push_v2_kem_keys(
+    config: &mut crate::config::ServerConfig,
+) -> Result<Zeroizing<String>> {
+    if !config.push_v2_kem_keys.trim().is_empty() {
+        return Ok(Zeroizing::new(std::mem::take(
+            &mut *config.push_v2_kem_keys,
+        )));
+    }
+
+    let keys_file = config.push_v2_kem_keys_file.trim();
+    if keys_file.is_empty() {
+        return Ok(Zeroizing::new(String::new()));
+    }
+
+    read_secret_file(Path::new(keys_file), PUSH_V2_KEM_KEYS_LABEL)
+}
+
+/// Build the `marmot-push-v2` keyring bound to the server's Nostr account, or
+/// `None` when no KEM key is configured.
+pub fn load_push_v2_keyring(
+    config: &mut crate::config::ServerConfig,
+    keys: &Keys,
+) -> Result<Option<PushV2Keyring>> {
+    let text = resolve_push_v2_kem_keys(config)?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let keyring = PushV2Keyring::parse(keys.public_key().to_bytes(), text.as_str())
+        .context("Invalid marmot-push-v2 KEM key configuration")?;
+    Ok(Some(keyring))
+}
+
+/// Generate a new `marmot-push-v2` server KEM keypair (`MLKEM768-X25519`).
+pub fn generate_push_v2_key(output: Option<&Path>, show_private_key: bool) -> Result<()> {
+    let keypair = ServerKemKeypair::generate().context("Failed to generate KEM keypair")?;
+    let seed_hex = keypair.seed_hex();
+
+    if let Some(path) = output {
+        write_private_key_file(path, seed_hex.as_str())?;
+    }
+
+    println!("Generated new marmot-push-v2 server KEM keypair (MLKEM768-X25519, kem_id 0x647a):\n");
+    println!("server_key_id:  {}", hex::encode(keypair.key_id()));
+    println!("server_kem_pk:  {}", hex::encode(keypair.public_key()));
+    println!();
+
+    if show_private_key {
+        eprintln!(
+            "WARNING: The private key below decrypts every marmot-push-v2 token sealed to it. Do not share, log, or commit it."
+        );
+        println!("Private key (hex seed): {}", seed_hex.as_str());
+        println!();
+    }
+
+    if let Some(path) = output {
+        println!("Secret written to: {}", path.display());
+        println!("Configure the server with:");
+        println!("  [server]");
+        println!("  push_v2_kem_keys_file = \"{}\"", path.display());
+        println!();
+        println!("To rotate, put the new seed on the first line of the existing key file and keep");
+        println!("the old seed on a later line until clients have refreshed their token records.");
+    } else if !show_private_key {
+        println!("Secret material was not printed.");
+        println!("Store a fresh secret directly in a restricted file:");
+        println!("  transponder generate-push-v2-key --output /path/to/transponder-push-v2.keys");
+        println!("Use --show-private-key only in a secure, non-logged terminal.");
+    }
+
+    println!();
+    println!("Run `transponder push-v2-public-key` against the server config to print the");
+    println!("values clients need (server_kem_pk, server_key_id, and the server Nostr pubkey).");
+
+    Ok(())
+}
+
+/// The public `marmot-push-v2` values a client must be configured with.
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+pub struct PushV2PublicInfo {
+    /// The server's Nostr account public key (hex).
+    pub server_pubkey_hex: String,
+    /// The server's Nostr account public key (npub).
+    pub server_npub: String,
+    /// HPKE KEM identifier (`0x647a`, `MLKEM768-X25519`).
+    pub kem_id: String,
+    /// The active 1,216-byte `server_kem_pk` (hex).
+    pub server_kem_pk_hex: String,
+    /// The active keypair's `server_key_id` (hex).
+    pub server_key_id_hex: String,
+    /// `server_key_id`s of grace-retained keypairs that still decrypt (hex).
+    pub retained_server_key_ids_hex: Vec<String>,
+}
+
+/// Compute the client-facing `marmot-push-v2` values from a loaded config.
+pub fn push_v2_public_info(config: &mut AppConfig) -> Result<PushV2PublicInfo> {
+    let server_private_key = resolve_server_private_key(&mut config.server)?;
+    if server_private_key.is_empty() {
+        anyhow::bail!("Server private key is required");
+    }
+    let keys = Keys::new(parse_server_secret_key(server_private_key.as_str())?);
+    drop(server_private_key);
+
+    let keyring = load_push_v2_keyring(&mut config.server, &keys)?.context(
+        "marmot-push-v2 is not configured: set server.push_v2_kem_keys_file (see `transponder generate-push-v2-key`)",
+    )?;
+
+    Ok(PushV2PublicInfo {
+        server_pubkey_hex: keys.public_key().to_hex(),
+        server_npub: keys.public_key().to_bech32()?,
+        kem_id: format!("0x{:04x}", crate::crypto::token_v2::KEM_ID_XWING),
+        server_kem_pk_hex: hex::encode(keyring.active().public_key()),
+        server_key_id_hex: hex::encode(keyring.active().key_id()),
+        retained_server_key_ids_hex: keyring
+            .retained()
+            .iter()
+            .map(|key| hex::encode(key.key_id()))
+            .collect(),
+    })
+}
+
+/// Print the client-facing `marmot-push-v2` values for a server config.
+pub fn show_push_v2_public_key(config: &mut AppConfig, json: bool) -> Result<()> {
+    let info = push_v2_public_info(config)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+        return Ok(());
+    }
+
+    println!("marmot-push-v2 public configuration for clients:\n");
+    println!("Server Nostr pubkey (hex):  {}", info.server_pubkey_hex);
+    println!("Server Nostr pubkey (npub): {}", info.server_npub);
+    println!(
+        "kem_id:                     {} (MLKEM768-X25519)",
+        info.kem_id
+    );
+    println!("server_key_id (active):     {}", info.server_key_id_hex);
+    if info.retained_server_key_ids_hex.is_empty() {
+        println!("server_key_id (retained):   none");
+    } else {
+        println!(
+            "server_key_id (retained):   {}",
+            info.retained_server_key_ids_hex.join(", ")
+        );
+    }
+    println!();
+    println!("server_kem_pk (active, 1216 bytes, hex):");
+    println!("{}", info.server_kem_pk_hex);
+    println!();
+    println!("Clients pin this key for the server pubkey above, for example with MDK's");
+    println!("set_push_server_kem_public_key(server_pubkey_hex, server_kem_pk).");
+
+    Ok(())
 }
 
 /// Probe a Transponder health endpoint and return a non-zero exit on failure.

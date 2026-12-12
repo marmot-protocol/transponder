@@ -6,13 +6,73 @@
 use nostr_sdk::prelude::*;
 
 use crate::crypto::token::ENCRYPTED_TOKEN_SIZE;
+use crate::crypto::token_v2::ENCRYPTED_TOKEN_V2_SIZE;
 use crate::error::{Error, Result};
 
-/// Kind for Marmot Push v1 notification requests (rumor inside seal).
+/// Kind for Marmot Push notification requests (rumor inside seal).
 pub const KIND_NOTIFICATION_REQUEST: u16 = 446;
 
 const TAG_VERSION: &str = "v";
 const VERSION_MARMOT_PUSH_V1: &str = "marmot-push-v1";
+const VERSION_MARMOT_PUSH_V2: &str = "marmot-push-v2";
+
+/// Marmot Push wire version named by a kind 446 rumor's `v` tag.
+///
+/// A rumor carries exactly one version; v1 and v2 chunks are never mixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PushVersion {
+    /// `marmot-push-v1`: 1,084-byte secp256k1 `EncryptedToken` chunks.
+    V1,
+    /// `marmot-push-v2`: 2,170-byte HPKE X-Wing `EncryptedTokenV2` chunks.
+    V2,
+}
+
+impl PushVersion {
+    /// The `v` tag value naming this version.
+    #[must_use]
+    pub const fn tag_value(self) -> &'static str {
+        match self {
+            PushVersion::V1 => VERSION_MARMOT_PUSH_V1,
+            PushVersion::V2 => VERSION_MARMOT_PUSH_V2,
+        }
+    }
+
+    /// Size of one trigger chunk (encrypted token or padding) for this version.
+    #[must_use]
+    pub const fn chunk_size(self) -> usize {
+        match self {
+            PushVersion::V1 => ENCRYPTED_TOKEN_SIZE,
+            PushVersion::V2 => ENCRYPTED_TOKEN_V2_SIZE,
+        }
+    }
+
+    /// Low-cardinality metric label for this version.
+    #[must_use]
+    pub const fn metric_label(self) -> &'static str {
+        match self {
+            PushVersion::V1 => "v1",
+            PushVersion::V2 => "v2",
+        }
+    }
+
+    fn from_tag_value(value: &str) -> Option<Self> {
+        match value {
+            VERSION_MARMOT_PUSH_V1 => Some(PushVersion::V1),
+            VERSION_MARMOT_PUSH_V2 => Some(PushVersion::V2),
+            _ => None,
+        }
+    }
+}
+
+/// A structurally valid kind 446 trigger: its version and its fixed-size chunks.
+#[derive(Debug)]
+pub struct ParsedTrigger {
+    /// The rumor's Marmot Push version.
+    pub version: PushVersion,
+    /// The decoded content split into `version.chunk_size()`-byte chunks,
+    /// padding included, in order. Concatenated, they are the decoded content.
+    pub chunks: Vec<Vec<u8>>,
+}
 
 pub use crate::defaults::DEFAULT_MAX_TOKENS_PER_EVENT;
 use crate::defaults::MAX_TOKENS_PER_EVENT;
@@ -46,9 +106,9 @@ fn sanitize_for_error(value: &str, max_chars: usize) -> String {
     sanitized
 }
 
-fn max_encoded_token_blob_len(max_tokens: usize) -> usize {
+fn max_encoded_token_blob_len(max_tokens: usize, chunk_size: usize) -> usize {
     max_tokens
-        .saturating_mul(ENCRYPTED_TOKEN_SIZE)
+        .saturating_mul(chunk_size)
         .div_ceil(3)
         .saturating_mul(4)
 }
@@ -185,12 +245,12 @@ pub struct UnwrappedNotification {
 }
 
 impl UnwrappedNotification {
-    /// Require the exact Marmot Push v1 trigger tag set.
+    /// Require the exact trigger tag set and return the version it names.
     ///
-    /// The adopted interop surface permits one tag only:
-    /// `["v", "marmot-push-v1"]`. Rejecting extra and duplicate tags keeps
+    /// The interop surface permits one tag only: `["v", "marmot-push-v1"]`
+    /// or `["v", "marmot-push-v2"]`. Rejecting extra and duplicate tags keeps
     /// the server from accepting pre-standard or ambiguous trigger shapes.
-    fn validate_tags(&self) -> Result<()> {
+    fn version(&self) -> Result<PushVersion> {
         let [tag] = self.tags.as_slice() else {
             return Err(Error::InvalidToken(
                 "Notification rumor must contain exactly one version tag".to_string(),
@@ -204,7 +264,13 @@ impl UnwrappedNotification {
         }
 
         match tag.content() {
-            Some(VERSION_MARMOT_PUSH_V1) if tag.as_slice().len() == 2 => Ok(()),
+            Some(value) if tag.as_slice().len() == 2 => PushVersion::from_tag_value(value)
+                .ok_or_else(|| {
+                    Error::InvalidToken(format!(
+                        "Unsupported version tag value: {}",
+                        sanitize_for_error(value, MAX_TAG_VALUE_ERROR_CHARS)
+                    ))
+                }),
             Some(value) => Err(Error::InvalidToken(format!(
                 "Unsupported version tag value: {}",
                 sanitize_for_error(value, MAX_TAG_VALUE_ERROR_CHARS)
@@ -225,20 +291,42 @@ impl UnwrappedNotification {
         self.parse_tokens_with_limit(DEFAULT_MAX_TOKENS_PER_EVENT)
     }
 
-    /// Parse the encrypted tokens from the content with an event-local token limit.
-    ///
-    /// The base64 input length is checked before decoding so oversized events
-    /// are rejected before allocating a decoded token blob.
+    /// Parse the encrypted tokens from the content with an event-local token
+    /// limit, accepting either supported version.
     #[must_use = "parsed tokens must be handled or parsing errors will be ignored"]
     pub fn parse_tokens_with_limit(&self, max_tokens: usize) -> Result<Vec<Vec<u8>>> {
+        self.parse_trigger(max_tokens, &[PushVersion::V1, PushVersion::V2])
+            .map(|trigger| trigger.chunks)
+    }
+
+    /// Validate the trigger's version tag and split its content into chunks.
+    ///
+    /// `enabled` lists the versions this server handles; any other `v` is
+    /// rejected before the content is touched. The base64 input length is
+    /// checked against the version's chunk ceiling before decoding, so an
+    /// oversized trigger is rejected before allocating a decoded blob and
+    /// before any ECDH or HPKE work.
+    #[must_use = "parsed tokens must be handled or parsing errors will be ignored"]
+    pub fn parse_trigger(
+        &self,
+        max_tokens: usize,
+        enabled: &[PushVersion],
+    ) -> Result<ParsedTrigger> {
         use base64::prelude::*;
 
-        self.validate_tags()?;
+        let version = self.version()?;
+        if !enabled.contains(&version) {
+            return Err(Error::InvalidToken(format!(
+                "Version {} is not enabled on this server",
+                version.tag_value()
+            )));
+        }
+        let chunk_size = version.chunk_size();
 
         // Configuration may lower the operational limit, but no internal
-        // caller may raise the adopted Marmot Push v1 ceiling of 32 chunks.
+        // caller may raise the Marmot Push ceiling of 32 chunks.
         let max_tokens = max_tokens.min(MAX_TOKENS_PER_EVENT);
-        let max_encoded_len = max_encoded_token_blob_len(max_tokens);
+        let max_encoded_len = max_encoded_token_blob_len(max_tokens, chunk_size);
         if self.content.len() > max_encoded_len {
             return Err(Error::InvalidToken(format!(
                 "Token blob too large: exceeds maximum of {max_tokens} tokens"
@@ -255,17 +343,23 @@ impl UnwrappedNotification {
             ));
         }
 
-        if decoded.len() % ENCRYPTED_TOKEN_SIZE != 0 {
+        if decoded.len() % chunk_size != 0 {
             return Err(Error::InvalidToken(format!(
-                "Decoded token blob length {} is not a multiple of {ENCRYPTED_TOKEN_SIZE}",
+                "Decoded token blob length {} is not a multiple of {chunk_size}",
                 decoded.len()
             )));
         }
 
-        Ok(decoded
-            .chunks(ENCRYPTED_TOKEN_SIZE)
-            .map(|chunk| chunk.to_vec())
-            .collect())
+        // The encoded-length bound admits at most two decoded bytes beyond
+        // `max_tokens * chunk_size`, so with the multiple check above the
+        // chunk count cannot exceed `max_tokens`.
+        Ok(ParsedTrigger {
+            version,
+            chunks: decoded
+                .chunks(chunk_size)
+                .map(|chunk| chunk.to_vec())
+                .collect(),
+        })
     }
 }
 
@@ -760,6 +854,118 @@ mod tests {
                 .to_string()
                 .contains("Unsupported version tag value: mip05-v1")
         );
+    }
+
+    fn v2_notification(content: String) -> UnwrappedNotification {
+        UnwrappedNotification {
+            content,
+            tags: Tags::parse([[TAG_VERSION, VERSION_MARMOT_PUSH_V2]]).unwrap(),
+            created_at: Timestamp::now(),
+        }
+    }
+
+    const BOTH: &[PushVersion] = &[PushVersion::V1, PushVersion::V2];
+
+    #[test]
+    fn test_parse_v2_trigger_splits_2170_byte_chunks() {
+        let chunks: Vec<Vec<u8>> = (0..3u8).map(|i| vec![i; ENCRYPTED_TOKEN_V2_SIZE]).collect();
+        let content = BASE64_STANDARD.encode(chunks.concat());
+        let trigger = v2_notification(content)
+            .parse_trigger(MAX_TOKENS_PER_EVENT, BOTH)
+            .unwrap();
+
+        assert_eq!(trigger.version, PushVersion::V2);
+        assert_eq!(trigger.chunks, chunks);
+    }
+
+    #[test]
+    fn test_parse_v2_accepts_one_and_thirty_two_chunks() {
+        for count in [1, MAX_TOKENS_PER_EVENT] {
+            let content = BASE64_STANDARD.encode(vec![0x5a; count * ENCRYPTED_TOKEN_V2_SIZE]);
+            let trigger = v2_notification(content)
+                .parse_trigger(MAX_TOKENS_PER_EVENT, BOTH)
+                .unwrap();
+            assert_eq!(trigger.chunks.len(), count);
+        }
+    }
+
+    #[test]
+    fn test_parse_v2_rejects_bad_lengths() {
+        // Empty, not a multiple of 2,170 (including a v1-sized chunk), and
+        // over 32 chunks are all rejected.
+        for len in [
+            0,
+            1,
+            ENCRYPTED_TOKEN_SIZE,
+            ENCRYPTED_TOKEN_V2_SIZE - 1,
+            ENCRYPTED_TOKEN_V2_SIZE + 1,
+            (MAX_TOKENS_PER_EVENT + 1) * ENCRYPTED_TOKEN_V2_SIZE,
+        ] {
+            let content = BASE64_STANDARD.encode(vec![0x5a; len]);
+            assert!(
+                v2_notification(content)
+                    .parse_trigger(MAX_TOKENS_PER_EVENT, BOTH)
+                    .is_err(),
+                "decoded length {len} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_v2_rejects_oversized_content_before_decode() {
+        // Not even valid base64: only the encoded-length bound can reject it,
+        // so this proves the check runs before decoding (and before any HPKE).
+        let max_encoded = max_encoded_token_blob_len(MAX_TOKENS_PER_EVENT, ENCRYPTED_TOKEN_V2_SIZE);
+        let content = "!".repeat(max_encoded + 1);
+        let error = v2_notification(content)
+            .parse_trigger(MAX_TOKENS_PER_EVENT, BOTH)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&exceeds_max_tokens_message(MAX_TOKENS_PER_EVENT)));
+    }
+
+    #[test]
+    fn test_parse_v1_rejects_v2_sized_chunks() {
+        let content = BASE64_STANDARD.encode(vec![0x5a; ENCRYPTED_TOKEN_V2_SIZE]);
+        assert!(
+            notification(content)
+                .parse_trigger(MAX_TOKENS_PER_EVENT, BOTH)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_parse_rejects_disabled_version() {
+        let content = BASE64_STANDARD.encode(vec![0x5a; ENCRYPTED_TOKEN_V2_SIZE]);
+        let error = v2_notification(content)
+            .parse_trigger(MAX_TOKENS_PER_EVENT, &[PushVersion::V1])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("marmot-push-v2 is not enabled"), "{error}");
+    }
+
+    #[test]
+    fn test_parse_rejects_mixed_or_extra_version_tags() {
+        let content = BASE64_STANDARD.encode(vec![0x5a; ENCRYPTED_TOKEN_V2_SIZE]);
+        for tags in [
+            Tags::from_list(vec![
+                Tag::parse([TAG_VERSION, VERSION_MARMOT_PUSH_V1]).unwrap(),
+                Tag::parse([TAG_VERSION, VERSION_MARMOT_PUSH_V2]).unwrap(),
+            ]),
+            Tags::parse([[TAG_VERSION, VERSION_MARMOT_PUSH_V2, "extra"]]).unwrap(),
+            Tags::parse([[TAG_VERSION, "marmot-push-v3"]]).unwrap(),
+        ] {
+            let notification = UnwrappedNotification {
+                content: content.clone(),
+                tags,
+                created_at: Timestamp::now(),
+            };
+            assert!(
+                notification
+                    .parse_trigger(MAX_TOKENS_PER_EVENT, BOTH)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

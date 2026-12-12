@@ -1,7 +1,7 @@
-//! Transponder - Marmot Push v1 notification server.
+//! Transponder - Marmot Push notification server.
 //!
 //! A privacy-preserving push notification server implementing the adopted
-//! Marmot Push v1 feature.
+//! Marmot Push v1 feature and the draft Marmot Push v2 (post-quantum) surface.
 
 pub mod app;
 pub mod config;

@@ -16,7 +16,9 @@ The adopted Marmot surface documents supersede the deprecated MIP-era documents.
 
 Transponder implements the adopted `marmot-push-v1` server interop surface: token keys use the normative HKDF domain separation, kind `446` rumors require the exact `["v", "marmot-push-v1"]` tag shape, content is standard padded base64, and duplicate suppression uses a short-lived `SHA-256` hash of decoded trigger content rather than the rewrappable outer event ID.
 
-The release-candidate protocol checklist and executable evidence are recorded in [Marmot Push v1 Conformance](docs/marmot-push-v1-conformance.md).
+Transponder also implements the draft `marmot-push-v2` server surface side by side with v1. v2 tokens are sealed with HPKE to a post-quantum `MLKEM768-X25519` (X-Wing) server KEM key, and v2 triggers carry `["v", "marmot-push-v2"]` and 2,170-byte chunks. MDK sends only v2 for post-quantum groups, so those groups get push notifications only from a server with v2 enabled. v2 is enabled by configuring a server KEM key ([Marmot Push v2](#marmot-push-v2)); without one, v2 triggers are ignored as an unsupported version and v1 keeps working unchanged.
+
+The release-candidate protocol checklists and executable evidence are recorded in [Marmot Push v1 Conformance](docs/marmot-push-v1-conformance.md) and [Marmot Push v2 Conformance](docs/marmot-push-v2-conformance.md).
 
 MIP-05 support was retired on October 13, 2026. The [`release/mip05-v1`](https://github.com/marmot-protocol/transponder/tree/release/mip05-v1) branch and immutable [`transponder-mip05-v1.0.0`](https://github.com/marmot-protocol/transponder/releases/tag/transponder-mip05-v1.0.0) release are preserved for historical reference, but the line is no longer maintained and receives no security, provider-compatibility, or operational fixes. Existing MIP-05 services and clients should migrate to the adopted `marmot-push-v1` protocol. `master` is the maintained Marmot Push v1 line and does not accept MIP-05 triggers.
 
@@ -77,6 +79,16 @@ private_key = ""
 # to start, mirroring the 0600 that generate-keys writes.
 # Generate with: transponder generate-keys --output /path/to/server.key
 # private_key_file = "/run/secrets/transponder_private_key"
+
+# marmot-push-v2 server KEM private keys (MLKEM768-X25519 32-byte seeds as
+# 64 hex characters). Setting neither option leaves marmot-push-v2 disabled.
+# Prefer the file: one seed per line, `#` comments allowed, mode 0600. The
+# first seed is the active key clients are configured with; later seeds are
+# retained from earlier rotations and still decrypt.
+# Generate with: transponder generate-push-v2-key --output /path/to/push-v2.keys
+# push_v2_kem_keys_file = "/run/secrets/transponder_push_v2_kem_keys"
+# Inline alternative (comma- or whitespace-separated, first is active):
+# push_v2_kem_keys = ""
 
 # Graceful shutdown timeout in seconds (must be >= 1; 0 skips the drain)
 shutdown_timeout_secs = 10
@@ -270,6 +282,9 @@ export TRANSPONDER_SERVER_PRIVATE_KEY_FILE="/run/secrets/transponder_private_key
 # Also supported, but easier to capture in shell history or logs:
 # export TRANSPONDER_SERVER_PRIVATE_KEY="your-64-char-hex-private-key"
 
+# Enable marmot-push-v2 with a mounted KEM key file
+export TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE="/run/secrets/transponder_push_v2_kem_keys"
+
 # Push services
 export TRANSPONDER_APNS_ENABLED=true
 export TRANSPONDER_APNS_KEY_ID="ABCD123456"
@@ -331,6 +346,35 @@ nak key generate
 ```
 
 Share the public key with clients so they can encrypt notification tokens for your server.
+
+### Marmot Push v2
+
+`marmot-push-v2` needs a second, post-quantum key: an HPKE `MLKEM768-X25519` (X-Wing, `kem_id = 0x647a`) keypair. Its private key is a 32-byte seed. Generate one straight into a restricted file:
+
+```bash
+./target/release/transponder generate-push-v2-key --output secrets/push_v2_kem_keys
+```
+
+Then set `server.push_v2_kem_keys_file` (or `TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE`) to that path. Like the Nostr key file, it must be mode `0600`.
+
+The spec defines no way for clients to discover this key over the protocol. The app ships it in its configuration, tied to the server's Nostr public key. Print the values a client needs from the server's own config:
+
+```bash
+./target/release/transponder push-v2-public-key --config config/production.toml
+# or, for tooling:
+./target/release/transponder push-v2-public-key --config config/production.toml --json
+```
+
+This prints the server's Nostr public key (hex and npub), the active 1,216-byte `server_kem_pk` in hex, its 8-byte `server_key_id`, and the ids of any retained keys. MDK hosts pin the key with `set_push_server_kem_public_key(server_pubkey_hex, server_kem_pk)`.
+
+#### Rotating the v2 key
+
+Every v2 token names the key it was sealed to by `server_key_id`, so the server can hold several keys at once:
+
+1. Generate a new key: `transponder generate-push-v2-key --output new.keys`.
+2. Put the new seed on the first line of the key file and keep the old seed on a later line. The first seed is active. The others are grace-retained and still decrypt.
+3. Restart Transponder. Run `push-v2-public-key` and ship the new `server_kem_pk` in the app config.
+4. After clients have refreshed their token records under the new key, remove the old seed and restart. Tokens still sealed to it then fail closed and no longer wake devices.
 
 ## Docker
 
@@ -500,6 +544,7 @@ Transponder exposes Prometheus metrics at `/metrics` on the health server port (
 | `transponder_gift_wrap_unwrap_duration_seconds` | Histogram | `outcome` | Duration of NIP-59 gift-wrap unwraps |
 | `transponder_notification_parse_duration_seconds` | Histogram | `outcome` | Duration of notification tag validation, base64 decode, and token splitting |
 | `transponder_tokens_per_event` | Histogram | - | Number of encrypted tokens carried by each parsed event |
+| `transponder_triggers_parsed_total` | Counter | `version` | Structurally valid notification triggers parsed, by Marmot Push version (`v1` or `v2`) |
 | `transponder_notification_content_size_bytes` | Histogram | - | Size in bytes of the raw base64 token content received in kind 446 notification triggers |
 | `transponder_dedup_cache_size` | Gauge | - | Current deduplication cache size |
 | `transponder_dedup_cache_evictions_total` | Counter | - | Total dedup cache evictions |
@@ -592,7 +637,7 @@ To preserve the server's privacy guarantees, only `ERROR`-level events emitted b
 
 2. **Unwrap**: When an event arrives, it unwraps the NIP-59 gift wrap to extract the inner `kind:446` notification trigger.
 
-3. **Decrypt**: Each encrypted token in the request is decrypted using ECDH + HKDF + ChaCha20-Poly1305. The adopted domain-separation values are defined by the [Marmot push-notifications feature](https://github.com/marmot-protocol/marmot/blob/master/features/push-notifications.md); see [Protocol Status](#protocol-status) for the exact implemented surface.
+3. **Decrypt**: Each encrypted token in the request is decrypted under the trigger's version. `marmot-push-v1` tokens use ECDH + HKDF + ChaCha20-Poly1305 with the server's Nostr key. `marmot-push-v2` tokens use HPKE (`MLKEM768-X25519`, HKDF-SHA384, ChaCha20Poly1305) with the server KEM key named by the chunk's `server_key_id`. A chunk that fails decryption, such as random padding, is skipped. The domain-separation values are defined by the [Marmot push-notifications feature](https://github.com/marmot-protocol/marmot/blob/master/features/push-notifications.md); see [Protocol Status](#protocol-status) for the exact implemented surface.
 
 4. **Dispatch**: Tokens are routed to APNs or FCM based on platform identifier, sending content-free push notifications. APNs uses the configured `silent`, `generic_alert`, or `mutable_alert` payload mode. `mutable_alert` includes Apple's `mutable-content` flag so an iOS Notification Service Extension can fetch and replace the product-neutral fallback alert.
 
@@ -639,6 +684,8 @@ The server private key is critical:
 - Compromise allows decryption of device tokens (but not message content)
 - Store in a secrets manager (HashiCorp Vault, AWS Secrets Manager, etc.) for production
 - Rotate periodically and update clients with the new public key
+
+The `marmot-push-v2` KEM private keys are equally sensitive: each one decrypts every v2 token sealed to it. Keep them in a `0600` file next to the Nostr key, and drop retained keys once their rotation grace window ends (see [Rotating the v2 key](#rotating-the-v2-key)).
 
 ### Network Security
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Added draft `marmot-push-v2` support beside `marmot-push-v1`. Transponder decrypts 2,170-byte `EncryptedTokenV2` chunks with HPKE (`MLKEM768-X25519` X-Wing, HKDF-SHA384, ChaCha20Poly1305) and accepts kind `446` triggers tagged `["v", "marmot-push-v2"]`. MDK sends only v2 for post-quantum groups, so those groups need a v2-enabled server to get push notifications. Chunks naming a foreign `kem_id` or an unknown `server_key_id`, including padding, are skipped without HPKE work. Replay suppression is keyed by `(v, SHA-256(decoded content))`. v1 behavior is unchanged.
+- Added `server.push_v2_kem_keys_file` / `TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE` (and an inline `server.push_v2_kem_keys` secret). The file holds the active KEM seed first and any grace-retained seeds after it, so tokens sealed to a rotated-out key keep decrypting. Without a key, v2 stays disabled and startup logs a warning.
+- Added `transponder generate-push-v2-key` to write a new KEM seed to a `0600` file, and `transponder push-v2-public-key [--json]` to print the client-facing values: the server Nostr pubkey, the active `server_kem_pk`, and its `server_key_id`.
+- Added the `transponder_triggers_parsed_total{version}` counter.
+
 ## 0.2.1 - 2026-10-13
 
 ### Added

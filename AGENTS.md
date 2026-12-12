@@ -4,7 +4,7 @@
 
 Transponder is a privacy-preserving push notification server targeting the adopted [Marmot push-notifications feature](https://github.com/marmot-protocol/marmot/blob/master/features/push-notifications.md) and [Nostr transport binding](https://github.com/marmot-protocol/marmot/blob/master/transports/nostr.md). It listens for gift-wrapped Nostr events (kind 1059) on configured relays, decrypts notification triggers, and dispatches content-free push notifications to APNs and FCM. APNs delivery is silent by default and may use the opt-in, product-neutral `generic_alert` or `mutable_alert` modes.
 
-The Marmot repository's adopted surface documents are normative. The MIP-era documents are deprecated; use [mip-coverage.md](https://github.com/marmot-protocol/marmot/blob/master/mip-coverage.md) only as a historical map. The current source implements the `marmot-push-v1` server surface and must retain exact wire compatibility with those adopted documents.
+The Marmot repository's adopted surface documents are normative. The MIP-era documents are deprecated; use [mip-coverage.md](https://github.com/marmot-protocol/marmot/blob/master/mip-coverage.md) only as a historical map. The current source implements the adopted `marmot-push-v1` server surface and the draft `marmot-push-v2` server surface side by side, and must retain exact wire compatibility with both. v2 is enabled only when a server KEM key is configured; see [docs/marmot-push-v2-conformance.md](docs/marmot-push-v2-conformance.md).
 
 MIP-05 support was retired on October 13, 2026. The [`release/mip05-v1`](https://github.com/marmot-protocol/transponder/tree/release/mip05-v1) branch and immutable [`transponder-mip05-v1.0.0`](https://github.com/marmot-protocol/transponder/releases/tag/transponder-mip05-v1.0.0) release are preserved for historical reference only. The line is no longer maintained and receives no security, provider-compatibility, or operational fixes. Treat MIP-05-only issues as retired legacy work; do not target new fixes to that branch. `master` is the maintained Marmot Push v1 line and must not regain MIP-05 wire compatibility.
 
@@ -84,7 +84,8 @@ src/
 ├── shutdown.rs       # Graceful shutdown handling (SIGTERM/SIGINT)
 ├── crypto/
 │   ├── mod.rs        # Module exports
-│   ├── token.rs      # Marmot push-token decryption (ECDH + HKDF + ChaCha20-Poly1305)
+│   ├── token.rs      # marmot-push-v1 token decryption (ECDH + HKDF + ChaCha20-Poly1305)
+│   ├── token_v2.rs   # marmot-push-v2 KEM keyring and HPKE X-Wing token decryption
 │   └── nip59.rs      # NIP-59 gift wrap/seal handling
 ├── nostr/
 │   ├── mod.rs        # Module exports
@@ -110,9 +111,16 @@ src/
 - Length-prefixed plaintext: platform byte, u16 big-endian token length, device token, ignored random padding
 - Platform byte: 0x01 = APNs, 0x02 = FCM
 
+### Marmot Push v2 Token Decryption (crypto/token_v2.rs)
+- HPKE Base mode: `MLKEM768-X25519` (X-Wing, `kem_id 0x647a`, hpke-rs `XWingDraft06`), HKDF-SHA384, ChaCha20Poly1305, empty AAD
+- `EncryptedTokenV2` is 2,170 bytes: `kem_id[2] || server_key_id[8] || enc[1120] || ciphertext[1040]`
+- `server_key_id = SHA-256("marmot-push-server-key-v2" || 0x647a || server_kem_pk)[..8]`; `info = "marmot-push-token-v2" || 0x647a || server_nostr_pubkey[32] || server_key_id[8]`
+- `PushV2Keyring` holds the active keypair first, then grace-retained keypairs; `select` rejects a foreign `kem_id` or unknown `server_key_id` before any HPKE work
+- Private keys are 32-byte X-Wing seeds; the public key is regenerated from the seed at startup
+
 ### Event Processing (nostr/events.rs)
-- Replay protection retains `SHA-256` hashes of decoded kind `446` content in memory for minutes; it never keys on outer gift-wrap IDs or persists trigger state
-- The parser requires `["v", "marmot-push-v1"]` as the rumor's only tag and standard padded base64 content
+- Replay protection retains `(v, SHA-256(decoded kind 446 content))` keys in memory for minutes; it never keys on outer gift-wrap IDs or persists trigger state
+- The parser requires `["v", "marmot-push-v1"]` or `["v", "marmot-push-v2"]` as the rumor's only tag (v2 only when a KEM key is configured) and standard padded base64 content of 1,084-byte (v1) or 2,170-byte (v2) chunks
 - Silently ignores invalid, stale, or replayed notification triggers as local push hygiene under the adopted feature
 - Concurrent push dispatch (doesn't wait for completion)
 
@@ -148,7 +156,7 @@ src/
 - **Silently ignore invalid, stale, and replayed notification triggers** under the adopted push-notification feature
 - Use `tracing` at debug level for push results, never include user-identifying info
 - All credentials should come from environment variables or config files, never hardcoded
-- The server private key enables decryption of all tokens - protect it carefully
+- The server private key enables decryption of all v1 tokens, and each `marmot-push-v2` KEM seed decrypts every v2 token sealed to it - protect them carefully. Never log, print, or interpolate a KEM seed; only the public `server_key_id` and `server_kem_pk` may appear in output
 
 ## Key Dependencies
 
@@ -159,6 +167,7 @@ src/
 | `chacha20poly1305` | ChaCha20-Poly1305 AEAD encryption |
 | `hmac`, `sha2` | HKDF-SHA256 key derivation (manual extract/expand so the PRK is zeroizable; `hkdf` remains a dev-dependency for the test-vector encryption side) |
 | `secp256k1` | ECDH key agreement |
+| `hpke-rs`, `hpke-rs-rust-crypto` | `marmot-push-v2` HPKE with the X-Wing KEM (same provider as MDK) |
 | `reqwest` | HTTP client for APNs/FCM |
 | `jsonwebtoken` | JWT auth for APNs and FCM OAuth |
 | `axum` | Health check HTTP server |
@@ -175,6 +184,7 @@ Config uses TOML files with environment variable overrides. Pattern: `TRANSPONDE
 
 Required configuration:
 - `server.private_key` - 64-character hex string (secp256k1 private key)
+- Optional: `server.push_v2_kem_keys_file` (or inline `server.push_v2_kem_keys`) - `marmot-push-v2` KEM seeds, active first; unset disables v2. `transponder generate-push-v2-key` creates one and `transponder push-v2-public-key` prints the client-facing values
 - At least one relay in `relays.clearnet` or `relays.onion`
 - At least one push service enabled (`apns.enabled` or `fcm.enabled`)
 
