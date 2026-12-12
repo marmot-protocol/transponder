@@ -2904,10 +2904,10 @@ mod tests {
 
         let client = RelayClient::new(keys, config).await.unwrap();
 
-        // Should attempt to publish (will fail since no real connection, but tests the path)
+        // The onion relay is unreachable, so the advertisement reaches no relay
+        // and is reported as a failure the caller retries.
         let result = client.publish_inbox_relays().await;
-        // The function always returns Ok, even if publishing fails
-        assert!(result.is_ok());
+        assert!(result.is_err());
     }
 
     #[cfg(not(feature = "tor"))]
