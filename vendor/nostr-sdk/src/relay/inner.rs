@@ -1134,9 +1134,12 @@ impl InnerRelay {
                 );
             }
             Ok(None) => (),
+            // TRANSPONDER PATCH: log the size, not the raw message. A message
+            // over the configured limit lands here, and echoing it would turn
+            // every oversized relay message into an equally large log line.
             Err(e) => tracing::error!(
                 url = %self.url,
-                msg = %msg,
+                size = msg.len(),
                 error = %e,
                 "Impossible to handle relay message."
             ),

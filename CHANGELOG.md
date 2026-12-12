@@ -29,6 +29,7 @@
 
 ### Security
 
+- Bounded relay input before any trigger check runs. Relay messages are capped near the largest gift wrap a valid trigger can produce (about 230 KiB, down from the SDK's 5 MiB), onion WebSocket frames use the same cap, the notification buffer holds 1,024 entries instead of 4,096, and gift-wrap and seal payloads too large to hold a valid trigger are rejected before NIP-44 decryption. A permissive relay could previously make Transponder buffer gigabytes of oversized events. The vendored SDK now logs the size of a rejected relay message instead of the message itself.
 - Updated dependencies to clear the RustSec advisories published since 0.2.1, including rustls (TLS downgrade, secret-exposing `Debug`), rustls-webpki (distrusted intermediates), quinn, and negentropy (remote DoS) ([#404](https://github.com/marmot-protocol/transponder/issues/404)). The remaining advisories are not exploitable in either server build; `scripts/cargo-audit.sh` documents why for each.
 
 ## 0.2.1 - 2026-10-13

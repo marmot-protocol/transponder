@@ -30,6 +30,16 @@ use tokio_util::task::AbortOnDropHandle;
 use tor_rtcompat::tokio::TokioRustlsRuntime;
 
 use crate::config::RelayConfig;
+use crate::nostr::client::MAX_RELAY_MESSAGE_LEN;
+
+/// WebSocket limits for onion relays, sized like the SDK's relay message
+/// limit so an oversized message is refused while it is being read rather
+/// than buffered up to tungstenite's 64 MiB default first.
+fn websocket_config() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_RELAY_MESSAGE_LEN))
+        .max_frame_size(Some(MAX_RELAY_MESSAGE_LEN))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
@@ -292,7 +302,7 @@ impl WebSocketTransport for TorTransport {
             let (socket, _) = client_async_tls_with_config(
                 request,
                 stream,
-                None,
+                Some(websocket_config()),
                 Some(Connector::Rustls(Arc::new(tls_config))),
             )
             .await
@@ -355,6 +365,13 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, DuplexStream};
+
+    #[test]
+    fn onion_websocket_limits_match_the_relay_message_limit() {
+        let config = websocket_config();
+        assert_eq!(config.max_message_size, Some(MAX_RELAY_MESSAGE_LEN));
+        assert_eq!(config.max_frame_size, Some(MAX_RELAY_MESSAGE_LEN));
+    }
 
     #[derive(Debug)]
     struct FakeConnector {
