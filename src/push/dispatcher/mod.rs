@@ -3,12 +3,20 @@
 //! Routes decrypted tokens to the appropriate push service (APNs or FCM)
 //! with a bounded queue and semaphore-based concurrency control.
 //!
+//! # Provider Lanes
+//!
+//! Each configured provider gets its own lane: a bounded queue, a queue loop,
+//! an active-HTTP semaphore and a live-task semaphore. A provider that is
+//! throttling, slow or down fills only its own lane, so the other provider
+//! keeps delivering. FCM can ask for minutes of backoff after a `429`, and a
+//! shared pool would let those sleeping retries stall every APNs send.
+//!
 //! # Bounded Queue Pattern
 //!
-//! To prevent unbounded task spawning (a potential DoS vector), the dispatcher
-//! uses a bounded channel. When the queue is full, new notification batches are
-//! rejected before admission. This provides backpressure and protects against
-//! OOM conditions during traffic spikes.
+//! To prevent unbounded task spawning (a potential DoS vector), each lane uses
+//! a bounded channel. When a lane's queue is full, that lane's share of a new
+//! batch is rejected before admission. This provides backpressure and protects
+//! against OOM conditions during traffic spikes.
 //!
 //! # Security
 //!
@@ -31,7 +39,7 @@ use crate::metrics::Metrics;
 use crate::push::retry::PushSendOutcome;
 use crate::push::{ApnsClient, FcmClient};
 
-/// Maximum concurrent outbound push requests.
+/// Maximum concurrent outbound push requests per provider lane.
 const MAX_CONCURRENT_PUSHES: usize = 100;
 
 /// Maximum number of simultaneously *live* send tasks (active plus
@@ -52,14 +60,15 @@ const MAX_CONCURRENT_PUSHES: usize = 100;
 /// decrypted-token residency to a small constant instead of the 10k queue.
 const LIVE_TASK_MULTIPLIER: usize = 2;
 
-/// Maximum number of simultaneously live send tasks. See
+/// Maximum number of simultaneously live send tasks per provider lane. See
 /// [`LIVE_TASK_MULTIPLIER`].
 const MAX_LIVE_SEND_TASKS: usize = MAX_CONCURRENT_PUSHES * LIVE_TASK_MULTIPLIER;
 
-/// Maximum number of pending notifications in the queue.
+/// Maximum number of pending notifications in each provider lane's queue.
 ///
 /// This bounds the memory used by waiting tasks. When this limit is reached,
-/// new notification batches are rejected to protect against DoS attacks.
+/// that lane's share of new notification batches is rejected to protect
+/// against DoS attacks.
 const MAX_PENDING_QUEUE_SIZE: usize = 10_000;
 
 mod health;
@@ -85,16 +94,13 @@ enum PushMessage {
     Shutdown,
 }
 
-struct QueuedPushMessage {
-    platform: Platform,
-    token: Zeroizing<String>,
-}
-
 /// Cloneable shared state handed to the queue-draining dispatcher loop and, in
 /// turn, to each spawned send task. Groups the fields so the spawn path stays a
 /// single argument rather than a long positional list.
 #[derive(Clone)]
 struct DispatchWorkerContext {
+    /// The provider this lane serves; labels its capacity gauges.
+    platform: Platform,
     apns_client: Option<Arc<ApnsClient>>,
     fcm_client: Option<Arc<FcmClient>>,
     /// Active-HTTP concurrency limit (released during backoff sleeps).
@@ -113,6 +119,7 @@ struct DispatchWorkerContext {
 /// signal idle only after cleanup finishes. Panics keep unwinding to Tokio;
 /// the existing global panic hook remains responsible for reporting them.
 struct SendTaskGuard {
+    platform: Platform,
     backoff_permit: Option<crate::push::retry::BackoffPermit>,
     live_task_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     semaphore: Arc<Semaphore>,
@@ -125,8 +132,16 @@ impl Drop for SendTaskGuard {
     fn drop(&mut self) {
         drop(self.backoff_permit.take());
         drop(self.live_task_permit.take());
-        PushDispatcher::update_semaphore_available_metric(&self.metrics, &self.semaphore);
-        PushDispatcher::update_live_task_available_metric(&self.metrics, &self.live_task_semaphore);
+        PushDispatcher::update_semaphore_available_metric(
+            &self.metrics,
+            self.platform,
+            &self.semaphore,
+        );
+        PushDispatcher::update_live_task_available_metric(
+            &self.metrics,
+            self.platform,
+            &self.live_task_semaphore,
+        );
         if std::thread::panicking() {
             // Aggregate only: never inspect or log the panic payload, which
             // may contain provider URLs or device tokens.
@@ -135,33 +150,51 @@ impl Drop for SendTaskGuard {
     }
 }
 
-/// Push notification dispatcher.
-pub struct PushDispatcher {
-    apns_client: Option<Arc<ApnsClient>>,
-    fcm_client: Option<Arc<FcmClient>>,
+/// One provider's queue and concurrency limits (see the module docs).
+struct ProviderLane {
+    platform: Platform,
+    sender: mpsc::Sender<PushMessage>,
+    /// Active-HTTP concurrency limit (released during backoff sleeps).
     semaphore: Arc<Semaphore>,
     /// Caps the number of simultaneously live send tasks (see
     /// [`MAX_LIVE_SEND_TASKS`]). A permit is acquired at task spawn and held
     /// for the task's whole life, so a task sleeping in backoff still counts.
     ///
-    /// The dispatcher loop holds its own clone (via [`DispatchWorkerContext`]);
-    /// this retained handle lets shutdown/tests observe the live-task bound.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The lane's queue loop holds its own clone (via
+    /// [`DispatchWorkerContext`]); this handle lets shutdown and tests observe
+    /// the live-task bound.
     live_task_semaphore: Arc<Semaphore>,
-    sender: mpsc::Sender<PushMessage>,
     queue_depth: Arc<AtomicUsize>,
+}
+
+/// Push notification dispatcher.
+pub struct PushDispatcher {
+    apns_client: Option<Arc<ApnsClient>>,
+    fcm_client: Option<Arc<FcmClient>>,
+    /// One lane per configured provider client.
+    lanes: Vec<ProviderLane>,
     shutting_down: Arc<AtomicBool>,
     admission_lock: tokio::sync::Mutex<()>,
-    dispatcher_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    dispatcher_handles: tokio::sync::Mutex<Vec<JoinHandle<()>>>,
     inflight: Arc<InFlightTracker>,
     delivery_health: Arc<DeliveryHealth>,
     metrics: Metrics,
 }
 
+/// Result of admitting a batch with [`PushDispatcher::dispatch`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DispatchAdmission {
+    /// Notifications queued for delivery.
+    pub admitted: usize,
+    /// Providers whose share of the batch was rejected because their queue
+    /// was full or closed. Their notifications were not queued.
+    pub rejected: Vec<Platform>,
+}
+
 impl PushDispatcher {
     /// Create a new push dispatcher.
     ///
-    /// This spawns a dispatcher task that processes the bounded queue of notifications.
+    /// This spawns one queue loop per configured provider.
     #[allow(dead_code)]
     pub fn new(apns_client: Option<ApnsClient>, fcm_client: Option<FcmClient>) -> Self {
         Self::with_metrics(apns_client, fcm_client, Metrics::disabled())
@@ -169,7 +202,7 @@ impl PushDispatcher {
 
     /// Create a new push dispatcher with metrics.
     ///
-    /// This spawns a dispatcher task that processes the bounded queue of notifications.
+    /// This spawns one queue loop per configured provider.
     pub fn with_metrics(
         apns_client: Option<ApnsClient>,
         fcm_client: Option<FcmClient>,
@@ -177,53 +210,76 @@ impl PushDispatcher {
     ) -> Self {
         let apns_client = apns_client.map(Arc::new);
         let fcm_client = fcm_client.map(Arc::new);
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PUSHES));
-        let live_task_semaphore = Arc::new(Semaphore::new(MAX_LIVE_SEND_TASKS));
-        let (sender, receiver) = mpsc::channel(MAX_PENDING_QUEUE_SIZE);
-        let queue_depth = Arc::new(AtomicUsize::new(0));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let inflight = Arc::new(InFlightTracker::new());
         let delivery_health = Arc::new(DeliveryHealth::default());
 
-        // Initialize push capacity metrics
-        metrics.set_push_queue_size(0);
-        metrics.set_push_queue_capacity(MAX_PENDING_QUEUE_SIZE);
-        metrics.set_push_semaphore_available(MAX_CONCURRENT_PUSHES);
-        metrics.set_push_concurrency_limit(MAX_CONCURRENT_PUSHES);
-        metrics.set_push_live_tasks_available(MAX_LIVE_SEND_TASKS);
-        metrics.set_push_live_tasks_limit(MAX_LIVE_SEND_TASKS);
+        let mut lanes = Vec::new();
+        let mut dispatcher_handles = Vec::new();
+        let configured = [
+            (Platform::Apns, apns_client.is_some()),
+            (Platform::Fcm, fcm_client.is_some()),
+        ];
+        for (platform, is_configured) in configured {
+            if !is_configured {
+                continue;
+            }
+            let label = platform_label(platform);
+            let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PUSHES));
+            let live_task_semaphore = Arc::new(Semaphore::new(MAX_LIVE_SEND_TASKS));
+            let (sender, receiver) = mpsc::channel(MAX_PENDING_QUEUE_SIZE);
+            let queue_depth = Arc::new(AtomicUsize::new(0));
 
-        // Spawn the queue dispatcher task.
-        let worker_context = DispatchWorkerContext {
-            apns_client: apns_client.clone(),
-            fcm_client: fcm_client.clone(),
-            semaphore: semaphore.clone(),
-            live_task_semaphore: live_task_semaphore.clone(),
-            inflight: inflight.clone(),
-            delivery_health: delivery_health.clone(),
-            metrics: metrics.clone(),
-        };
-        let dispatcher_handle =
-            Self::spawn_dispatcher(receiver, queue_depth.clone(), worker_context);
+            metrics.set_push_queue_size(label, 0);
+            metrics.set_push_queue_capacity(label, MAX_PENDING_QUEUE_SIZE);
+            metrics.set_push_semaphore_available(label, MAX_CONCURRENT_PUSHES);
+            metrics.set_push_concurrency_limit(label, MAX_CONCURRENT_PUSHES);
+            metrics.set_push_live_tasks_available(label, MAX_LIVE_SEND_TASKS);
+            metrics.set_push_live_tasks_limit(label, MAX_LIVE_SEND_TASKS);
+
+            let worker_context = DispatchWorkerContext {
+                platform,
+                apns_client: apns_client.clone(),
+                fcm_client: fcm_client.clone(),
+                semaphore: semaphore.clone(),
+                live_task_semaphore: live_task_semaphore.clone(),
+                inflight: inflight.clone(),
+                delivery_health: delivery_health.clone(),
+                metrics: metrics.clone(),
+            };
+            dispatcher_handles.push(Self::spawn_dispatcher(
+                receiver,
+                queue_depth.clone(),
+                worker_context,
+            ));
+            lanes.push(ProviderLane {
+                platform,
+                sender,
+                semaphore,
+                live_task_semaphore,
+                queue_depth,
+            });
+        }
 
         Self {
             apns_client,
             fcm_client,
-            semaphore,
-            live_task_semaphore,
-            sender,
-            queue_depth,
+            lanes,
             shutting_down,
             admission_lock: tokio::sync::Mutex::new(()),
-            dispatcher_handle: tokio::sync::Mutex::new(Some(dispatcher_handle)),
+            dispatcher_handles: tokio::sync::Mutex::new(dispatcher_handles),
             inflight,
             delivery_health,
             metrics,
         }
     }
 
-    fn update_queue_size_metric(metrics: &Metrics, queue_depth: &AtomicUsize) {
-        metrics.set_push_queue_size(queue_depth.load(Ordering::SeqCst));
+    fn lane(&self, platform: Platform) -> Option<&ProviderLane> {
+        self.lanes.iter().find(|lane| lane.platform == platform)
+    }
+
+    fn update_queue_size_metric(metrics: &Metrics, platform: Platform, queue_depth: &AtomicUsize) {
+        metrics.set_push_queue_size(platform_label(platform), queue_depth.load(Ordering::SeqCst));
     }
 
     fn increment_queue_depth(queue_depth: &AtomicUsize, count: usize) {
@@ -236,29 +292,43 @@ impl PushDispatcher {
         });
     }
 
-    fn update_semaphore_available_metric(metrics: &Metrics, semaphore: &Semaphore) {
-        metrics.set_push_semaphore_available(semaphore.available_permits());
+    fn update_semaphore_available_metric(
+        metrics: &Metrics,
+        platform: Platform,
+        semaphore: &Semaphore,
+    ) {
+        metrics
+            .set_push_semaphore_available(platform_label(platform), semaphore.available_permits());
     }
 
-    fn update_live_task_available_metric(metrics: &Metrics, live_task_semaphore: &Semaphore) {
-        metrics.set_push_live_tasks_available(live_task_semaphore.available_permits());
+    fn update_live_task_available_metric(
+        metrics: &Metrics,
+        platform: Platform,
+        live_task_semaphore: &Semaphore,
+    ) {
+        metrics.set_push_live_tasks_available(
+            platform_label(platform),
+            live_task_semaphore.available_permits(),
+        );
     }
 
     async fn acquire_push_permit(
         semaphore: Arc<Semaphore>,
+        platform: Platform,
         metrics: &Metrics,
     ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
         let permit = semaphore.clone().acquire_owned().await?;
-        Self::update_semaphore_available_metric(metrics, &semaphore);
+        Self::update_semaphore_available_metric(metrics, platform, &semaphore);
         Ok(permit)
     }
 
     async fn acquire_live_task_permit(
         live_task_semaphore: Arc<Semaphore>,
+        platform: Platform,
         metrics: &Metrics,
     ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
         let permit = live_task_semaphore.clone().acquire_owned().await?;
-        Self::update_live_task_available_metric(metrics, &live_task_semaphore);
+        Self::update_live_task_available_metric(metrics, platform, &live_task_semaphore);
         Ok(permit)
     }
 
@@ -397,7 +467,7 @@ impl PushDispatcher {
         // Token is automatically zeroed when dropped here.
     }
 
-    /// Spawn a single dispatcher task that drains the push queue.
+    /// Spawn the queue loop that drains one provider lane.
     fn spawn_dispatcher(
         mut receiver: mpsc::Receiver<PushMessage>,
         queue_depth: Arc<AtomicUsize>,
@@ -409,7 +479,7 @@ impl PushDispatcher {
                 match receiver.recv().await {
                     Some(PushMessage::Send { platform, token }) => {
                         Self::decrement_queue_depth(&queue_depth);
-                        Self::update_queue_size_metric(&metrics, &queue_depth);
+                        Self::update_queue_size_metric(&metrics, ctx.platform, &queue_depth);
 
                         // Bound the number of simultaneously LIVE send tasks
                         // (active + sleeping-in-backoff) first: this permit is
@@ -421,6 +491,7 @@ impl PushDispatcher {
                         // are alive, applying backpressure to the queue instead.
                         let live_task_permit = match Self::acquire_live_task_permit(
                             ctx.live_task_semaphore.clone(),
+                            ctx.platform,
                             &metrics,
                         )
                         .await
@@ -439,6 +510,7 @@ impl PushDispatcher {
                         // permit above stays held).
                         let permit = match Self::acquire_push_permit(
                             ctx.semaphore.clone(),
+                            ctx.platform,
                             &metrics,
                         )
                         .await
@@ -451,6 +523,7 @@ impl PushDispatcher {
                                 drop(live_task_permit);
                                 Self::update_live_task_available_metric(
                                     &metrics,
+                                    ctx.platform,
                                     &ctx.live_task_semaphore,
                                 );
                                 debug!("Push semaphore closed, dispatcher exiting");
@@ -472,6 +545,7 @@ impl PushDispatcher {
                         // (after all retries/backoff), independent of whether the
                         // task currently holds a concurrency permit.
                         let task_guard = SendTaskGuard {
+                            platform: ctx.platform,
                             // Backoff can release the active-HTTP slot while
                             // the live-task permit remains held throughout.
                             backoff_permit: Some(crate::push::retry::BackoffPermit::new(
@@ -502,6 +576,12 @@ impl PushDispatcher {
                         });
                     }
                     Some(PushMessage::Shutdown) => {
+                        // Every notification admitted ahead of the marker has
+                        // now been spawned. Close this lane's active-HTTP
+                        // semaphore here rather than after every lane stops,
+                        // so its retries parked in backoff cannot reacquire a
+                        // slot and send again while another lane still drains.
+                        ctx.semaphore.close();
                         debug!("Push dispatcher received shutdown signal");
                         break;
                     }
@@ -516,14 +596,18 @@ impl PushDispatcher {
 
     /// Dispatch push notifications for all payloads.
     ///
-    /// This queues notifications for processing by the dispatcher task. The batch is
-    /// only accepted if enough queue capacity exists for all notifications, so
-    /// callers can safely treat a successful return as "all notifications were
-    /// admitted locally". Invalid tokens are silently ignored as advisory push hygiene.
-    pub async fn dispatch(&self, payloads: Vec<TokenPayload>) -> Result<usize> {
+    /// Each provider lane admits its share of the batch atomically: either all
+    /// of that provider's notifications are queued or none are. A full lane
+    /// rejects only its own share, so a backed-up provider cannot block the
+    /// other provider's notifications in the same batch. Returns `Err` when no
+    /// notification could be queued (shutdown, or every lane with work
+    /// rejected); otherwise [`DispatchAdmission::rejected`] names the providers
+    /// whose share was dropped. Invalid tokens are silently ignored as
+    /// advisory push hygiene.
+    pub async fn dispatch(&self, payloads: Vec<TokenPayload>) -> Result<DispatchAdmission> {
         let _admission_guard = self.admission_lock.lock().await;
-        let requested_count = payloads.len();
-        let mut messages = Vec::with_capacity(requested_count);
+        let mut by_lane: Vec<Vec<Zeroizing<String>>> =
+            self.lanes.iter().map(|_| Vec::new()).collect();
 
         for payload in payloads {
             // These platform/encoding filters are now a defensive second layer:
@@ -534,36 +618,34 @@ impl PushDispatcher {
             // enqueues an undeliverable token even if a caller skips the
             // pre-filter, but in the normal event path these `continue`s do not
             // fire.
+            let Some(lane_index) = self
+                .lanes
+                .iter()
+                .position(|lane| lane.platform == payload.platform)
+            else {
+                trace!(
+                    platform = platform_label(payload.platform),
+                    "Provider not configured, skipping notification"
+                );
+                continue;
+            };
             // Extract token as Zeroizing<String> for automatic cleanup
-            let (platform, token): (Platform, Zeroizing<String>) = match payload.platform {
-                Platform::Apns => {
-                    if self.apns_client.is_none() {
-                        trace!("APNs not configured, skipping notification");
+            let token = match payload.platform {
+                Platform::Apns => payload.device_token_hex(),
+                Platform::Fcm => match payload.device_token_string() {
+                    Some(token) => token,
+                    None => {
+                        trace!("Invalid FCM token (not UTF-8)");
                         continue;
                     }
-                    (Platform::Apns, payload.device_token_hex())
-                }
-                Platform::Fcm => {
-                    if self.fcm_client.is_none() {
-                        trace!("FCM not configured, skipping notification");
-                        continue;
-                    }
-                    match payload.device_token_string() {
-                        Some(token) => (Platform::Fcm, token),
-                        None => {
-                            trace!("Invalid FCM token (not UTF-8)");
-                            continue;
-                        }
-                    }
-                }
+                },
             };
             // Note: payload (TokenPayload) is automatically zeroed when dropped here
             // due to its ZeroizeOnDrop implementation
-
-            messages.push(QueuedPushMessage { platform, token });
+            by_lane[lane_index].push(token);
         }
 
-        let message_count = messages.len();
+        let message_count: usize = by_lane.iter().map(Vec::len).sum();
         // Check shutdown after platform/token filtering so post-shutdown requests
         // always fail while the rejection metric only counts admissible messages.
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -574,63 +656,82 @@ impl PushDispatcher {
             return Err(Error::Dispatch("Dispatcher is shutting down".to_string()));
         }
 
-        if messages.is_empty() {
-            return Ok(0);
+        if message_count == 0 {
+            return Ok(DispatchAdmission::default());
         }
 
-        let mut permits =
-            self.sender
-                .try_reserve_many(message_count)
-                .map_err(|error| match error {
-                    mpsc::error::TrySendError::Full(_) => {
-                        self.metrics
-                            .record_push_queue_rejected(message_count as u64);
-
-                        warn!(
-                            requested = message_count,
-                            available = self.sender.capacity(),
-                            "Push queue full, rejecting notification batch"
-                        );
-                        Error::Dispatch(format!(
-                            "Push queue full: unable to queue {message_count} notifications"
-                        ))
-                    }
-                    mpsc::error::TrySendError::Closed(_) => {
-                        self.metrics
-                            .record_push_queue_rejected(message_count as u64);
-
-                        warn!("Push queue closed, rejecting notification batch");
-                        Error::Dispatch("Push queue closed".to_string())
-                    }
-                })?;
-
-        // Increment the queue depth for the whole batch *before* sending any
-        // message into the channel. A message becomes dequeueable the instant
-        // `permit.send(...)` runs, so a worker can decrement `queue_depth`
-        // immediately. If the increment happened after the send loop, that
-        // worker decrement could fire while `queue_depth` is still 0; the
-        // saturating `checked_sub` would drop it, and the subsequent batch
-        // increment would over-count, drifting the gauge upward over time.
-        // `admission_lock` serializes dispatch calls, so accounting for the
-        // batch up front cannot double-count.
-        Self::increment_queue_depth(&self.queue_depth, message_count);
-        Self::update_queue_size_metric(&self.metrics, &self.queue_depth);
-
-        for message in messages {
-            let platform_str = platform_label(message.platform);
-
-            let permit = permits
-                .next()
-                .expect("reserved permits should match queued message count");
-            permit.send(PushMessage::Send {
-                platform: message.platform,
-                token: message.token,
-            });
-
-            self.metrics.record_push_dispatched(platform_str);
+        // Reserve every lane's share before sending anything, so a lane's
+        // share is admitted all-or-nothing.
+        let mut reserved = Vec::new();
+        let mut admission = DispatchAdmission::default();
+        let mut last_error = None;
+        for (lane, tokens) in self.lanes.iter().zip(by_lane) {
+            if tokens.is_empty() {
+                continue;
+            }
+            match lane.sender.try_reserve_many(tokens.len()) {
+                Ok(permits) => reserved.push((lane, tokens, permits)),
+                Err(error) => {
+                    let requested = tokens.len();
+                    self.metrics.record_push_queue_rejected(requested as u64);
+                    let platform = platform_label(lane.platform);
+                    last_error = Some(match error {
+                        mpsc::error::TrySendError::Full(_) => {
+                            warn!(
+                                platform,
+                                requested,
+                                available = lane.sender.capacity(),
+                                "Push queue full, rejecting this provider's share of the batch"
+                            );
+                            Error::Dispatch(format!(
+                                "Push queue full: unable to queue {requested} {platform} notifications"
+                            ))
+                        }
+                        mpsc::error::TrySendError::Closed(_) => {
+                            warn!(
+                                platform,
+                                "Push queue closed, rejecting this provider's share of the batch"
+                            );
+                            Error::Dispatch(format!("{platform} push queue closed"))
+                        }
+                    });
+                    admission.rejected.push(lane.platform);
+                }
+            }
+        }
+        if reserved.is_empty() {
+            return Err(last_error.expect("a batch with work and no admitted lane was rejected"));
         }
 
-        Ok(message_count)
+        for (lane, tokens, mut permits) in reserved {
+            let platform_str = platform_label(lane.platform);
+            // Increment the queue depth for the whole share *before* sending
+            // any message into the channel. A message becomes dequeueable the
+            // instant `permit.send(...)` runs, so the lane loop can decrement
+            // `queue_depth` immediately. If the increment happened after the
+            // send loop, that decrement could fire while `queue_depth` is
+            // still 0; the saturating `checked_sub` would drop it, and the
+            // later increment would over-count, drifting the gauge upward.
+            // `admission_lock` serializes dispatch calls, so accounting for the
+            // share up front cannot double-count.
+            Self::increment_queue_depth(&lane.queue_depth, tokens.len());
+            Self::update_queue_size_metric(&self.metrics, lane.platform, &lane.queue_depth);
+            admission.admitted += tokens.len();
+
+            for token in tokens {
+                let permit = permits
+                    .next()
+                    .expect("reserved permits should match queued message count");
+                permit.send(PushMessage::Send {
+                    platform: lane.platform,
+                    token,
+                });
+
+                self.metrics.record_push_dispatched(platform_str);
+            }
+        }
+
+        Ok(admission)
     }
 
     /// Whether the dispatcher has a client wired for `platform`.
@@ -638,16 +739,13 @@ impl PushDispatcher {
     /// This is the cheap pre-charge admission gate: `process_inner` calls it
     /// *before* spending rate-limit budget so a token targeting an unconfigured
     /// platform is dropped without charging (and refunding) the limiters (#177).
-    /// It mirrors the platform-client presence check inside [`Self::dispatch`]
-    /// (`apns_client.is_some()` / `fcm_client.is_some()`), keeping the two in
+    /// It is the same lane lookup [`Self::dispatch`] routes by (a lane exists
+    /// exactly when that provider's client is configured), keeping the two in
     /// lock-step: `dispatch` still filters defensively, but a token this returns
     /// `false` for never reaches it.
     #[must_use]
     pub fn accepts(&self, platform: Platform) -> bool {
-        match platform {
-            Platform::Apns => self.apns_client.is_some(),
-            Platform::Fcm => self.fcm_client.is_some(),
-        }
+        self.lane(platform).is_some()
     }
 
     /// Whether `payload`'s device token is transport-encodable for its platform.
@@ -731,29 +829,42 @@ impl PushDispatcher {
             self.shutting_down.store(true, Ordering::SeqCst);
         }
 
-        // Serialize shutdown coordination by retaining the handle lock until the
-        // queue loop has stopped. A concurrent caller must not close the
+        // Serialize shutdown coordination by retaining the handle lock until
+        // every queue loop has stopped. A concurrent caller must not close a
         // semaphore while the first caller is still draining queued sends.
-        let mut dispatcher_handle = self.dispatcher_handle.lock().await;
-        if let Some(handle) = dispatcher_handle.take() {
+        let mut dispatcher_handles = self.dispatcher_handles.lock().await;
+        if !dispatcher_handles.is_empty() {
             // Never hold the admission lock across a potentially blocking
             // bounded-channel send; concurrent dispatchers can now observe
-            // shutdown and fail fast. The marker is placed behind every
-            // previously admitted notification, so the queue loop spawns all of
-            // them before it exits.
-            let _ = self.sender.send(PushMessage::Shutdown).await;
+            // shutdown and fail fast. Each marker is placed behind every
+            // previously admitted notification in its lane, so each loop spawns
+            // all of them, then closes its own semaphore, before it exits.
+            // Offer every lane its marker before waiting on any full lane, so
+            // one backed-up lane cannot delay another lane's shutdown.
+            let mut full_lanes = Vec::new();
+            for lane in &self.lanes {
+                if let Err(mpsc::error::TrySendError::Full(marker)) =
+                    lane.sender.try_send(PushMessage::Shutdown)
+                {
+                    full_lanes.push((lane, marker));
+                }
+            }
+            for (lane, marker) in full_lanes {
+                let _ = lane.sender.send(marker).await;
+            }
 
-            match handle.await {
-                Ok(()) => {}
-                Err(error) => {
+            for handle in dispatcher_handles.drain(..) {
+                if let Err(error) = handle.await {
                     warn!(error = %error, "Push dispatcher exited unexpectedly during shutdown");
                 }
             }
 
-            // Every queued send has now become an in-flight task. Close the
-            // active-HTTP semaphore only at this point, waking retries parked in
-            // backoff without causing the queue loop to shed admitted work.
-            self.semaphore.close();
+            // Every queued send has now become an in-flight task. Each loop
+            // closed its semaphore on its marker; close them again here for a
+            // loop that exited because its channel closed instead.
+            for lane in &self.lanes {
+                lane.semaphore.close();
+            }
         }
 
         // Wait for all spawned send tasks to finish. We track task lifetimes
@@ -766,37 +877,63 @@ impl PushDispatcher {
         // backoff storms.
         self.inflight.wait_idle().await;
 
-        self.queue_depth.store(0, Ordering::SeqCst);
-        self.metrics.set_push_queue_size(0);
-        self.metrics
-            .set_push_semaphore_available(self.semaphore.available_permits());
-        self.metrics
-            .set_push_live_tasks_available(self.live_task_semaphore.available_permits());
+        for lane in &self.lanes {
+            lane.queue_depth.store(0, Ordering::SeqCst);
+            Self::update_queue_size_metric(&self.metrics, lane.platform, &lane.queue_depth);
+            Self::update_semaphore_available_metric(&self.metrics, lane.platform, &lane.semaphore);
+            Self::update_live_task_available_metric(
+                &self.metrics,
+                lane.platform,
+                &lane.live_task_semaphore,
+            );
+        }
 
         debug!("All queued push notifications drained");
     }
 
-    /// Returns the current queue capacity available.
-    ///
-    /// This is useful for monitoring and testing.
+    /// Returns the queue capacity still available in `platform`'s lane.
     #[cfg(test)]
     #[must_use]
-    pub fn queue_capacity(&self) -> usize {
-        self.sender.capacity()
+    pub fn queue_capacity(&self, platform: Platform) -> usize {
+        self.test_lane(platform).sender.capacity()
     }
 
-    /// Returns the maximum queue size.
+    /// Returns the maximum queue size of each lane.
     #[cfg(test)]
     #[must_use]
     pub fn max_queue_size(&self) -> usize {
         MAX_PENDING_QUEUE_SIZE
     }
 
-    /// Available live-task permits (test inspection for the #160 bound).
+    /// Available live-task permits in `platform`'s lane (test inspection for
+    /// the #160 bound).
     #[cfg(test)]
     #[must_use]
-    fn available_live_task_permits(&self) -> usize {
-        self.live_task_semaphore.available_permits()
+    fn available_live_task_permits(&self, platform: Platform) -> usize {
+        self.test_lane(platform)
+            .live_task_semaphore
+            .available_permits()
+    }
+
+    /// `platform`'s lane, which tests expect to be configured.
+    #[cfg(test)]
+    fn test_lane(&self, platform: Platform) -> &ProviderLane {
+        self.lane(platform)
+            .expect("provider lane should be configured")
+    }
+
+    /// Stop `platform`'s queue loop so that lane rejects new work as closed,
+    /// leaving every other lane running.
+    #[cfg(test)]
+    pub(crate) async fn close_lane_for_test(&self, platform: Platform) {
+        let lane = self.test_lane(platform);
+        lane.sender
+            .send(PushMessage::Shutdown)
+            .await
+            .expect("lane loop should be running");
+        while !lane.sender.is_closed() {
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -808,8 +945,9 @@ mod tests {
     };
     use std::time::Duration;
 
+    /// Read one of the APNs lane's capacity gauges.
     fn gauge_metric_value(metrics: &crate::metrics::Metrics, name: &str) -> i64 {
-        metric_gauge_value(metrics, name, &[]) as i64
+        metric_gauge_value(metrics, name, &[("platform", "apns")]) as i64
     }
 
     fn counter_metric_value(metrics: &crate::metrics::Metrics, name: &str) -> u64 {
@@ -854,15 +992,48 @@ mod tests {
     // Stop the queue loop and drain its tasks without shutdown's final gauge
     // refresh, which would mask a missing update in the send task itself.
     async fn drain_send_tasks(dispatcher: &PushDispatcher) {
-        dispatcher.sender.send(PushMessage::Shutdown).await.unwrap();
-        let handle = dispatcher.dispatcher_handle.lock().await.take().unwrap();
+        for lane in &dispatcher.lanes {
+            lane.sender.send(PushMessage::Shutdown).await.unwrap();
+        }
+        let handles: Vec<_> = dispatcher
+            .dispatcher_handles
+            .lock()
+            .await
+            .drain(..)
+            .collect();
         tokio::time::timeout(Duration::from_secs(2), async {
-            handle.await.unwrap();
+            for handle in handles {
+                handle.await.unwrap();
+            }
             dispatcher.inflight.wait_idle().await;
         })
         .await
         .expect("send tasks should drain even after a panic");
         assert_eq!(dispatcher.inflight.in_flight_count(), 0);
+    }
+
+    fn mock_apns_config() -> crate::config::ApnsConfig {
+        crate::config::ApnsConfig {
+            enabled: true,
+            private_key_path: String::new(),
+            key_id: "TEST123".to_string(),
+            team_id: "TEAM123".to_string(),
+            environment: crate::config::ApnsEnvironment::Sandbox,
+            bundle_id: "com.example.app".to_string(),
+            payload_mode: Default::default(),
+            alert_title: String::new(),
+            alert_body: String::new(),
+            collapse_id: String::new(),
+        }
+    }
+
+    /// A dispatcher with only an (unconfigured, never-sending) APNs lane.
+    fn apns_only_dispatcher(metrics: Metrics) -> PushDispatcher {
+        PushDispatcher::with_metrics(
+            Some(ApnsClient::mock(mock_apns_config(), false)),
+            None,
+            metrics,
+        )
     }
 
     async fn dispatcher_after_mock_send(panic_on_send: bool) -> (PushDispatcher, Metrics) {
@@ -886,16 +1057,20 @@ mod tests {
             dispatcher
                 .dispatch(vec![apns_test_payload()])
                 .await
-                .unwrap(),
+                .unwrap()
+                .admitted,
             1
         );
         drain_send_tasks(&dispatcher).await;
         assert_eq!(
-            dispatcher.semaphore.available_permits(),
+            dispatcher
+                .test_lane(Platform::Apns)
+                .semaphore
+                .available_permits(),
             MAX_CONCURRENT_PUSHES
         );
         assert_eq!(
-            dispatcher.available_live_task_permits(),
+            dispatcher.available_live_task_permits(Platform::Apns),
             MAX_LIVE_SEND_TASKS
         );
         (dispatcher, metrics)
@@ -1204,7 +1379,7 @@ mod tests {
         let dispatcher = PushDispatcher::new(None, None);
 
         // Should not panic with empty payloads
-        assert_eq!(dispatcher.dispatch(vec![]).await.unwrap(), 0);
+        assert_eq!(dispatcher.dispatch(vec![]).await.unwrap().admitted, 0);
     }
 
     #[tokio::test]
@@ -1270,7 +1445,7 @@ mod tests {
         ];
 
         // Should not panic - just skips notifications
-        assert_eq!(dispatcher.dispatch(payloads).await.unwrap(), 0);
+        assert_eq!(dispatcher.dispatch(payloads).await.unwrap().admitted, 0);
     }
 
     #[tokio::test]
@@ -1349,7 +1524,7 @@ mod tests {
             device_token: vec![0xaa, 0xbb, 0xcc],
         }];
 
-        assert_eq!(dispatcher.dispatch(payloads).await.unwrap(), 0);
+        assert_eq!(dispatcher.dispatch(payloads).await.unwrap().admitted, 0);
         // Should not panic, just skip the notification
     }
 
@@ -1380,7 +1555,7 @@ mod tests {
             device_token: b"fcm-token-123".to_vec(),
         }];
 
-        assert_eq!(dispatcher.dispatch(payloads).await.unwrap(), 0);
+        assert_eq!(dispatcher.dispatch(payloads).await.unwrap().admitted, 0);
         // Should not panic, just skip the notification
     }
 
@@ -1403,7 +1578,7 @@ mod tests {
             device_token: vec![0xff, 0xfe, 0x00, 0x01], // Invalid UTF-8
         }];
 
-        assert_eq!(dispatcher.dispatch(payloads).await.unwrap(), 0);
+        assert_eq!(dispatcher.dispatch(payloads).await.unwrap().admitted, 0);
         // Should not panic, just skip the notification
     }
 
@@ -1450,7 +1625,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(dispatcher.dispatch(payloads).await.unwrap(), 2);
+        assert_eq!(dispatcher.dispatch(payloads).await.unwrap().admitted, 2);
         // Tasks are spawned - give them time to start
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1508,6 +1683,7 @@ mod tests {
         );
 
         let permits = dispatcher
+            .test_lane(Platform::Apns)
             .semaphore
             .acquire_many(MAX_CONCURRENT_PUSHES as u32)
             .await
@@ -1515,7 +1691,7 @@ mod tests {
 
         let payloads = repeated_apns_payloads(2);
 
-        assert_eq!(dispatcher.dispatch(payloads).await.unwrap(), 2);
+        assert_eq!(dispatcher.dispatch(payloads).await.unwrap().admitted, 2);
 
         for _ in 0..20 {
             if queue_size_metric_value(&metrics) == 1 {
@@ -1563,6 +1739,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lane_closes_its_semaphore_as_soon_as_its_own_loop_stops() {
+        let fcm_config = crate::config::FcmConfig {
+            enabled: true,
+            service_account_path: String::new(),
+            project_id: "test-project".to_string(),
+        };
+        let dispatcher = PushDispatcher::new(
+            Some(ApnsClient::mock(mock_apns_config(), true)),
+            Some(FcmClient::mock(fcm_config, true)),
+        );
+
+        // Stopping FCM's loop must stop its parked retries from reacquiring a
+        // slot, even while the APNs lane is still running.
+        dispatcher.close_lane_for_test(Platform::Fcm).await;
+
+        assert!(dispatcher.test_lane(Platform::Fcm).semaphore.is_closed());
+        assert!(!dispatcher.test_lane(Platform::Apns).semaphore.is_closed());
+    }
+
+    #[tokio::test]
     async fn test_has_apns_unconfigured_client() {
         use crate::config::ApnsConfig;
         use crate::push::ApnsClient;
@@ -1607,10 +1803,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_queue_capacity() {
-        let dispatcher = PushDispatcher::new(None, None);
+        let dispatcher = apns_only_dispatcher(Metrics::disabled());
 
         // Queue should have capacity available
-        assert!(dispatcher.queue_capacity() > 0);
+        assert!(dispatcher.queue_capacity(Platform::Apns) > 0);
         assert_eq!(dispatcher.max_queue_size(), MAX_PENDING_QUEUE_SIZE);
     }
 
@@ -1656,7 +1852,7 @@ mod tests {
         use crate::metrics::Metrics;
 
         let metrics = Metrics::new().unwrap();
-        let _dispatcher = PushDispatcher::with_metrics(None, None, metrics.clone());
+        let _dispatcher = apns_only_dispatcher(metrics.clone());
 
         assert_eq!(queue_size_metric_value(&metrics), 0);
         assert_eq!(
@@ -1679,6 +1875,17 @@ mod tests {
             gauge_metric_value(&metrics, "transponder_push_live_tasks_limit"),
             MAX_LIVE_SEND_TASKS as i64
         );
+        // An unconfigured provider has no lane, so it exports no capacity.
+        let exported_platforms: Vec<String> = metrics
+            .registry
+            .gather()
+            .into_iter()
+            .filter(|family| family.name() == "transponder_push_queue_capacity")
+            .flat_map(|family| family.get_metric().to_vec())
+            .flat_map(|metric| metric.get_label().to_vec())
+            .map(|label| label.value().to_string())
+            .collect();
+        assert_eq!(exported_platforms, vec!["apns".to_string()]);
     }
 
     #[tokio::test]
@@ -1689,11 +1896,12 @@ mod tests {
         let metrics = metrics.clone();
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PUSHES));
 
-        metrics.set_push_semaphore_available(MAX_CONCURRENT_PUSHES);
+        metrics.set_push_semaphore_available("apns", MAX_CONCURRENT_PUSHES);
 
-        let permit = PushDispatcher::acquire_push_permit(semaphore.clone(), &metrics)
-            .await
-            .expect("permit should be acquired");
+        let permit =
+            PushDispatcher::acquire_push_permit(semaphore.clone(), Platform::Apns, &metrics)
+                .await
+                .expect("permit should be acquired");
 
         assert_eq!(
             gauge_metric_value(&metrics, "transponder_push_semaphore_available"),
@@ -1701,7 +1909,7 @@ mod tests {
         );
 
         drop(permit);
-        PushDispatcher::update_semaphore_available_metric(&metrics, &semaphore);
+        PushDispatcher::update_semaphore_available_metric(&metrics, Platform::Apns, &semaphore);
 
         assert_eq!(
             gauge_metric_value(&metrics, "transponder_push_semaphore_available"),
@@ -1717,11 +1925,12 @@ mod tests {
         let metrics = metrics.clone();
         let semaphore = Arc::new(Semaphore::new(MAX_LIVE_SEND_TASKS));
 
-        metrics.set_push_live_tasks_available(MAX_LIVE_SEND_TASKS);
+        metrics.set_push_live_tasks_available("apns", MAX_LIVE_SEND_TASKS);
 
-        let permit = PushDispatcher::acquire_live_task_permit(semaphore.clone(), &metrics)
-            .await
-            .expect("permit should be acquired");
+        let permit =
+            PushDispatcher::acquire_live_task_permit(semaphore.clone(), Platform::Apns, &metrics)
+                .await
+                .expect("permit should be acquired");
 
         assert_eq!(
             gauge_metric_value(&metrics, "transponder_push_live_tasks_available"),
@@ -1729,7 +1938,7 @@ mod tests {
         );
 
         drop(permit);
-        PushDispatcher::update_live_task_available_metric(&metrics, &semaphore);
+        PushDispatcher::update_live_task_available_metric(&metrics, Platform::Apns, &semaphore);
 
         assert_eq!(
             gauge_metric_value(&metrics, "transponder_push_live_tasks_available"),
@@ -1745,14 +1954,18 @@ mod tests {
         let live_task_semaphore = Arc::new(Semaphore::new(MAX_LIVE_SEND_TASKS));
         let mut permits = Vec::with_capacity(MAX_LIVE_SEND_TASKS);
 
-        metrics.set_push_semaphore_available(MAX_CONCURRENT_PUSHES);
-        metrics.set_push_live_tasks_available(MAX_LIVE_SEND_TASKS);
+        metrics.set_push_semaphore_available("apns", MAX_CONCURRENT_PUSHES);
+        metrics.set_push_live_tasks_available("apns", MAX_LIVE_SEND_TASKS);
 
         for _ in 0..MAX_LIVE_SEND_TASKS {
             permits.push(
-                PushDispatcher::acquire_live_task_permit(live_task_semaphore.clone(), &metrics)
-                    .await
-                    .expect("permit should be acquired"),
+                PushDispatcher::acquire_live_task_permit(
+                    live_task_semaphore.clone(),
+                    Platform::Apns,
+                    &metrics,
+                )
+                .await
+                .expect("permit should be acquired"),
             );
         }
 
@@ -1767,7 +1980,11 @@ mod tests {
         );
 
         drop(permits);
-        PushDispatcher::update_live_task_available_metric(&metrics, &live_task_semaphore);
+        PushDispatcher::update_live_task_available_metric(
+            &metrics,
+            Platform::Apns,
+            &live_task_semaphore,
+        );
         assert_eq!(
             gauge_metric_value(&metrics, "transponder_push_live_tasks_available"),
             MAX_LIVE_SEND_TASKS as i64
@@ -1901,7 +2118,7 @@ mod tests {
         let dispatcher = PushDispatcher::new(Some(apns_client), None);
 
         // The queue should be bounded
-        assert!(dispatcher.queue_capacity() <= MAX_PENDING_QUEUE_SIZE);
+        assert!(dispatcher.queue_capacity(Platform::Apns) <= MAX_PENDING_QUEUE_SIZE);
         assert_eq!(dispatcher.max_queue_size(), MAX_PENDING_QUEUE_SIZE);
     }
 
@@ -1931,6 +2148,7 @@ mod tests {
         ));
 
         let permits = dispatcher
+            .test_lane(Platform::Apns)
             .semaphore
             .acquire_many(MAX_CONCURRENT_PUSHES as u32)
             .await
@@ -1938,7 +2156,7 @@ mod tests {
 
         let payloads = repeated_apns_payloads(MAX_CONCURRENT_PUSHES + 2);
         assert_eq!(
-            dispatcher.dispatch(payloads).await.unwrap(),
+            dispatcher.dispatch(payloads).await.unwrap().admitted,
             MAX_CONCURRENT_PUSHES + 2
         );
 
@@ -1955,7 +2173,10 @@ mod tests {
             .expect("shutdown should complete")
             .expect("shutdown task should not panic");
 
-        assert_eq!(dispatcher.queue_capacity(), MAX_PENDING_QUEUE_SIZE);
+        assert_eq!(
+            dispatcher.queue_capacity(Platform::Apns),
+            MAX_PENDING_QUEUE_SIZE
+        );
         assert_eq!(
             push_failed_metric_value(&metrics, "apns", "error"),
             (MAX_CONCURRENT_PUSHES + 2) as u64,
@@ -1985,7 +2206,10 @@ mod tests {
             None,
         ));
         assert_eq!(
-            dispatcher.semaphore.available_permits(),
+            dispatcher
+                .test_lane(Platform::Apns)
+                .semaphore
+                .available_permits(),
             MAX_CONCURRENT_PUSHES
         );
 
@@ -1993,6 +2217,7 @@ mod tests {
         // in flight. The next queued push is the 101st send and must block in
         // the dispatcher until a permit is released.
         let saturated_permits = dispatcher
+            .test_lane(Platform::Apns)
             .semaphore
             .acquire_many(MAX_CONCURRENT_PUSHES as u32)
             .await
@@ -2005,7 +2230,8 @@ mod tests {
                     device_token: vec![0xaa, 0xbb, 0xcc],
                 }])
                 .await
-                .unwrap(),
+                .unwrap()
+                .admitted,
             1
         );
 
@@ -2026,7 +2252,10 @@ mod tests {
             .expect("shutdown should complete after capacity is restored")
             .expect("shutdown task should not panic");
         assert_eq!(
-            dispatcher.semaphore.available_permits(),
+            dispatcher
+                .test_lane(Platform::Apns)
+                .semaphore
+                .available_permits(),
             MAX_CONCURRENT_PUSHES
         );
     }
@@ -2121,17 +2350,21 @@ mod tests {
         // under the old ordering.
         for _ in 0..50 {
             let payloads = repeated_apns_payloads(4);
-            assert_eq!(dispatcher.dispatch(payloads).await.unwrap(), 4);
+            assert_eq!(dispatcher.dispatch(payloads).await.unwrap().admitted, 4);
 
-            // Let the worker pool fully drain the batch.
-            tokio::time::sleep(Duration::from_millis(5)).await;
-
-            // The queue is genuinely empty now; the gauge must read exactly 0.
-            // Any value above 0 means decrements were lost to the race and the
-            // counter has drifted upward.
-            assert_eq!(
-                queue_size_metric_value(&metrics),
-                0,
+            // Once the worker drains the batch, the gauge must settle at
+            // exactly 0. Lost decrements leave it above 0 for good, so a bounded
+            // wait still catches the race without relying on a fixed delay.
+            let settled = tokio::time::timeout(Duration::from_secs(2), async {
+                while dispatcher.queue_capacity(Platform::Apns) < MAX_PENDING_QUEUE_SIZE
+                    || queue_size_metric_value(&metrics) != 0
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            assert!(
+                settled.is_ok(),
                 "queue_size gauge drifted above 0 — decrement-after-send race regressed"
             );
         }
@@ -2181,17 +2414,21 @@ mod tests {
         use crate::push::retry::{BackoffPermit, RetryConfig, SendAttemptResult, with_retry};
         use std::sync::atomic::AtomicU32;
 
-        let dispatcher = Arc::new(PushDispatcher::new(None, None));
+        let dispatcher = Arc::new(apns_only_dispatcher(Metrics::disabled()));
 
         // Acquire one real permit from the dispatcher's semaphore and wrap it,
         // mirroring exactly what spawn_workers does for a send task.
         let permit = dispatcher
+            .test_lane(Platform::Apns)
             .semaphore
             .clone()
             .acquire_owned()
             .await
             .expect("semaphore should grant a permit");
-        let mut backoff_permit = BackoffPermit::new(dispatcher.semaphore.clone(), permit);
+        let mut backoff_permit = BackoffPermit::new(
+            dispatcher.test_lane(Platform::Apns).semaphore.clone(),
+            permit,
+        );
 
         // Register the simulated send task as in-flight, just like the real path.
         let guard = dispatcher.inflight.enter();
@@ -2240,7 +2477,10 @@ mod tests {
         // permits" approach would observe a fully-available pool and wrongly
         // declare drain complete. Prove the permit is free:
         assert_eq!(
-            dispatcher.semaphore.available_permits(),
+            dispatcher
+                .test_lane(Platform::Apns)
+                .semaphore
+                .available_permits(),
             MAX_CONCURRENT_PUSHES,
             "the retry task should have released its permit during the backoff sleep"
         );
@@ -2276,6 +2516,138 @@ mod tests {
         // active-concurrency limit, not the queue size (#160).
         const _: () = assert!(MAX_LIVE_SEND_TASKS == MAX_CONCURRENT_PUSHES * 2);
         const _: () = assert!(MAX_LIVE_SEND_TASKS < MAX_PENDING_QUEUE_SIZE);
+    }
+
+    fn fcm_test_payloads(count: usize) -> Vec<TokenPayload> {
+        (0..count)
+            .map(|_| TokenPayload {
+                platform: Platform::Fcm,
+                device_token: b"fcm-device-token".to_vec(),
+            })
+            .collect()
+    }
+
+    /// A dispatcher whose FCM lane is saturated: FCM answers every send with a
+    /// `429` and a 30-second `Retry-After`, so every FCM live-task slot holds
+    /// a send parked in backoff and more FCM work waits in its queue. APNs
+    /// answers `200`. Returns the dispatcher and the APNs and FCM mock servers.
+    async fn dispatcher_with_saturated_fcm_lane()
+    -> (PushDispatcher, wiremock::MockServer, wiremock::MockServer) {
+        use crate::config::FcmConfig;
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let fcm_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/v1/projects/.+/messages:send"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "30"))
+            .mount(&fcm_server)
+            .await;
+        let apns_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/3/device/[a-f0-9]+"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&apns_server)
+            .await;
+
+        let expires_at = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let mut fcm = FcmClient::mock(
+            FcmConfig {
+                enabled: true,
+                service_account_path: String::new(),
+                project_id: "test-project".to_string(),
+            },
+            true,
+        );
+        fcm.test_fcm_api_base_url = Some(fcm_server.uri());
+        fcm.seed_token("cached", expires_at).await;
+        let mut apns = ApnsClient::mock(mock_apns_config(), true);
+        apns.test_base_url = Some(apns_server.uri());
+        apns.seed_token("cached", expires_at).await;
+        let dispatcher = PushDispatcher::new(Some(apns), Some(fcm));
+
+        let fcm_batch = MAX_LIVE_SEND_TASKS + 50;
+        assert_eq!(
+            dispatcher
+                .dispatch(fcm_test_payloads(fcm_batch))
+                .await
+                .unwrap()
+                .admitted,
+            fcm_batch
+        );
+        for _ in 0..500 {
+            if dispatcher.available_live_task_permits(Platform::Fcm) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(dispatcher.available_live_task_permits(Platform::Fcm), 0);
+        assert!(dispatcher.queue_capacity(Platform::Fcm) < MAX_PENDING_QUEUE_SIZE);
+        // The slots hold sends FCM actually throttled, not local rejections.
+        // A live-task permit is taken before the request is spawned, so wait
+        // for the requests themselves rather than assume they have landed.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fcm_server.received_requests().await.unwrap().len() < MAX_LIVE_SEND_TASKS {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("every FCM live-task slot should hold a throttled send");
+        assert_eq!(
+            fcm_server.received_requests().await.unwrap().len(),
+            MAX_LIVE_SEND_TASKS
+        );
+        (dispatcher, apns_server, fcm_server)
+    }
+
+    #[tokio::test]
+    async fn apns_keeps_delivering_while_the_fcm_lane_is_saturated() {
+        let (dispatcher, apns_server, _fcm_server) = dispatcher_with_saturated_fcm_lane().await;
+
+        assert_eq!(
+            dispatcher
+                .dispatch(vec![apns_test_payload()])
+                .await
+                .unwrap()
+                .admitted,
+            1
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while apns_server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("APNs must not wait behind FCM sends parked in backoff");
+        assert_eq!(dispatcher.available_live_task_permits(Platform::Fcm), 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_lane_rejects_only_its_own_share_of_a_batch() {
+        let (dispatcher, _apns_server, _fcm_server) = dispatcher_with_saturated_fcm_lane().await;
+        let room = dispatcher.queue_capacity(Platform::Fcm);
+        assert_eq!(
+            dispatcher
+                .dispatch(fcm_test_payloads(room))
+                .await
+                .unwrap()
+                .admitted,
+            room
+        );
+
+        let mut mixed = fcm_test_payloads(2);
+        mixed.push(apns_test_payload());
+        assert_eq!(
+            dispatcher.dispatch(mixed).await.unwrap(),
+            DispatchAdmission {
+                admitted: 1,
+                rejected: vec![Platform::Fcm],
+            }
+        );
+        assert!(
+            dispatcher.dispatch(fcm_test_payloads(1)).await.is_err(),
+            "a batch no lane can admit is an error"
+        );
     }
 
     #[tokio::test]
@@ -2334,20 +2706,21 @@ mod tests {
             dispatcher
                 .dispatch(repeated_apns_payloads(batch))
                 .await
-                .unwrap(),
+                .unwrap()
+                .admitted,
             batch
         );
 
         // Wait until the live-task semaphore is exhausted (recv loop blocked on
         // it), i.e. exactly MAX_LIVE_SEND_TASKS tasks are alive.
         for _ in 0..200 {
-            if dispatcher.available_live_task_permits() == 0 {
+            if dispatcher.available_live_task_permits(Platform::Apns) == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(
-            dispatcher.available_live_task_permits(),
+            dispatcher.available_live_task_permits(Platform::Apns),
             0,
             "live-task semaphore should be fully consumed under the storm"
         );
@@ -2361,9 +2734,9 @@ mod tests {
         // permits during backoff, no more than MAX_LIVE_SEND_TASKS are alive,
         // so the remaining messages stay queued rather than spawned.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(dispatcher.available_live_task_permits(), 0);
+        assert_eq!(dispatcher.available_live_task_permits(Platform::Apns), 0);
         assert!(
-            dispatcher.queue_capacity() < MAX_PENDING_QUEUE_SIZE,
+            dispatcher.queue_capacity(Platform::Apns) < MAX_PENDING_QUEUE_SIZE,
             "messages beyond the live-task ceiling must stay queued, not spawned"
         );
 

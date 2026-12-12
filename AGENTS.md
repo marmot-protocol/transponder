@@ -95,7 +95,7 @@ src/
 │   ├── mod.rs        # Module exports
 │   ├── apns.rs       # APNs HTTP/2 client with JWT token auth
 │   ├── fcm.rs        # FCM v1 API client with OAuth2
-│   └── dispatcher.rs # Push routing with semaphore-based concurrency (100 max)
+│   └── dispatcher.rs # Push routing with per-provider lanes (100 concurrent requests each)
 ├── server/
 │   ├── mod.rs        # Module exports
 │   └── health.rs     # Health check HTTP endpoints (/health, /ready, /metrics)
@@ -130,7 +130,8 @@ src/
 - Large caches are sharded for lock locality; admission is stripe-local, so a key can be rejected when its stripe has no safe victim even if sibling stripes have free capacity
 
 ### Push Dispatcher (push/dispatcher.rs)
-- Semaphore limits concurrent outbound requests to 100
+- Each configured provider has its own lane: a bounded queue (10,000), a queue loop, an active-request semaphore (100) and a live-task semaphore (200), so a throttled or failing provider cannot stall the other
+- Batch admission is atomic per lane; a full lane rejects only its own share, and the processor refunds those tokens' rate-limit charges
 - Spawns tasks for each notification (fire-and-forget)
 - Graceful shutdown waits for in-flight requests
 

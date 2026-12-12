@@ -20,8 +20,7 @@ Reasonable starting points:
 
 Why these numbers make sense today:
 
-- the dispatcher allows up to 100 concurrent outbound push requests
-- the push queue is bounded at 10,000 pending notifications
+- each push provider (APNs, FCM) has its own lane: up to 100 concurrent outbound requests, 200 live send tasks including retries in backoff, and a queue bounded at 10,000 pending notifications, so one throttled or failing provider cannot stall the other
 - the event deduplication and rate-limit caches default to 100,000 entries each
 - replay suppression retains only decoded-content hashes in memory for the configured short window; it intentionally resets on restart
 - global crypto rates control aggregate admitted traffic, while token rates and cache sizes bound individual hit deques and tracked keys; see the [README rate-limit memory model](../README.md#configuration-file-reference) for sizing and allocation caveats

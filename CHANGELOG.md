@@ -20,6 +20,11 @@
 - Accept an enabled FCM configuration with a blank `fcm.project_id`, which falls back to the service account's project, as the configuration reference documents ([#260](https://github.com/marmot-protocol/transponder/issues/260) had made it required).
 - Deployment docs back up the `marmot-push-v2` KEM key and keep its native install step optional ([#406](https://github.com/marmot-protocol/transponder/issues/406)).
 
+### Changed
+
+- APNs and FCM now have separate dispatch lanes, each with its own queue, concurrency limit and live-task limit. Before, the providers shared one queue and one pool, so a throttled or failing FCM could hold every slot and stall APNs delivery. A full lane rejects only its own share of a trigger; the rest is still delivered, and the rejected tokens' rate-limit charges are refunded. Each lane keeps the previous limits, so total capacity doubles when both providers are configured.
+- The push capacity gauges (`transponder_push_queue_size`, `_queue_capacity`, `_semaphore_available`, `_concurrency_limit`, `_live_tasks_available` and `_live_tasks_limit`) now carry a `platform` label, with one series per configured provider. Dashboards and alerts that read them without a label need to sum or select by `platform`.
+
 ### Security
 
 - Updated dependencies to clear the RustSec advisories published since 0.2.1, including rustls (TLS downgrade, secret-exposing `Debug`), rustls-webpki (distrusted intermediates), quinn, and negentropy (remote DoS) ([#404](https://github.com/marmot-protocol/transponder/issues/404)). The remaining advisories are not exploitable in either server build; `scripts/cargo-audit.sh` documents why for each.
