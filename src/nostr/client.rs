@@ -28,6 +28,26 @@ const TOR_FEATURE_ENABLED: bool = true;
 #[cfg(not(feature = "tor"))]
 const TOR_FEATURE_ENABLED: bool = false;
 const RELAY_MONITOR_CHANNEL_SIZE: usize = 64;
+
+/// Largest relay message accepted: the largest gift wrap a valid trigger can
+/// produce, with the relay's own JSON escaping allowed for, plus room for the
+/// rest of the event (id, keys, signature, tags) and the
+/// `["EVENT", <subscription id>, ...]` frame. About 399 KB.
+///
+/// The SDK default is 5 MiB. Every relay message is parsed and buffered in
+/// the notification channel before any trigger check runs, so a relay passing
+/// large events could otherwise hold gigabytes in that buffer.
+pub(crate) const MAX_RELAY_MESSAGE_LEN: usize =
+    crate::crypto::nip59::json_escaped_len_bound(crate::crypto::nip59::MAX_GIFT_WRAP_CONTENT_LEN)
+        + 16 * 1024;
+
+/// Relay notifications buffered for the event loop before it reports lag.
+///
+/// With [`MAX_RELAY_MESSAGE_LEN`] this bounds the buffer to about 390 MiB of
+/// maximum-size gift wraps. Ordinary triggers are a few kilobytes, and the
+/// event loop drains the buffer with up to 64 concurrent processors.
+const NOTIFICATION_CHANNEL_SIZE: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(1024).unwrap();
 const DEGRADED_RELAY_CLASS_WARNING_GRACE: Duration = Duration::from_secs(10);
 /// Delay before retrying relays whose replacement live subscription failed to
 /// send. Without a retry, a relay whose REQ never left stays connected but deaf
@@ -586,6 +606,14 @@ fn relay_options_for_config(config: &RelayConfig) -> RelayOptions {
     RelayOptions::default()
         .retry_interval(Duration::from_secs(config.reconnect_interval_secs))
         .connect_timeout(Duration::from_secs(config.connection_timeout_secs))
+        .limits(relay_limits())
+}
+
+/// SDK relay limits with the message size capped at [`MAX_RELAY_MESSAGE_LEN`].
+fn relay_limits() -> RelayLimits {
+    let mut limits = RelayLimits::default();
+    limits.messages.max_size = Some(MAX_RELAY_MESSAGE_LEN as u32);
+    limits
 }
 
 /// Status of relay connections.
@@ -680,6 +708,8 @@ impl RelayClient {
         let shutting_down = Arc::new(AtomicBool::new(false));
 
         let client_builder = Client::builder()
+            .notification_channel_size(NOTIFICATION_CHANNEL_SIZE)
+            .relay_limits(relay_limits())
             .authenticator(SignerAuthenticator::new(keys.clone()))
             .admit_policy(reconnect_attempt_limiter.clone())
             .monitor(relay_monitor.clone());
@@ -1971,6 +2001,97 @@ mod tests {
         assert!(result.is_ok());
 
         client.disconnect().await.unwrap();
+    }
+
+    #[test]
+    fn a_maximal_gift_wrap_fits_the_relay_limit_after_relay_escaping() {
+        use base64::prelude::*;
+
+        // Random base64 at the gift-wrap ceiling, as a relay that escapes
+        // every `+` and `/` would frame it.
+        let content = BASE64_STANDARD.encode(
+            (0..crate::crypto::nip59::MAX_GIFT_WRAP_CONTENT_LEN / 4 * 3)
+                .map(|_| rand::random::<u8>())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            content.len(),
+            crate::crypto::nip59::MAX_GIFT_WRAP_CONTENT_LEN
+        );
+        let event = EventBuilder::new(Kind::GiftWrap, content)
+            .tag(Tag::public_key(Keys::generate().public_key()))
+            .finalize(&Keys::generate())
+            .unwrap();
+        let message = format!(r#"["EVENT","{}",{}]"#, "a".repeat(64), event.as_json())
+            .replace('+', "\\u002B")
+            .replace('/', "\\u002F");
+
+        assert!(
+            message.len() <= MAX_RELAY_MESSAGE_LEN,
+            "{} > {MAX_RELAY_MESSAGE_LEN}",
+            message.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_relay_messages_never_reach_the_event_loop() {
+        use nostr_sdk::local_relay::LocalRelay;
+
+        // A permissive relay: it stores and forwards events far larger than
+        // any valid trigger (the SDK's own test relay caps events at 64 KiB).
+        let relay = LocalRelay::builder()
+            .max_event_size(2 * MAX_RELAY_MESSAGE_LEN)
+            .build();
+        relay.run().await.unwrap();
+        let relay_url = relay.url().await;
+        let server_keys = Keys::generate();
+        let server_pubkey = server_keys.public_key();
+        let receiver =
+            RelayClient::new(server_keys, test_relay_config(vec![relay_url.to_string()]))
+                .await
+                .unwrap();
+        receiver.connect().await.unwrap();
+
+        let sender_keys = Keys::generate();
+        let sender = Client::builder()
+            .authenticator(SignerAuthenticator::new(sender_keys.clone()))
+            .build();
+        sender.add_relay(&relay_url).await.unwrap();
+        sender.connect().await;
+
+        let mut notifications = receiver.notifications();
+        receiver.subscribe(server_pubkey).await.unwrap();
+        receive_eose(&mut notifications, &relay_url, Duration::from_secs(2))
+            .await
+            .expect("live-only subscription must receive EOSE");
+
+        // Larger than any gift wrap a valid trigger produces; the SDK default
+        // limit (5 MiB) would have passed it to the event loop.
+        let oversized = EventBuilder::new(Kind::GiftWrap, "a".repeat(MAX_RELAY_MESSAGE_LEN))
+            .tags([Tag::public_key(server_pubkey)])
+            .finalize(&sender_keys)
+            .unwrap();
+        let normal = EventBuilder::new(Kind::GiftWrap, "normal")
+            .tags([Tag::public_key(server_pubkey)])
+            .finalize(&sender_keys)
+            .unwrap();
+        let accepted = sender.send_event(&oversized).await.unwrap();
+        assert!(accepted.failed.is_empty(), "the relay must forward it");
+        sender.send_event(&normal).await.unwrap();
+
+        let received = receive_gift_wrap(&mut notifications, Duration::from_secs(2)).await;
+        assert!(
+            matches!(received.as_deref(), Some(event) if event.id == normal.id),
+            "the relay connection must survive and deliver the next gift wrap"
+        );
+        assert!(
+            receive_gift_wrap(&mut notifications, Duration::from_millis(200))
+                .await
+                .is_none()
+        );
+
+        sender.disconnect().await;
+        receiver.disconnect().await.unwrap();
     }
 
     #[tokio::test]

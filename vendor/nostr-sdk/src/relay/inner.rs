@@ -1134,9 +1134,12 @@ impl InnerRelay {
                 );
             }
             Ok(None) => (),
+            // TRANSPONDER PATCH: log the size, not the raw message. A message
+            // over the configured limit lands here, and echoing it would turn
+            // every oversized relay message into an equally large log line.
             Err(e) => tracing::error!(
                 url = %self.url,
-                msg = %msg,
+                size = msg.len(),
                 error = %e,
                 "Impossible to handle relay message."
             ),
@@ -1153,18 +1156,19 @@ impl InnerRelay {
         // Get message size
         let size: usize = msg.len();
 
-        tracing::debug!("Received '{msg}' from '{}' (size: {size} bytes)", self.url);
-
         // Update bytes received
         self.stats.add_bytes_received(size);
 
-        // Check message size
+        // TRANSPONDER PATCH: check the size before the debug line below, so an
+        // oversized message is never formatted into a log line.
         if let Some(max_size) = self.opts.limits.messages.max_size {
             let max_size: usize = max_size as usize;
             if size > max_size {
                 return Err(Error::limit_exceeded("relay message too large"));
             }
         }
+
+        tracing::debug!("Received '{msg}' from '{}' (size: {size} bytes)", self.url);
 
         // Handle msg
         match RelayMessage::from_json(msg)? {

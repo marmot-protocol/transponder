@@ -106,11 +106,79 @@ fn sanitize_for_error(value: &str, max_chars: usize) -> String {
     sanitized
 }
 
-fn max_encoded_token_blob_len(max_tokens: usize, chunk_size: usize) -> usize {
+const fn max_encoded_token_blob_len(max_tokens: usize, chunk_size: usize) -> usize {
     max_tokens
         .saturating_mul(chunk_size)
         .div_ceil(3)
         .saturating_mul(4)
+}
+
+/// Largest encrypted-token chunk of any supported push version.
+const MAX_CHUNK_SIZE: usize = if ENCRYPTED_TOKEN_V2_SIZE > ENCRYPTED_TOKEN_SIZE {
+    ENCRYPTED_TOKEN_V2_SIZE
+} else {
+    ENCRYPTED_TOKEN_SIZE
+};
+
+/// JSON allowance around a rumor's or seal's content: ids, keys, signature,
+/// timestamp, kind, and tags.
+const NIP59_LAYER_JSON_SLACK: usize = 4096;
+
+/// Upper bound on the length of JSON text that serializes base64-heavy
+/// strings totalling `len` unescaped bytes.
+///
+/// JSON lets a serializer escape any character, and common ones escape some
+/// of the base64 alphabet: .NET writes `+` as `\u002B`, and PHP writes `/` as
+/// `\/`. Escaping every `+` and `/` as a six-byte `\u` sequence grows
+/// ciphertext-derived base64 by about 16% (2/64 of characters, five extra
+/// bytes each), so a 25% allowance keeps such senders' maximal triggers
+/// inside every ceiling below. Serializers that escape more than that are
+/// not supported at the protocol ceiling.
+pub(crate) const fn json_escaped_len_bound(len: usize) -> usize {
+    len.saturating_add(len / 4)
+}
+
+/// Longest rumor JSON a valid notification trigger can produce.
+const MAX_RUMOR_JSON_LEN: usize = json_escaped_len_bound(
+    max_encoded_token_blob_len(MAX_TOKENS_PER_EVENT, MAX_CHUNK_SIZE) + NIP59_LAYER_JSON_SLACK,
+);
+
+/// Longest seal content (the NIP-44 payload carrying the rumor) a valid
+/// notification trigger can produce.
+const MAX_SEAL_CONTENT_LEN: usize = nip44_encoded_len(MAX_RUMOR_JSON_LEN);
+
+/// Longest seal JSON a valid notification trigger can produce.
+const MAX_SEAL_JSON_LEN: usize =
+    json_escaped_len_bound(MAX_SEAL_CONTENT_LEN + NIP59_LAYER_JSON_SLACK);
+
+/// Longest gift-wrap content (the NIP-44 payload carrying the seal) a valid
+/// notification trigger can produce: about 306 KB for 32 v2 chunks.
+///
+/// Anything longer cannot decrypt to a trigger `parse_trigger` would accept,
+/// so [`Nip59Handler::unwrap`] rejects it before decrypting, and the relay
+/// client sizes its message limit from it.
+pub const MAX_GIFT_WRAP_CONTENT_LEN: usize = nip44_encoded_len(MAX_SEAL_JSON_LEN);
+
+/// Base64 length of a NIP-44 v2 payload for a plaintext of `len` bytes.
+///
+/// Mirrors the `nostr` crate's encoder: version byte, 32-byte nonce, a 2-byte
+/// length prefix (6 bytes from 65,536 bytes up), the padded plaintext, and a
+/// 32-byte MAC. Padding never shrinks as `len` grows, so this is also an upper
+/// bound for every shorter plaintext.
+const fn nip44_encoded_len(len: usize) -> usize {
+    let prefix = if len < 65_536 { 2 } else { 6 };
+    let padded = if len <= 32 {
+        32
+    } else {
+        let next_power = 1_usize << (usize::BITS - (len - 1).leading_zeros());
+        let chunk = if next_power <= 256 {
+            32
+        } else {
+            next_power / 8
+        };
+        chunk * ((len - 1) / chunk + 1)
+    };
+    (1 + 32 + prefix + padded + 32).div_ceil(3) * 4
 }
 
 /// Handler for NIP-59 gift wrap operations.
@@ -155,6 +223,14 @@ impl Nip59Handler {
             )));
         }
 
+        // No trigger this server accepts fits in a longer payload, so refuse
+        // it before spending NIP-44 work and allocations on attacker input.
+        if event.content.len() > MAX_GIFT_WRAP_CONTENT_LEN {
+            return Err(Error::Crypto(format!(
+                "Gift wrap content too large: exceeds {MAX_GIFT_WRAP_CONTENT_LEN} bytes"
+            )));
+        }
+
         // Step 2: decrypt the gift wrap content to get the seal event.
         let seal_json = self
             .keys
@@ -187,6 +263,12 @@ impl Nip59Handler {
             return Err(Error::Crypto(format!(
                 "Expected seal (kind 13), got kind {}",
                 seal.kind.as_u16()
+            )));
+        }
+
+        if seal.content.len() > MAX_SEAL_CONTENT_LEN {
+            return Err(Error::Crypto(format!(
+                "Seal content too large: exceeds {MAX_SEAL_CONTENT_LEN} bytes"
             )));
         }
 
@@ -481,6 +563,137 @@ mod tests {
 
         let unwrapped = handler.unwrap(&gift_wrap).await.unwrap();
         assert_eq!(unwrapped.content, "token-blob");
+    }
+
+    /// A trigger at the protocol ceiling: 32 v2-sized chunks of random bytes,
+    /// gift-wrapped exactly as a client would send it.
+    fn maximal_v2_gift_wrap(server_keys: &Keys, sender_keys: &Keys) -> Event {
+        let blob: Vec<u8> = (0..MAX_TOKENS_PER_EVENT * ENCRYPTED_TOKEN_V2_SIZE)
+            .map(|_| rand::random::<u8>())
+            .collect();
+        let rumor = EventBuilder::new(
+            Kind::Custom(KIND_NOTIFICATION_REQUEST),
+            BASE64_STANDARD.encode(blob),
+        )
+        .tag(Tag::parse([TAG_VERSION, VERSION_MARMOT_PUSH_V2]).unwrap())
+        .finalize_unsigned(sender_keys.public_key());
+        GiftWrapBuilder::new(server_keys.public_key(), rumor)
+            .finalize(sender_keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn nip44_encoded_len_matches_the_nostr_encoder() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        for len in [
+            1,
+            32,
+            33,
+            255,
+            256,
+            257,
+            65_535,
+            65_536,
+            100_000,
+            MAX_RUMOR_JSON_LEN,
+        ] {
+            let payload = sender
+                .nip44_encrypt(&receiver.public_key(), &"a".repeat(len))
+                .unwrap();
+            assert_eq!(
+                payload.len(),
+                nip44_encoded_len(len),
+                "plaintext length {len}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unwrap_accepts_a_trigger_at_the_protocol_ceiling() {
+        let server_keys = Keys::generate();
+        let sender_keys = Keys::generate();
+        let handler = Nip59Handler::new(server_keys.clone());
+        let gift_wrap = maximal_v2_gift_wrap(&server_keys, &sender_keys);
+
+        assert!(gift_wrap.content.len() <= MAX_GIFT_WRAP_CONTENT_LEN);
+        let trigger = handler
+            .unwrap(&gift_wrap)
+            .await
+            .unwrap()
+            .parse_trigger(MAX_TOKENS_PER_EVENT, &[PushVersion::V2])
+            .unwrap();
+        assert_eq!(trigger.version, PushVersion::V2);
+    }
+
+    /// Escape every `+` and `/` as a `\u` sequence, as .NET's default encoder
+    /// does for `+`. Both characters only occur inside base64 strings here.
+    fn escape_base64_json(json: &str) -> String {
+        json.replace('+', "\\u002B").replace('/', "\\u002F")
+    }
+
+    #[tokio::test]
+    async fn test_unwrap_accepts_a_maximal_trigger_from_an_escaping_serializer() {
+        let server_keys = Keys::generate();
+        let sender_keys = Keys::generate();
+        let handler = Nip59Handler::new(server_keys.clone());
+        let blob: Vec<u8> = (0..MAX_TOKENS_PER_EVENT * ENCRYPTED_TOKEN_V2_SIZE)
+            .map(|_| rand::random::<u8>())
+            .collect();
+        let mut rumor = EventBuilder::new(
+            Kind::Custom(KIND_NOTIFICATION_REQUEST),
+            BASE64_STANDARD.encode(blob),
+        )
+        .tag(Tag::parse([TAG_VERSION, VERSION_MARMOT_PUSH_V2]).unwrap())
+        .finalize_unsigned(sender_keys.public_key());
+        rumor.ensure_id();
+
+        let rumor_json = escape_base64_json(&rumor.as_json());
+        assert!(rumor_json.len() > rumor.as_json().len());
+        let seal = EventBuilder::new(
+            Kind::Seal,
+            sender_keys
+                .nip44_encrypt(&server_keys.public_key(), &rumor_json)
+                .unwrap(),
+        )
+        .finalize(&sender_keys)
+        .unwrap();
+        let gift_wrap = wrap_seal_json(&server_keys, &escape_base64_json(&seal.as_json())).await;
+
+        let trigger = handler
+            .unwrap(&gift_wrap)
+            .await
+            .unwrap()
+            .parse_trigger(MAX_TOKENS_PER_EVENT, &[PushVersion::V2])
+            .unwrap();
+        assert_eq!(trigger.version, PushVersion::V2);
+    }
+
+    #[tokio::test]
+    async fn test_unwrap_rejects_oversized_gift_wrap_before_decrypting() {
+        let server_keys = Keys::generate();
+        let handler = Nip59Handler::new(server_keys.clone());
+        // Content addressed to this server that would decrypt, so only the
+        // length check can reject it.
+        let gift_wrap = wrap_seal_json(&server_keys, &"a".repeat(MAX_GIFT_WRAP_CONTENT_LEN)).await;
+        assert!(gift_wrap.content.len() > MAX_GIFT_WRAP_CONTENT_LEN);
+
+        let error = handler.unwrap(&gift_wrap).await.unwrap_err().to_string();
+        assert!(error.contains("Gift wrap content too large"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_unwrap_rejects_oversized_seal_before_decrypting() {
+        let server_keys = Keys::generate();
+        let sender_keys = Keys::generate();
+        let handler = Nip59Handler::new(server_keys.clone());
+        let seal = EventBuilder::new(Kind::Seal, "a".repeat(MAX_SEAL_CONTENT_LEN + 1))
+            .finalize(&sender_keys)
+            .unwrap();
+        let gift_wrap = wrap_seal_json(&server_keys, &seal.as_json()).await;
+
+        let error = handler.unwrap(&gift_wrap).await.unwrap_err().to_string();
+        assert!(error.contains("Seal content too large"), "{error}");
     }
 
     #[tokio::test]
