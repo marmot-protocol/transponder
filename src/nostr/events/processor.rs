@@ -17,7 +17,9 @@ use super::admission::{
 };
 use super::dedup::{DEDUP_WINDOW, Reservation, SeenEventStore, TriggerKey};
 use crate::crypto::nip59::ParsedTrigger;
-use crate::crypto::{Nip59Handler, PushV2Keyring, PushVersion, TokenDecryptor, TokenPayload};
+use crate::crypto::{
+    Nip59Handler, Platform, PushV2Keyring, PushVersion, TokenDecryptor, TokenPayload,
+};
 use crate::defaults::DEFAULT_MAX_DEDUP_CACHE_SIZE;
 use crate::defaults::{
     DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_HOUR, DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_MINUTE, DEFAULT_MAX_SIZE,
@@ -58,6 +60,7 @@ pub struct EventProcessor {
 }
 
 struct AdmittedToken {
+    platform: Platform,
     charges: AdmittedCharges,
 }
 
@@ -675,12 +678,13 @@ impl EventProcessor {
                 .expect("allowed device-token admission must carry a reservation");
             guard.add_device_charge(device_key, device_reservation);
 
-            payloads.push(payload);
             // Keep this paired with `payloads`: dispatch admission failure
             // rolls back exactly the rate-limit increments for admitted work.
             admitted_tokens.push(AdmittedToken {
+                platform: payload.platform,
                 charges: guard.commit(),
             });
+            payloads.push(payload);
         }
 
         if payloads.is_empty() {
@@ -698,12 +702,21 @@ impl EventProcessor {
         // Dispatch notifications
         let dispatch_started_at = StageTimer::start();
         match self.push_dispatcher.dispatch(payloads).await {
-            Ok(count) => {
+            Ok(admission) => {
+                // A provider whose queue was full queued none of its share;
+                // refund those tokens like a whole-batch failure would.
+                for admitted in admitted_tokens
+                    .iter()
+                    .filter(|admitted| admission.rejected.contains(&admitted.platform))
+                {
+                    self.rollback_charges(&admitted.charges).await;
+                }
                 self.metrics.observe_push_dispatch_admission_duration(
                     OperationOutcome::Success,
                     dispatch_started_at.elapsed_secs(),
                 );
-                self.metrics.observe_notifications_admitted_per_event(count);
+                self.metrics
+                    .observe_notifications_admitted_per_event(admission.admitted);
 
                 // Once any notification has been handed to the dispatcher the
                 // whole trigger is terminal locally. Re-driving a transiently
@@ -713,13 +726,7 @@ impl EventProcessor {
             }
             Err(e) => {
                 for admitted in &admitted_tokens {
-                    let charges = &admitted.charges;
-                    self.encrypted_token_limiter
-                        .rollback_increment(&charges.encrypted_key, charges.encrypted_reservation)
-                        .await;
-                    self.device_token_limiter
-                        .rollback_increment(&charges.device_key, charges.device_reservation)
-                        .await;
+                    self.rollback_charges(&admitted.charges).await;
                 }
 
                 self.metrics.observe_push_dispatch_admission_duration(
@@ -731,6 +738,16 @@ impl EventProcessor {
                 Err(e)
             }
         }
+    }
+
+    /// Roll back the rate-limit increments of a token that was not queued.
+    async fn rollback_charges(&self, charges: &AdmittedCharges) {
+        self.encrypted_token_limiter
+            .rollback_increment(&charges.encrypted_key, charges.encrypted_reservation)
+            .await;
+        self.device_token_limiter
+            .rollback_increment(&charges.device_key, charges.device_reservation)
+            .await;
     }
 
     /// Publish a sampled live rate-limit cache size to the gauge (#125).
@@ -1711,6 +1728,66 @@ mod tests {
             0.0
         );
         assert_eq!(processor.cache_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_provider_share_is_refunded_while_the_rest_is_dispatched() {
+        use crate::config::FcmConfig;
+        use crate::push::FcmClient;
+        use crate::test_vectors::{GiftWrapBuilder, TestToken};
+
+        let server_keys = Keys::generate();
+        let sender_keys = Keys::generate();
+        let nip59_handler = Nip59Handler::new(server_keys.clone());
+        let mut secp_secret_key =
+            secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
+                .expect("valid secret key");
+        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+        let apns_config = ApnsConfig {
+            enabled: true,
+            key_id: "KEY123".to_string(),
+            team_id: "TEAM456".to_string(),
+            private_key_path: String::new(),
+            environment: crate::config::ApnsEnvironment::Sandbox,
+            bundle_id: "com.example.app".to_string(),
+            payload_mode: Default::default(),
+            alert_title: String::new(),
+            alert_body: String::new(),
+            collapse_id: String::new(),
+        };
+        let fcm_config = FcmConfig {
+            enabled: true,
+            service_account_path: String::new(),
+            project_id: "test-project".to_string(),
+        };
+        let metrics = Metrics::new().expect("metrics");
+        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
+            Some(ApnsClient::mock(apns_config, true)),
+            Some(FcmClient::mock(fcm_config, true)),
+            metrics.clone(),
+        ));
+        push_dispatcher.close_lane_for_test(Platform::Fcm).await;
+        let processor = EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
+            .metrics(metrics.clone())
+            .build();
+        let event = GiftWrapBuilder::new(server_keys, sender_keys)
+            .build_with_tokens(vec![TestToken::apns_random(), TestToken::fcm_random()])
+            .await;
+
+        assert!(processor.process(&event).await.unwrap());
+
+        let dispatched = |platform| {
+            counter_value(
+                &metrics,
+                "transponder_push_dispatched_total",
+                &[("platform", platform)],
+            )
+        };
+        assert_eq!(dispatched("apns"), 1.0);
+        assert_eq!(dispatched("fcm"), 0.0);
+        // Only the queued APNs token keeps its rate-limit charges.
+        assert_eq!(processor.encrypted_token_limiter.len().await, 1);
+        assert_eq!(processor.device_token_limiter.len().await, 1);
     }
 
     #[tokio::test]

@@ -38,8 +38,8 @@ impl BackoffPermit {
         self.permit = None;
     }
 
-    fn update_available_metric(&self, metrics: &Metrics) {
-        metrics.set_push_semaphore_available(self.semaphore.available_permits());
+    fn update_available_metric(&self, metrics: &Metrics, platform: &str) {
+        metrics.set_push_semaphore_available(platform, self.semaphore.available_permits());
     }
 
     /// Re-acquire a permit before the next attempt. Awaits if all slots are busy.
@@ -261,14 +261,14 @@ where
                 // requests can proceed, then re-acquire it before retrying.
                 if let Some(permit) = backoff_permit.as_deref_mut() {
                     permit.release();
-                    permit.update_available_metric(&metrics);
+                    permit.update_available_metric(&metrics, retry_metric_platform(service_name));
                     sleep(wait_duration).await;
                     if permit.reacquire().await.is_err() {
                         // Semaphore closed (shutdown): shed this request without
                         // classifying it as a dead device token.
                         return Ok(PushSendOutcome::RetriesExhausted);
                     }
-                    permit.update_available_metric(&metrics);
+                    permit.update_available_metric(&metrics, retry_metric_platform(service_name));
                 } else {
                     sleep(wait_duration).await;
                 }
@@ -1355,7 +1355,12 @@ mod tests {
         use tokio::sync::oneshot;
 
         fn semaphore_gauge(metrics: &Metrics) -> i64 {
-            metric_gauge_value(metrics, "transponder_push_semaphore_available", &[]) as i64
+            // `with_retry` labels any service other than APNs as FCM.
+            metric_gauge_value(
+                metrics,
+                "transponder_push_semaphore_available",
+                &[("platform", "fcm")],
+            ) as i64
         }
 
         // A single-permit semaphore makes each transition observable: the
@@ -1365,7 +1370,7 @@ mod tests {
         let permit = sem.clone().acquire_owned().await.unwrap();
         let mut bp = BackoffPermit::new(sem.clone(), permit);
         let metrics = Metrics::new().unwrap();
-        metrics.set_push_semaphore_available(0);
+        metrics.set_push_semaphore_available("fcm", 0);
 
         let config = RetryConfig {
             max_retries: 1,

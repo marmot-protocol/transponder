@@ -118,23 +118,23 @@ pub struct Metrics {
     /// Total number of push send tasks that panicked.
     pub push_send_task_panicked_total: IntCounter,
 
-    /// Current number of items in the push queue.
-    pub push_queue_size: IntGauge,
+    /// Current number of items in each provider's push queue.
+    pub push_queue_size: IntGaugeVec,
 
     /// Maximum number of items the push queue can hold.
-    pub push_queue_capacity: IntGauge,
+    pub push_queue_capacity: IntGaugeVec,
 
     /// Number of available semaphore permits for concurrent pushes.
-    pub push_semaphore_available: IntGauge,
+    pub push_semaphore_available: IntGaugeVec,
 
     /// Maximum number of concurrent outbound push requests.
-    pub push_concurrency_limit: IntGauge,
+    pub push_concurrency_limit: IntGaugeVec,
 
     /// Number of available live send-task permits.
-    pub push_live_tasks_available: IntGauge,
+    pub push_live_tasks_available: IntGaugeVec,
 
     /// Maximum number of simultaneously live send tasks.
-    pub push_live_tasks_limit: IntGauge,
+    pub push_live_tasks_limit: IntGaugeVec,
 
     /// Total number of notifications rejected because the push queue was full,
     /// the dispatcher was shutting down, or the queue channel was closed.
@@ -489,40 +489,58 @@ impl Metrics {
         ))?;
         registry.register(Box::new(push_send_task_panicked_total.clone()))?;
 
-        let push_queue_size = IntGauge::with_opts(Opts::new(
-            "transponder_push_queue_size",
-            "Current number of notifications waiting in the push queue",
-        ))?;
+        let push_queue_size = IntGaugeVec::new(
+            Opts::new(
+                "transponder_push_queue_size",
+                "Current number of notifications waiting in the push queue",
+            ),
+            &["platform"],
+        )?;
         registry.register(Box::new(push_queue_size.clone()))?;
 
-        let push_queue_capacity = IntGauge::with_opts(Opts::new(
-            "transponder_push_queue_capacity",
-            "Maximum number of notifications the push queue can hold",
-        ))?;
+        let push_queue_capacity = IntGaugeVec::new(
+            Opts::new(
+                "transponder_push_queue_capacity",
+                "Maximum number of notifications the push queue can hold",
+            ),
+            &["platform"],
+        )?;
         registry.register(Box::new(push_queue_capacity.clone()))?;
 
-        let push_semaphore_available = IntGauge::with_opts(Opts::new(
-            "transponder_push_semaphore_available",
-            "Number of available permits for concurrent push requests",
-        ))?;
+        let push_semaphore_available = IntGaugeVec::new(
+            Opts::new(
+                "transponder_push_semaphore_available",
+                "Number of available permits for concurrent push requests",
+            ),
+            &["platform"],
+        )?;
         registry.register(Box::new(push_semaphore_available.clone()))?;
 
-        let push_concurrency_limit = IntGauge::with_opts(Opts::new(
-            "transponder_push_concurrency_limit",
-            "Maximum number of concurrent outbound push requests",
-        ))?;
+        let push_concurrency_limit = IntGaugeVec::new(
+            Opts::new(
+                "transponder_push_concurrency_limit",
+                "Maximum number of concurrent outbound push requests",
+            ),
+            &["platform"],
+        )?;
         registry.register(Box::new(push_concurrency_limit.clone()))?;
 
-        let push_live_tasks_available = IntGauge::with_opts(Opts::new(
-            "transponder_push_live_tasks_available",
-            "Number of available permits for live push send tasks, including tasks sleeping in retry backoff",
-        ))?;
+        let push_live_tasks_available = IntGaugeVec::new(
+            Opts::new(
+                "transponder_push_live_tasks_available",
+                "Number of available permits for live push send tasks, including tasks sleeping in retry backoff",
+            ),
+            &["platform"],
+        )?;
         registry.register(Box::new(push_live_tasks_available.clone()))?;
 
-        let push_live_tasks_limit = IntGauge::with_opts(Opts::new(
-            "transponder_push_live_tasks_limit",
-            "Maximum number of simultaneously live push send tasks",
-        ))?;
+        let push_live_tasks_limit = IntGaugeVec::new(
+            Opts::new(
+                "transponder_push_live_tasks_limit",
+                "Maximum number of simultaneously live push send tasks",
+            ),
+            &["platform"],
+        )?;
         registry.register(Box::new(push_live_tasks_limit.clone()))?;
 
         let push_queue_rejected_total = IntCounter::with_opts(Opts::new(
@@ -1029,51 +1047,68 @@ impl Metrics {
     }
 
     /// Update the push queue size.
-    pub fn set_push_queue_size(&self, size: usize) {
+    pub fn set_push_queue_size(&self, platform: &str, size: usize) {
         if !self.enabled {
             return;
         }
-        set_usize_gauge(&self.push_queue_size, size);
+        set_usize_gauge(&self.push_queue_size.with_label_values(&[platform]), size);
     }
 
     /// Update the push queue capacity.
-    pub fn set_push_queue_capacity(&self, size: usize) {
+    pub fn set_push_queue_capacity(&self, platform: &str, size: usize) {
         if !self.enabled {
             return;
         }
-        set_usize_gauge(&self.push_queue_capacity, size);
+        set_usize_gauge(
+            &self.push_queue_capacity.with_label_values(&[platform]),
+            size,
+        );
     }
 
     /// Update available semaphore permits.
-    pub fn set_push_semaphore_available(&self, available: usize) {
+    pub fn set_push_semaphore_available(&self, platform: &str, available: usize) {
         if !self.enabled {
             return;
         }
-        set_usize_gauge(&self.push_semaphore_available, available);
+        set_usize_gauge(
+            &self.push_semaphore_available.with_label_values(&[platform]),
+            available,
+        );
     }
 
     /// Update the push concurrency limit.
-    pub fn set_push_concurrency_limit(&self, limit: usize) {
+    pub fn set_push_concurrency_limit(&self, platform: &str, limit: usize) {
         if !self.enabled {
             return;
         }
-        set_usize_gauge(&self.push_concurrency_limit, limit);
+        set_usize_gauge(
+            &self.push_concurrency_limit.with_label_values(&[platform]),
+            limit,
+        );
     }
 
     /// Update available live-task permits.
-    pub fn set_push_live_tasks_available(&self, available: usize) {
+    pub fn set_push_live_tasks_available(&self, platform: &str, available: usize) {
         if !self.enabled {
             return;
         }
-        set_usize_gauge(&self.push_live_tasks_available, available);
+        set_usize_gauge(
+            &self
+                .push_live_tasks_available
+                .with_label_values(&[platform]),
+            available,
+        );
     }
 
     /// Update the live-task limit.
-    pub fn set_push_live_tasks_limit(&self, limit: usize) {
+    pub fn set_push_live_tasks_limit(&self, platform: &str, limit: usize) {
         if !self.enabled {
             return;
         }
-        set_usize_gauge(&self.push_live_tasks_limit, limit);
+        set_usize_gauge(
+            &self.push_live_tasks_limit.with_label_values(&[platform]),
+            limit,
+        );
     }
 
     /// Record a push queue rejection.
@@ -1349,12 +1384,12 @@ mod tests {
         metrics.record_push_dispatched("fcm");
         metrics.record_push_success("apns");
         metrics.record_push_failed("fcm", "invalid_token");
-        metrics.set_push_queue_size(100);
-        metrics.set_push_queue_capacity(10_000);
-        metrics.set_push_semaphore_available(95);
-        metrics.set_push_concurrency_limit(100);
-        metrics.set_push_live_tasks_available(180);
-        metrics.set_push_live_tasks_limit(200);
+        metrics.set_push_queue_size("apns", 100);
+        metrics.set_push_queue_capacity("apns", 10_000);
+        metrics.set_push_semaphore_available("apns", 95);
+        metrics.set_push_concurrency_limit("apns", 100);
+        metrics.set_push_live_tasks_available("apns", 180);
+        metrics.set_push_live_tasks_limit("apns", 200);
         metrics.record_push_queue_rejected(2);
         metrics.observe_push_dispatch_admission_duration(OperationOutcome::Success, 0.001);
         metrics.observe_notifications_admitted_per_event(2);
@@ -1392,27 +1427,51 @@ mod tests {
             1.0
         );
         assert_eq!(
-            gauge_value(&metrics, "transponder_push_queue_size", &[]),
+            gauge_value(
+                &metrics,
+                "transponder_push_queue_size",
+                &[("platform", "apns")]
+            ),
             100.0
         );
         assert_eq!(
-            gauge_value(&metrics, "transponder_push_queue_capacity", &[]),
+            gauge_value(
+                &metrics,
+                "transponder_push_queue_capacity",
+                &[("platform", "apns")]
+            ),
             10_000.0
         );
         assert_eq!(
-            gauge_value(&metrics, "transponder_push_semaphore_available", &[]),
+            gauge_value(
+                &metrics,
+                "transponder_push_semaphore_available",
+                &[("platform", "apns")]
+            ),
             95.0
         );
         assert_eq!(
-            gauge_value(&metrics, "transponder_push_concurrency_limit", &[]),
+            gauge_value(
+                &metrics,
+                "transponder_push_concurrency_limit",
+                &[("platform", "apns")]
+            ),
             100.0
         );
         assert_eq!(
-            gauge_value(&metrics, "transponder_push_live_tasks_available", &[]),
+            gauge_value(
+                &metrics,
+                "transponder_push_live_tasks_available",
+                &[("platform", "apns")]
+            ),
             180.0
         );
         assert_eq!(
-            gauge_value(&metrics, "transponder_push_live_tasks_limit", &[]),
+            gauge_value(
+                &metrics,
+                "transponder_push_live_tasks_limit",
+                &[("platform", "apns")]
+            ),
             200.0
         );
         assert_eq!(

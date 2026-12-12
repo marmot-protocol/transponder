@@ -579,10 +579,12 @@ Under cache pressure, below-limit keys may be evicted to admit new keys. That re
 | `transponder_push_success_total` | Counter | `platform` | Successful push notifications |
 | `transponder_push_failed_total` | Counter | `platform`, `reason` | Failed push notifications |
 | `transponder_push_send_task_panicked_total` | Counter | - | Push send tasks that panicked; aggregate only, with panic reporting handled by the existing global hook |
-| `transponder_push_queue_size` | Gauge | - | Current push queue size |
-| `transponder_push_queue_capacity` | Gauge | - | Maximum number of notifications the push queue can hold |
-| `transponder_push_semaphore_available` | Gauge | - | Available concurrent push permits |
-| `transponder_push_concurrency_limit` | Gauge | - | Maximum number of concurrent outbound push requests |
+| `transponder_push_queue_size` | Gauge | `platform` | Current size of the provider's push queue |
+| `transponder_push_queue_capacity` | Gauge | `platform` | Maximum number of notifications the provider's push queue can hold |
+| `transponder_push_semaphore_available` | Gauge | `platform` | Available concurrent push permits for the provider |
+| `transponder_push_concurrency_limit` | Gauge | `platform` | Maximum number of concurrent outbound push requests for the provider |
+| `transponder_push_live_tasks_available` | Gauge | `platform` | Available live send-task permits for the provider, including tasks sleeping in retry backoff |
+| `transponder_push_live_tasks_limit` | Gauge | `platform` | Maximum number of simultaneously live send tasks for the provider |
 | `transponder_push_queue_rejected_total` | Counter | - | Notifications rejected before admission because the push queue was full, the dispatcher was shutting down, or the queue channel was closed |
 | `transponder_push_dispatch_admission_duration_seconds` | Histogram | `outcome` | Time spent admitting notifications into the push dispatcher |
 | `transponder_push_retries_total` | Counter | `platform` | Push retry attempts |
