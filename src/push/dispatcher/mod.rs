@@ -2590,20 +2590,29 @@ mod tests {
                 .admitted,
             fcm_batch
         );
-        for _ in 0..500 {
-            if dispatcher.available_live_task_permits(Platform::Fcm) == 0 {
-                break;
+        // Both waits sleep before each check, so every line runs however fast
+        // the mock server is. A check-first loop leaves its sleep uncovered
+        // on fast runs, which the coverage ratchet reads as a lost line.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if dispatcher.available_live_task_permits(Platform::Fcm) == 0 {
+                    break;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(dispatcher.available_live_task_permits(Platform::Fcm), 0);
+        })
+        .await
+        .expect("the FCM lane should fill every live-task slot");
         assert!(dispatcher.queue_capacity(Platform::Fcm) < MAX_PENDING_QUEUE_SIZE);
         // The slots hold sends FCM actually throttled, not local rejections.
         // A live-task permit is taken before the request is spawned, so wait
         // for the requests themselves rather than assume they have landed.
         tokio::time::timeout(Duration::from_secs(5), async {
-            while fcm_server.received_requests().await.unwrap().len() < MAX_LIVE_SEND_TASKS {
+            loop {
                 tokio::time::sleep(Duration::from_millis(10)).await;
+                if fcm_server.received_requests().await.unwrap().len() >= MAX_LIVE_SEND_TASKS {
+                    break;
+                }
             }
         })
         .await
