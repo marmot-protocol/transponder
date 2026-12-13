@@ -2553,9 +2553,13 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let fcm_server = MockServer::start().await;
+        let (received, mut fcm_sends) = tokio::sync::mpsc::unbounded_channel();
         Mock::given(method("POST"))
             .and(path_regex(r"/v1/projects/.+/messages:send"))
-            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "30"))
+            .respond_with(move |_: &wiremock::Request| {
+                let _ = received.send(());
+                ResponseTemplate::new(429).insert_header("retry-after", "30")
+            })
             .mount(&fcm_server)
             .await;
         let apns_server = MockServer::start().await;
@@ -2590,24 +2594,24 @@ mod tests {
                 .admitted,
             fcm_batch
         );
-        for _ in 0..500 {
-            if dispatcher.available_live_task_permits(Platform::Fcm) == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(dispatcher.available_live_task_permits(Platform::Fcm), 0);
-        assert!(dispatcher.queue_capacity(Platform::Fcm) < MAX_PENDING_QUEUE_SIZE);
         // The slots hold sends FCM actually throttled, not local rejections.
         // A live-task permit is taken before the request is spawned, so wait
-        // for the requests themselves rather than assume they have landed.
+        // for the requests themselves. The mock signals each one, so this wait
+        // runs the same lines on every run; a polling loop that can exit on
+        // its first check skips lines on fast runs, which the coverage ratchet
+        // reports as lost coverage.
         tokio::time::timeout(Duration::from_secs(5), async {
-            while fcm_server.received_requests().await.unwrap().len() < MAX_LIVE_SEND_TASKS {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            for _ in 0..MAX_LIVE_SEND_TASKS {
+                fcm_sends
+                    .recv()
+                    .await
+                    .expect("the FCM mock outlives the wait");
             }
         })
         .await
         .expect("every FCM live-task slot should hold a throttled send");
+        assert_eq!(dispatcher.available_live_task_permits(Platform::Fcm), 0);
+        assert!(dispatcher.queue_capacity(Platform::Fcm) < MAX_PENDING_QUEUE_SIZE);
         assert_eq!(
             fcm_server.received_requests().await.unwrap().len(),
             MAX_LIVE_SEND_TASKS
