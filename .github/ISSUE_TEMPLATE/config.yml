@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/marmot-protocol/transponder/security/advisories/new
+    about: Report suspected security or privacy vulnerabilities privately instead of opening a public issue.
+  - name: Marmot Push Notifications Specification
+    url: https://github.com/marmot-protocol/marmot/blob/master/features/push-notifications.md
+    about: Check the normative Marmot push specification before filing wire-format or protocol questions.
