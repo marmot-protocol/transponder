@@ -1,0 +1,86 @@
+name: Bug report
+description: Report reproducible incorrect behavior, push delivery failure, or regression in Transponder
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues in this repository are public.** If you are reporting a suspected security or privacy vulnerability, use [GitHub private vulnerability reporting](https://github.com/marmot-protocol/transponder/security/advisories/new) instead. Never paste server private keys, APNs/FCM credentials, device tokens, or unredacted trigger payloads into public issues. Note that legacy MIP-05 support is retired and no longer maintained on `master`.
+  - type: markdown
+    attributes:
+      value: |
+        <details>
+        <summary>Agent filing guidance</summary>
+
+        Before filing an agent-researched issue, read [AGENTS.md](https://github.com/marmot-protocol/transponder/blob/master/AGENTS.md) and the normative [Marmot push-notifications spec](https://github.com/marmot-protocol/marmot/blob/master/features/push-notifications.md). Put a concise investigation in **Evidence** below; this guidance is not included in the submitted issue body.
+
+        - [ ] Check current `origin/master` source (`marmot-push-v1` and draft `marmot-push-v2`). Separate observed behavior, reproduced behavior, source findings, and hypotheses.
+        - [ ] Search open and closed issues and PRs by symptom and root cause.
+        - [ ] Preserve Transponder's zero-persistence privacy invariant (never persist device tokens, trigger plaintext, message content, group ids, or recipient linkage).
+        - [ ] Never claim or overwrite an issue already assigned to a teammate or linked to an open PR. Sanitize keys, tokens, and relay secrets.
+
+        Ordinary reporters can submit their observations without completing this investigation.
+
+        </details>
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction
+      description: Give the smallest reliable sequence, config snippet (redacted), or test command that triggers the bug.
+      placeholder: |
+        1. Configure …
+        2. Send / observe …
+        3. Actual vs. expected result …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Transponder version, container tag, or commit
+      placeholder: e.g. v2.0.0 or master @ abc1234
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Runtime environment
+      placeholder: e.g. Linux x86_64 Docker, ClearNet + Tor relays, APNs sandbox / FCM
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Relay subscription & gift-wrap decryption
+        - marmot-push-v1 / marmot-push-v2 wire & crypto
+        - APNs delivery
+        - FCM delivery
+        - Configuration, Tor & deployment
+        - Security & privacy
+        - Performance & reliability
+        - CI / docs / tooling
+        - Unsure
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Paste sanitized logs, failing test output, or config excerpts. Never include private keys, APNs/FCM secrets, or device tokens.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched open and closed issues for this problem.
+          required: true
+        - label: I removed private keys, APNs/FCM credentials, and device tokens from the report.
+          required: true
