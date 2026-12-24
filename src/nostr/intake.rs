@@ -33,10 +33,11 @@ use crate::metrics::Metrics;
 /// to about 40 MB.
 const EVENT_QUEUE_SIZE: usize = 64;
 
-/// Most values a gift wrap's tags may hold in total; a trigger's needs a few.
+/// Most values an event's tags may hold in total; a trigger's needs a few.
 ///
 /// Parsed tags take up to 27 times the memory they take in the message, so
-/// without this limit a full queue could hold about 700 MB.
+/// without this limit a full queue could hold about 700 MB. nostr-sdk rejects
+/// more than 2,000 tags, so this must not be higher.
 const MAX_TAG_VALUES: usize = 2_000;
 
 /// Event IDs remembered so a gift wrap that several relays deliver is taken
@@ -44,7 +45,7 @@ const MAX_TAG_VALUES: usize = 2_000;
 const SEEN_EVENT_IDS: NonZeroUsize = NonZeroUsize::new(35_000).unwrap();
 
 /// WebSocket transport that queues new gift wraps for the event loop and passes
-/// every other message on to nostr-sdk.
+/// on to nostr-sdk only the messages it needs.
 #[derive(Debug, Clone)]
 pub(super) struct RelayIntake {
     transport: Arc<dyn WebSocketTransport>,
@@ -120,11 +121,13 @@ impl RelayIntake {
                     .await;
                 return false;
             }
-            // The server reads only its own events through nostr-sdk: its kind
-            // 10050 list. Keep the others away, because nostr-sdk logs an event it
-            // rejects in full, so a relay could write its own text into the logs.
+            // nostr-sdk needs only the server's own kind 10050 list. It logs a
+            // message it rejects in full, so it must not see any other event: a
+            // relay could write its own text into the logs.
             RelayMessage::Event { event, .. }
-                if event.pubkey != self.server_pubkey || event.verify().is_err() =>
+                if event.kind != Kind::InboxRelays
+                    || event.pubkey != self.server_pubkey
+                    || !is_valid(&event) =>
             {
                 debug!(relay = %relay_url, "Dropped unexpected relay event");
                 return false;
@@ -161,8 +164,7 @@ impl RelayIntake {
         if self.seen().contains(&event.id) {
             return;
         }
-        let tag_values: usize = event.tags.iter().map(Tag::len).sum();
-        if tag_values > MAX_TAG_VALUES || event.is_expired() || event.verify().is_err() {
+        if !is_valid(&event) {
             debug!(relay = %relay_url, "Dropped invalid or expired gift wrap");
             return;
         }
@@ -176,6 +178,12 @@ impl RelayIntake {
             slot.send(event);
         }
     }
+}
+
+/// Whether an event is within the tag limit, not expired and correctly signed.
+fn is_valid(event: &Event) -> bool {
+    let tag_values: usize = event.tags.iter().map(Tag::len).sum();
+    tag_values <= MAX_TAG_VALUES && !event.is_expired() && event.verify().is_ok()
 }
 
 impl WebSocketTransport for RelayIntake {
@@ -439,22 +447,14 @@ mod tests {
 
     #[tokio::test]
     async fn nostr_sdk_sees_only_the_messages_it_needs() {
-        // It fetches the server's kind 10050 list, answers NIP-42 challenges,
-        // matches publish results and tracks pings from these.
         let server = Keys::generate();
         let (intake, mut events) = test_intake_for(&server);
         let relay_url = relay("relay");
         let id = subscribe(&intake, &relay_url, "live").await;
-        let trigger = gift_wrap("trigger");
-        let inbox_list = EventBuilder::new(Kind::Custom(10050), "")
-            .finalize(&server)
-            .unwrap();
-        // It must not see these, or it could log the relay's text.
-        let unrelated = EventBuilder::new(Kind::TextNote, "relay text")
-            .finalize(&Keys::generate())
-            .unwrap();
-        let mut forged = inbox_list.clone();
-        forged.content = "relay text".into();
+        let list = EventBuilder::new(Kind::InboxRelays, "");
+        let inbox_list = list.clone().finalize(&server).unwrap();
+        // It fetches the server's kind 10050 list, answers NIP-42 challenges,
+        // matches publish results and tracks pings from these.
         let passed_on = [
             Message::Text(RelayMessage::auth("challenge").as_json()),
             Message::Text(eose(&id)),
@@ -463,23 +463,48 @@ mod tests {
             Message::Text(RelayMessage::ok(inbox_list.id, true, "").as_json()),
             Message::Text(RelayMessage::closed(id.clone(), "error: restarting").as_json()),
         ];
-        let withheld = [
-            Message::Text(event_message(&id, &trigger)),
-            Message::Text("not a relay message".into()),
-            Message::Text(event_message(&id, &unrelated)),
-            Message::Text(event_message(&id, &forged)),
-        ];
 
-        let [auth, eose, pong, list, ok, closed] = passed_on.clone();
-        let [wrap, unreadable, unrelated, forged] = withheld;
-        let stream = [
-            auth, eose, wrap, pong, unreadable, unrelated, forged, list, ok, closed,
+        // It logs a message it rejects, and a relay picks the subscription ID
+        // even when the server signed the event.
+        let trigger = gift_wrap("trigger");
+        let mut forged = inbox_list.clone();
+        forged.content = "relay text".into();
+        let expired = list
+            .clone()
+            .tag(Tag::expiration(Timestamp::from_secs(1)))
+            .finalize(&server)
+            .unwrap();
+        let too_many_tags = list
+            .clone()
+            .tags(vec![Tag::parse(["relay"]).unwrap(); MAX_TAG_VALUES + 1])
+            .finalize(&server)
+            .unwrap();
+        let other_author = list.finalize(&Keys::generate()).unwrap();
+        let other_kind = EventBuilder::new(Kind::TextNote, "")
+            .finalize(&server)
+            .unwrap();
+        let mut withheld = [
+            &trigger,
+            &forged,
+            &expired,
+            &too_many_tags,
+            &other_author,
+            &other_kind,
         ]
-        .into_iter()
-        .fold(StreamMockBuilder::new(), |stream, message| {
-            stream.next(Ok(message))
-        })
-        .build();
+        .map(|event| Message::Text(event_message(&id, event)))
+        .to_vec();
+        withheld.push(Message::Text("not a relay message".into()));
+
+        // The gift wrap is new between EOSE and CLOSED.
+        let (until_eose, after_eose) = passed_on.split_at(2);
+        let stream = until_eose
+            .iter()
+            .chain(&withheld)
+            .chain(after_eose)
+            .fold(StreamMockBuilder::new(), |stream, message| {
+                stream.next(Ok(message.clone()))
+            })
+            .build();
         let seen: Vec<Message> = intake
             .intercept(relay_url.clone(), Box::pin(stream))
             .map(Result::unwrap)
