@@ -211,7 +211,7 @@ pub struct ServerConfig {
     ///
     /// Bounds total in-flight gift-wrap unwrap (ECDH) work. The relay event
     /// loop admits up to this many events at once; while all permits are taken,
-    /// relays are read more slowly and no event is dropped.
+    /// relays are read more slowly.
     /// Default: 64.
     #[serde(default = "default_max_concurrent_event_processing")]
     pub max_concurrent_event_processing: usize,

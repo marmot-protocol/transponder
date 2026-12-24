@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Valid triggers are no longer lost when several relays carry them or when many arrive at once. The Nostr SDK remembered an event ID before Transponder knew whether that relay's subscription was live, so a relay that had not sent EOSE yet, for example just after a reconnect, could hide the copy a live relay delivered. The SDK also passed events on through a channel that dropped them when the event loop fell behind: in a test burst of 1,000 triggers from one relay, 26% were processed. Transponder now takes gift wraps from each relay connection itself, in the order the relay sent them, and reads relays more slowly when it is busy instead of dropping anything ([#419](https://github.com/marmot-protocol/transponder/pull/419)).
+- Valid triggers are no longer lost when several relays carry them or when many arrive at once. The Nostr SDK remembered an event ID before Transponder knew whether that relay's subscription was live, so a relay that had not sent EOSE yet, for example just after a reconnect, could hide the copy a live relay delivered. The SDK also passed events on through a channel that dropped them when the event loop fell behind: in a test burst of 1,000 triggers from one relay, 26% were processed. Transponder now takes gift wraps from each relay connection itself, in the order the relay sent them. When it is busy it reads relays more slowly instead of dropping events; only a relay left unread for about a minute times out and reconnects ([#419](https://github.com/marmot-protocol/transponder/pull/419)).
 
 ### Removed
 

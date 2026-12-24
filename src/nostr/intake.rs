@@ -26,10 +26,18 @@ use super::client::{BoxedFuture, LiveGiftWrapSubscriptions, MAX_RELAY_MESSAGE_LE
 use crate::metrics::Metrics;
 
 /// Gift wraps waiting for the event loop. When the queue is full, relays are
-/// read more slowly instead of events being dropped.
+/// read more slowly instead of events being dropped. A relay left unread for
+/// about a minute misses nostr-sdk's ping check and is reconnected.
 ///
-/// With [`MAX_RELAY_MESSAGE_LEN`] this bounds the queue to about 25 MB.
+/// With [`MAX_RELAY_MESSAGE_LEN`] and [`MAX_TAG_VALUES`] this bounds the queue
+/// to about 40 MB.
 const EVENT_QUEUE_SIZE: usize = 64;
+
+/// Most values a gift wrap's tags may hold in total; a trigger's needs a few.
+///
+/// Parsed tags take up to 27 times the memory they take in the message, so
+/// without this limit a full queue could hold about 700 MB.
+const MAX_TAG_VALUES: usize = 2_000;
 
 /// Event IDs remembered so a gift wrap that several relays deliver is taken
 /// once, before any unwrap work.
@@ -141,7 +149,8 @@ impl RelayIntake {
         if self.seen().contains(&event.id) {
             return;
         }
-        if event.is_expired() || event.verify().is_err() {
+        let tag_values: usize = event.tags.iter().map(Tag::len).sum();
+        if tag_values > MAX_TAG_VALUES || event.is_expired() || event.verify().is_err() {
             debug!(relay = %relay_url, "Dropped invalid or expired gift wrap");
             return;
         }
@@ -385,6 +394,26 @@ mod tests {
         let taken = events.try_recv().unwrap();
         assert_eq!((taken.id, taken.sig), (trigger.id, trigger.sig));
         assert_eq!(queued(&mut events), []);
+    }
+
+    #[tokio::test]
+    async fn gift_wraps_with_too_many_tag_values_are_dropped() {
+        let (intake, mut events) = test_intake();
+        let relay_url = relay("relay");
+        let id = subscribe_live(&intake, &relay_url, "live").await;
+        // One tag can hold them all, so counting tags would not be enough.
+        let with_tag_values = |count| {
+            EventBuilder::new(Kind::GiftWrap, "")
+                .tag(Tag::parse(vec!["a"; count]).unwrap())
+                .finalize(&Keys::generate())
+                .unwrap()
+        };
+        let largest = with_tag_values(MAX_TAG_VALUES);
+
+        for event in [&with_tag_values(MAX_TAG_VALUES + 1), &largest] {
+            intake.receive(&relay_url, &event_message(&id, event)).await;
+        }
+        assert_eq!(queued(&mut events), [largest.id]);
     }
 
     #[tokio::test]

@@ -380,8 +380,7 @@ async fn publish_inbox_relays_with_retry(
 /// 3. Drain the push dispatcher. `wait_for_completion` rejects new dispatches
 ///    from its first instant, so it must run only after every producer above
 ///    is quiesced.
-/// 4. Disconnect relays. This closes the relay event queue, which is only safe
-///    (no spurious [`EventLoopExit::ChannelClosed`]) once the event loop is gone.
+/// 4. Disconnect relays. Nothing has read their events since step 1.
 /// 5. Join the remaining supervised tasks (health server, cleanup, relay
 ///    status refresher).
 ///
