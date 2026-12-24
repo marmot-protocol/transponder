@@ -18,7 +18,7 @@ tokio = { version = "1.49", features = ["full", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 # Nostr
-nostr-sdk = { version = "=0.45.4", default-features = false, features = ["ring", "rustls-tls-webpki-roots"] }
+nostr-sdk = { version = "0.45.7", default-features = false, features = ["ring", "rustls-tls-webpki-roots"] }
 nostr = { version = "0.45.5", features = ["nip59"] }
 # The WebSocket message type of nostr-sdk's transport trait.
 async-wsocket = { version = "0.17", default-features = false }
@@ -136,11 +136,6 @@ rand = "0.9"
 hkdf = "0.12.4"
 tokio-test = "0.4.5"
 tempfile = "3"
-nostr-sdk = { version = "=0.45.4", default-features = false, features = ["local-relay"] }
+nostr-sdk = { version = "0.45.7", default-features = false, features = ["local-relay"] }
 getrandom = "0.3"
 wiremock = "0.6"
-
-# Keeps rejected relay messages out of the SDK's logs; see
-# vendor/nostr-sdk/TRANSPONDER-PATCH.md.
-[patch.crates-io]
-nostr-sdk = { path = "vendor/nostr-sdk" }

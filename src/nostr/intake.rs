@@ -48,6 +48,7 @@ const SEEN_EVENT_IDS: NonZeroUsize = NonZeroUsize::new(35_000).unwrap();
 #[derive(Debug, Clone)]
 pub(super) struct RelayIntake {
     transport: Arc<dyn WebSocketTransport>,
+    server_pubkey: PublicKey,
     subscriptions: LiveGiftWrapSubscriptions,
     seen: Arc<Mutex<LruCache<EventId, ()>>>,
     events: mpsc::Sender<Event>,
@@ -58,12 +59,14 @@ impl RelayIntake {
     /// Wrap `transport` and return the queue of new gift wraps.
     pub(super) fn new(
         transport: Arc<dyn WebSocketTransport>,
+        server_pubkey: PublicKey,
         subscriptions: LiveGiftWrapSubscriptions,
         metrics: Metrics,
     ) -> (Self, mpsc::Receiver<Event>) {
         let (events, queue) = mpsc::channel(EVENT_QUEUE_SIZE);
         let intake = Self {
             transport,
+            server_pubkey,
             subscriptions,
             seen: Arc::new(Mutex::new(LruCache::new(SEEN_EVENT_IDS))),
             events,
@@ -115,6 +118,15 @@ impl RelayIntake {
             } if event.kind == Kind::GiftWrap => {
                 self.receive_gift_wrap(relay_url, &subscription_id, event.into_owned())
                     .await;
+                return false;
+            }
+            // The server reads only its own events through nostr-sdk: its kind
+            // 10050 list. Keep the others away, because nostr-sdk logs an event it
+            // rejects in full, so a relay could write its own text into the logs.
+            RelayMessage::Event { event, .. }
+                if event.pubkey != self.server_pubkey || event.verify().is_err() =>
+            {
+                debug!(relay = %relay_url, "Dropped unexpected relay event");
                 return false;
             }
             RelayMessage::EndOfStoredEvents(subscription_id) => {
@@ -193,8 +205,13 @@ mod tests {
     use super::*;
 
     fn test_intake() -> (RelayIntake, mpsc::Receiver<Event>) {
+        test_intake_for(&Keys::generate())
+    }
+
+    fn test_intake_for(server: &Keys) -> (RelayIntake, mpsc::Receiver<Event>) {
         RelayIntake::new(
             Arc::new(DefaultWebsocketTransport),
+            server.public_key(),
             LiveGiftWrapSubscriptions::default(),
             Metrics::new().unwrap(),
         )
@@ -401,32 +418,43 @@ mod tests {
         let (intake, mut events) = test_intake();
         let relay_url = relay("relay");
         let id = subscribe_live(&intake, &relay_url, "live").await;
-        // One tag can hold them all, so counting tags would not be enough.
-        let with_tag_values = |count| {
+        let with_tags = |tags: usize, values: usize| {
             EventBuilder::new(Kind::GiftWrap, "")
-                .tag(Tag::parse(vec!["a"; count]).unwrap())
+                .tags(vec![Tag::parse(vec!["a"; values]).unwrap(); tags])
                 .finalize(&Keys::generate())
                 .unwrap()
         };
-        let largest = with_tag_values(MAX_TAG_VALUES);
+        let largest = with_tags(2, MAX_TAG_VALUES / 2);
 
-        for event in [&with_tag_values(MAX_TAG_VALUES + 1), &largest] {
+        // One tag can hold them all, and many small tags add up.
+        for event in [
+            &with_tags(1, MAX_TAG_VALUES + 1),
+            &with_tags(MAX_TAG_VALUES, 2),
+            &largest,
+        ] {
             intake.receive(&relay_url, &event_message(&id, event)).await;
         }
         assert_eq!(queued(&mut events), [largest.id]);
     }
 
     #[tokio::test]
-    async fn nostr_sdk_still_sees_every_other_readable_message() {
-        // It fetches the kind 10050 list, answers NIP-42 challenges, matches
-        // publish results and tracks pings from these.
-        let (intake, mut events) = test_intake();
+    async fn nostr_sdk_sees_only_the_messages_it_needs() {
+        // It fetches the server's kind 10050 list, answers NIP-42 challenges,
+        // matches publish results and tracks pings from these.
+        let server = Keys::generate();
+        let (intake, mut events) = test_intake_for(&server);
         let relay_url = relay("relay");
         let id = subscribe(&intake, &relay_url, "live").await;
         let trigger = gift_wrap("trigger");
         let inbox_list = EventBuilder::new(Kind::Custom(10050), "")
+            .finalize(&server)
+            .unwrap();
+        // It must not see these, or it could log the relay's text.
+        let unrelated = EventBuilder::new(Kind::TextNote, "relay text")
             .finalize(&Keys::generate())
             .unwrap();
+        let mut forged = inbox_list.clone();
+        forged.content = "relay text".into();
         let passed_on = [
             Message::Text(RelayMessage::auth("challenge").as_json()),
             Message::Text(eose(&id)),
@@ -438,16 +466,20 @@ mod tests {
         let withheld = [
             Message::Text(event_message(&id, &trigger)),
             Message::Text("not a relay message".into()),
+            Message::Text(event_message(&id, &unrelated)),
+            Message::Text(event_message(&id, &forged)),
         ];
 
         let [auth, eose, pong, list, ok, closed] = passed_on.clone();
-        let [wrap, unreadable] = withheld;
-        let stream = [auth, eose, wrap, pong, unreadable, list, ok, closed]
-            .into_iter()
-            .fold(StreamMockBuilder::new(), |stream, message| {
-                stream.next(Ok(message))
-            })
-            .build();
+        let [wrap, unreadable, unrelated, forged] = withheld;
+        let stream = [
+            auth, eose, wrap, pong, unreadable, unrelated, forged, list, ok, closed,
+        ]
+        .into_iter()
+        .fold(StreamMockBuilder::new(), |stream, message| {
+            stream.next(Ok(message))
+        })
+        .build();
         let seen: Vec<Message> = intake
             .intercept(relay_url.clone(), Box::pin(stream))
             .map(Result::unwrap)

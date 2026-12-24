@@ -784,8 +784,12 @@ impl RelayClient {
             None => transport,
         };
         let gift_wrap_subscriptions = LiveGiftWrapSubscriptions::default();
-        let (intake, events) =
-            RelayIntake::new(transport, gift_wrap_subscriptions.clone(), metrics.clone());
+        let (intake, events) = RelayIntake::new(
+            transport,
+            keys.public_key(),
+            gift_wrap_subscriptions.clone(),
+            metrics.clone(),
+        );
 
         let client = Client::builder()
             .websocket_transport(intake)
