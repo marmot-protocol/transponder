@@ -121,12 +121,14 @@ impl RelayIntake {
                     .await;
                 return false;
             }
-            // nostr-sdk needs only the server's own kind 10050 list. It logs a
-            // message it rejects in full, so it must not see any other event: a
-            // relay could write its own text into the logs.
+            // nostr-sdk needs only the server's own kind 10050 list, which has no
+            // expiration. It logs a message it rejects in full, so it must not see
+            // an event it could reject: a relay could write its own text into the
+            // logs. An event with an expiration could still expire on the way.
             RelayMessage::Event { event, .. }
                 if event.kind != Kind::InboxRelays
                     || event.pubkey != self.server_pubkey
+                    || event.tags.expiration().is_some()
                     || !is_valid(&event) =>
             {
                 debug!(relay = %relay_url, "Dropped unexpected relay event");
@@ -206,6 +208,8 @@ impl WebSocketTransport for RelayIntake {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use nostr_sdk::transport::websocket::DefaultWebsocketTransport;
     use tokio_test::stream_mock::StreamMockBuilder;
     use tokio_test::{assert_pending, assert_ready, task};
@@ -469,24 +473,24 @@ mod tests {
         let trigger = gift_wrap("trigger");
         let mut forged = inbox_list.clone();
         forged.content = "relay text".into();
-        let expired = list
-            .clone()
-            .tag(Tag::expiration(Timestamp::from_secs(1)))
-            .finalize(&server)
-            .unwrap();
+        let expiring = |at| {
+            let list = list.clone().tag(Tag::expiration(at));
+            list.finalize(&server).unwrap()
+        };
         let too_many_tags = list
             .clone()
             .tags(vec![Tag::parse(["relay"]).unwrap(); MAX_TAG_VALUES + 1])
             .finalize(&server)
             .unwrap();
-        let other_author = list.finalize(&Keys::generate()).unwrap();
+        let other_author = list.clone().finalize(&Keys::generate()).unwrap();
         let other_kind = EventBuilder::new(Kind::TextNote, "")
             .finalize(&server)
             .unwrap();
         let mut withheld = [
             &trigger,
             &forged,
-            &expired,
+            &expiring(Timestamp::from_secs(1)),
+            &expiring(Timestamp::now() + Duration::from_secs(3600)),
             &too_many_tags,
             &other_author,
             &other_kind,
