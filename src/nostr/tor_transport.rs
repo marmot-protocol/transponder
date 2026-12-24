@@ -23,7 +23,7 @@ use nostr_sdk::transport::websocket::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OnceCell, watch};
-use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http::HeaderValue};
 use tokio_tungstenite::{Connector, client_async_tls_with_config};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -31,6 +31,10 @@ use tor_rtcompat::tokio::TokioRustlsRuntime;
 
 use crate::config::RelayConfig;
 use crate::nostr::client::MAX_RELAY_MESSAGE_LEN;
+
+/// What nostr-sdk's own transport sends, so onion relays see the same client as
+/// ClearNet relays do.
+const USER_AGENT: &str = "nostr-sdk/0.45.7";
 
 /// WebSocket limits for onion relays, sized like the SDK's relay message
 /// limit so an oversized message is refused while it is being read rather
@@ -293,12 +297,9 @@ impl WebSocketTransport for TorTransport {
                 .as_str()
                 .into_client_request()
                 .map_err(|_| transport_error("Invalid onion WebSocket request"))?;
-            request.headers_mut().insert(
-                "user-agent",
-                "nostr-sdk/0.45.4"
-                    .parse()
-                    .map_err(|_| transport_error("Invalid WebSocket user agent"))?,
-            );
+            request
+                .headers_mut()
+                .insert("user-agent", HeaderValue::from_static(USER_AGENT));
             let (socket, _) = client_async_tls_with_config(
                 request,
                 stream,
@@ -371,6 +372,13 @@ mod tests {
         let config = websocket_config();
         assert_eq!(config.max_message_size, Some(MAX_RELAY_MESSAGE_LEN));
         assert_eq!(config.max_frame_size, Some(MAX_RELAY_MESSAGE_LEN));
+    }
+
+    #[test]
+    fn user_agent_names_the_locked_sdk_version() {
+        let version = USER_AGENT.strip_prefix("nostr-sdk/").unwrap();
+        let locked = format!("name = \"nostr-sdk\"\nversion = \"{version}\"\n");
+        assert!(include_str!("../../Cargo.lock").contains(&locked));
     }
 
     #[derive(Debug)]
@@ -724,7 +732,7 @@ mod tests {
             let mut socket = tokio_tungstenite::accept_hdr_async(
                 server_io,
                 |request: &tungstenite::handshake::server::Request, response| {
-                    assert_eq!(request.headers()["user-agent"], "nostr-sdk/0.45.4");
+                    assert_eq!(request.headers()["user-agent"], USER_AGENT);
                     Ok(response)
                 },
             )

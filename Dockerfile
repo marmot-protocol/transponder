@@ -13,8 +13,6 @@ WORKDIR /app
 
 # Copy manifests
 COPY Cargo.toml Cargo.lock ./
-# Patched SDK; see vendor/nostr-sdk/TRANSPONDER-PATCH.md.
-COPY vendor/nostr-sdk ./vendor/nostr-sdk
 
 # Create a dummy main.rs to build dependencies
 RUN mkdir -p src && \
