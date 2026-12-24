@@ -18,11 +18,21 @@ pub const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 240;
 /// Default rate limit per hour.
 pub const DEFAULT_RATE_LIMIT_PER_HOUR: u32 = 5000;
 
-/// Default global pre-unwrap admission limit per minute.
-pub const DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_MINUTE: u32 = 600;
+/// Default global limit on gift-wrap unwraps plus token decrypts per minute.
+///
+/// Admits 800 one-recipient triggers or 48 full 32-recipient triggers a minute.
+pub const DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_MINUTE: u32 = 1_600;
 
-/// Default global pre-unwrap admission limit per hour.
-pub const DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_HOUR: u32 = 30_000;
+/// Default global limit on gift-wrap unwraps plus token decrypts per hour.
+pub const DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_HOUR: u32 = 100_000;
+
+// Admitted hits stay in the hourly window for an hour. If an hour at the minute
+// limit did not fit in it, a flood could fill it and pushes would stay blocked
+// long after the flood ended, instead of recovering within a minute.
+const _: () = assert!(
+    60 * DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_MINUTE <= DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_HOUR,
+    "the hourly global limit must cover an hour at the per-minute limit"
+);
 
 // === Event processing / replay protection ===
 

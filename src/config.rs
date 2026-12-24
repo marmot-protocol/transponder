@@ -223,13 +223,15 @@ pub struct ServerConfig {
     /// pubkey is public and gift wraps are sender-anonymous, so this global
     /// throttle sheds floods before spending asymmetric-crypto cycles. Each
     /// token decrypt also charges this shared budget.
-    /// Allowed: 1..=10,000. Default: 600 (10 per second).
+    /// Allowed: 1..=10,000. Default: 1,600 (about 27 per second).
     #[serde(default = "default_global_unwrap_rate_limit_per_minute")]
     pub global_unwrap_rate_limit_per_minute: u32,
 
     /// Global maximum gift-wrap unwraps plus token decrypts per hour.
     ///
-    /// Allowed: 1..=100,000. Default: 30,000.
+    /// Keep this at least 60 times the per-minute limit. Otherwise a flood can
+    /// exhaust it, and pushes stay blocked long after the flood ends.
+    /// Allowed: 1..=100,000. Default: 100,000.
     #[serde(default = "default_global_unwrap_rate_limit_per_hour")]
     pub global_unwrap_rate_limit_per_hour: u32,
 }
@@ -1527,8 +1529,8 @@ mod tests {
             device_token_rate_limit_per_minute: 240,
             device_token_rate_limit_per_hour: 5000,
             max_concurrent_event_processing: 64,
-            global_unwrap_rate_limit_per_minute: 600,
-            global_unwrap_rate_limit_per_hour: 30_000,
+            global_unwrap_rate_limit_per_minute: DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_MINUTE,
+            global_unwrap_rate_limit_per_hour: DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_HOUR,
         }
     }
 
@@ -2575,8 +2577,8 @@ mod tests {
         assert_eq!(default_rate_limit_per_minute(), 240);
         assert_eq!(default_rate_limit_per_hour(), 5000);
         assert_eq!(default_max_concurrent_event_processing(), 64);
-        assert_eq!(default_global_unwrap_rate_limit_per_minute(), 600);
-        assert_eq!(default_global_unwrap_rate_limit_per_hour(), 30_000);
+        assert_eq!(default_global_unwrap_rate_limit_per_minute(), 1_600);
+        assert_eq!(default_global_unwrap_rate_limit_per_hour(), 100_000);
     }
 
     #[test]
@@ -2709,8 +2711,8 @@ mod tests {
         assert_eq!(config.server.device_token_rate_limit_per_hour, 5000);
         assert_eq!(config.server.max_tokens_per_event, MAX_TOKENS_PER_EVENT);
         assert_eq!(config.server.max_concurrent_event_processing, 64);
-        assert_eq!(config.server.global_unwrap_rate_limit_per_minute, 600);
-        assert_eq!(config.server.global_unwrap_rate_limit_per_hour, 30_000);
+        assert_eq!(config.server.global_unwrap_rate_limit_per_minute, 1_600);
+        assert_eq!(config.server.global_unwrap_rate_limit_per_hour, 100_000);
     }
 
     #[test]

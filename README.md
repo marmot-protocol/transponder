@@ -114,8 +114,8 @@ shutdown_timeout_secs = 10
 
 # CPU-exhaustion DoS protection (admission control before gift-wrap unwrap)
 # max_concurrent_event_processing = 64            # Bounds in-flight unwrap (ECDH) work
-# global_unwrap_rate_limit_per_minute = 600       # Global pre-unwrap throttle (all senders)
-# global_unwrap_rate_limit_per_hour = 30000
+# global_unwrap_rate_limit_per_minute = 1600      # Global crypto throttle (all senders)
+# global_unwrap_rate_limit_per_hour = 100000      # Keep at least 60x the per-minute limit
 
 [relays]
 # ClearNet relays to subscribe to
@@ -226,13 +226,20 @@ Rate-count settings are validated before the limiters are constructed:
 | --- | ---: | ---: | ---: |
 | `encrypted_token_rate_limit_per_minute`, `device_token_rate_limit_per_minute` | 1 | 1,000 | 240 |
 | `encrypted_token_rate_limit_per_hour`, `device_token_rate_limit_per_hour` | 1 | 10,000 | 5,000 |
-| `global_unwrap_rate_limit_per_minute` | 1 | 10,000 | 600 |
-| `global_unwrap_rate_limit_per_hour` | 1 | 100,000 | 30,000 |
+| `global_unwrap_rate_limit_per_minute` | 1 | 10,000 | 1,600 |
+| `global_unwrap_rate_limit_per_hour` | 1 | 100,000 | 100,000 |
 
 The token ceilings allow roughly four times the default minute burst and twice
-its hourly volume. The larger global ceilings leave room for aggregate server
-traffic. TOML and environment overrides above these ceilings fail at startup
-with the offending field's name.
+its hourly volume. The larger global minute ceiling leaves room for bursts of
+aggregate server traffic; the global hourly default is already at its ceiling.
+TOML and environment overrides above these ceilings fail at startup with the
+offending field's name.
+
+Keep `global_unwrap_rate_limit_per_hour` at least 60 times
+`global_unwrap_rate_limit_per_minute`, as the defaults do. Hits stay in the
+hourly window for an hour, so with a higher minute limit a flood can fill that
+window, and pushes stay blocked long after the flood ends. At the hourly
+ceiling, that means a minute limit of at most 1,666.
 
 Rate-limit storage depends on admitted traffic. The global budget charges once
 before gift-wrap unwrap and once per token decrypt. If the decrypt charge is
@@ -253,7 +260,7 @@ For capacity planning with regular cleanup and promptly completed processing,
 token histories typically cover about one to two hours of global admissions
 per limiter. Using two hours for each token limiter plus the global deque gives
 an approximate working set of `5 × G` records, where
-`G = min(global_per_hour, 60 × global_per_minute)`: roughly 3.6 MB at defaults
+`G = min(global_per_hour, 60 × global_per_minute)`: roughly 11.5 MB at defaults
 or 12 MB at the global ceilings, at 24 bytes per `(Instant, u64)` record.
 This estimate excludes in-flight reservations and allocation overhead; it is
 not a hard byte limit. Cleanup runs every 60 seconds and scans at most 1,000
