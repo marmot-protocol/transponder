@@ -190,13 +190,6 @@ impl Client {
         self.pool().shutdown().await
     }
 
-    /// Subscribe to notifications without hiding broadcast lag errors.
-    ///
-    /// Downstream extension: callers can fail closed after losing EOSE or CLOSED.
-    pub fn notification_receiver(&self) -> tokio::sync::broadcast::Receiver<ClientNotification> {
-        self.pool().notifications()
-    }
-
     /// Get a new notification stream
     ///
     /// The stream terminates when the client shutdowns.

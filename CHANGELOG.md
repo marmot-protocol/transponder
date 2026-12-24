@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+### Fixed
+
+- Valid triggers are no longer lost when several relays carry them or when many arrive at once. The Nostr SDK remembered an event ID before Transponder knew whether that relay's subscription was live, so a relay that had not sent EOSE yet, for example just after a reconnect, could hide the copy a live relay delivered. The SDK also passed events on through a channel that dropped them when the event loop fell behind: in a test burst of 1,000 triggers from one relay, 26% were processed. Transponder now takes gift wraps from each relay connection itself, in the order the relay sent them. When it is busy it reads relays more slowly instead of dropping events; only a relay left unread for about a minute times out and reconnects ([#419](https://github.com/marmot-protocol/transponder/pull/419)).
+
+### Removed
+
+- Removed the `transponder_relay_notifications_lagged_total` and `transponder_relay_notifications_dropped_total` metrics. Relay events can no longer be dropped that way, so remove these two from dashboards and alerts ([#419](https://github.com/marmot-protocol/transponder/pull/419)).
+
 ### Changed
 
-- Raised the default global crypto budget from 600 to 1,600 operations a minute and from 30,000 to 100,000 an hour. Every sender shares it, and each trigger costs one operation plus one per recipient, so the old defaults allowed only 300 one-recipient triggers a minute, and 10 junk gift wraps a second could block every push. The hourly default now covers a full hour at the minute limit. Before, a long enough flood could also fill the hourly window and keep pushes blocked after it ended. Values you set yourself are kept. If you set only one of `server.global_unwrap_rate_limit_per_minute` and `server.global_unwrap_rate_limit_per_hour`, check the pair: the hourly limit should be at least 60 times the per-minute one ([#418](https://github.com/marmot-protocol/transponder/pull/418)).
+- Raised the default global crypto budget from 600 to 1,600 operations a minute and from 30,000 to 100,000 an hour. Every sender shares it, and each trigger costs one operation plus one per recipient and per `marmot-push-v1` padding chunk, so the old defaults allowed at most 300 one-recipient triggers a minute, and 10 junk gift wraps a second could block every push. The hourly default now covers a full hour at the minute limit. Before, a long enough flood could also fill the hourly window and keep pushes blocked after it ended. Values you set yourself are kept. If you set only one of `server.global_unwrap_rate_limit_per_minute` and `server.global_unwrap_rate_limit_per_hour`, check the pair: the hourly limit should be at least 60 times the per-minute one ([#418](https://github.com/marmot-protocol/transponder/pull/418)).
 
 ## 0.3.0 - 2026-12-13
 

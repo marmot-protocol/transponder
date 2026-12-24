@@ -44,7 +44,7 @@ The independent test-side encoder in `src/test_vectors.rs` constructs full Marmo
 - the fixed HKDF vector in `crypto::token::tests::marmot_push_v1_hkdf_conformance_vector`
 - positive and negative kind/tag/base64/token-size cases in `crypto::nip59::tests`
 - rewrapping and decoded-content-hash replay cases in `nostr::events::processor::tests`
-- live-only filter, EOSE admission, reconnect rotation, and mock-relay backlog cases in `nostr::client::tests` and `app::tests`
+- live-only filter, EOSE admission, reconnect rotation, and mock-relay backlog cases in `nostr::client::tests` and `nostr::intake::tests`
 - end-to-end application startup, dispatch, and shutdown cases in `app::tests`
 
 Run the release gate with:

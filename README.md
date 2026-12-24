@@ -502,7 +502,7 @@ or directly:
 cargo audit
 ```
 
-`just audit` applies the repository audit policy: each ignored advisory is documented in `scripts/cargo-audit.sh` with why it is not exploitable in either server build; most are in the optional Arti dependency tree and none of the ignored code runs in the default build. The default build does not enable Tor. Use `just audit-strict` for the raw unfiltered report. SDK 0.45.4 is vendored with one additive receiver API so dropped notification ranges remain visible and live subscriptions can recover after overflow; see `vendor/nostr-sdk/TRANSPONDER-PATCH.md`.
+`just audit` applies the repository audit policy: each ignored advisory is documented in `scripts/cargo-audit.sh` with why it is not exploitable in either server build; most are in the optional Arti dependency tree and none of the ignored code runs in the default build. The default build does not enable Tor. Use `just audit-strict` for the raw unfiltered report. SDK 0.45.4 is vendored with one small patch that keeps rejected relay messages out of its logs; see `vendor/nostr-sdk/TRANSPONDER-PATCH.md`.
 
 ## Health Checks
 
@@ -606,8 +606,6 @@ Under cache pressure, below-limit keys may be evicted to admit new keys. That re
 | `transponder_relays_connected` | Gauge | `type` | Currently connected relays |
 | `transponder_relay_live_subscriptions` | Gauge | - | Relays with a live gift-wrap subscription that can deliver triggers |
 | `transponder_relays_configured` | Gauge | `type` | Configured relays |
-| `transponder_relay_notifications_lagged_total` | Counter | - | Number of times the relay notification receiver reported lag |
-| `transponder_relay_notifications_dropped_total` | Counter | - | Total relay notifications dropped because the receiver lagged |
 | `transponder_relay_backlog_events_ignored_total` | Counter | - | Stored, pre-EOSE, or stale-subscription relay events ignored before processing |
 | `transponder_relay_subscription_lookback_seconds` | Gauge | - | Timestamp-filter lookback retained for the NIP-59 timestamp randomization window |
 

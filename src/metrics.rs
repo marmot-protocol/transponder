@@ -17,7 +17,7 @@ use prometheus::{
 };
 
 /// All metrics for the Transponder server.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Metrics {
     /// When false, recording methods are no-ops.
     enabled: bool,
@@ -165,12 +165,6 @@ pub struct Metrics {
 
     /// Total number of configured relays.
     pub relays_configured: IntGaugeVec,
-
-    /// Total number of lagged relay notification events encountered.
-    pub relay_notifications_lagged_total: IntCounter,
-
-    /// Total number of relay notifications dropped because the receiver lagged.
-    pub relay_notifications_dropped_total: IntCounter,
 
     /// Total stored or stale relay events ignored before live admission.
     pub relay_backlog_events_ignored_total: IntCounter,
@@ -626,18 +620,6 @@ impl Metrics {
         )?;
         registry.register(Box::new(relays_configured.clone()))?;
 
-        let relay_notifications_lagged_total = IntCounter::with_opts(Opts::new(
-            "transponder_relay_notifications_lagged_total",
-            "Total number of lagged relay notification events encountered",
-        ))?;
-        registry.register(Box::new(relay_notifications_lagged_total.clone()))?;
-
-        let relay_notifications_dropped_total = IntCounter::with_opts(Opts::new(
-            "transponder_relay_notifications_dropped_total",
-            "Total number of relay notifications dropped because the receiver lagged",
-        ))?;
-        registry.register(Box::new(relay_notifications_dropped_total.clone()))?;
-
         let relay_backlog_events_ignored_total = IntCounter::with_opts(Opts::new(
             "transponder_relay_backlog_events_ignored_total",
             "Total number of stored or stale relay events ignored before live admission",
@@ -718,8 +700,6 @@ impl Metrics {
             relays_connected,
             relay_live_subscriptions,
             relays_configured,
-            relay_notifications_lagged_total,
-            relay_notifications_dropped_total,
             relay_backlog_events_ignored_total,
             relay_subscription_lookback_seconds,
             inbox_relay_publish_failed_total,
@@ -1197,22 +1177,6 @@ impl Metrics {
         self.relay_live_subscriptions.set(count as i64);
     }
 
-    /// Record a lagged relay notification event.
-    pub fn record_relay_notifications_lagged(&self) {
-        if !self.enabled {
-            return;
-        }
-        self.relay_notifications_lagged_total.inc();
-    }
-
-    /// Record relay notifications dropped due to receiver lag.
-    pub fn record_relay_notifications_dropped(&self, count: u64) {
-        if !self.enabled {
-            return;
-        }
-        self.relay_notifications_dropped_total.inc_by(count);
-    }
-
     /// Record a stored or stale relay event ignored before live admission.
     pub fn record_relay_backlog_event_ignored(&self) {
         if !self.enabled {
@@ -1558,8 +1522,6 @@ mod tests {
         metrics.set_relay_counts(3, 2);
         metrics.set_relays_connected("clearnet", 2);
         metrics.set_relays_connected("onion", 1);
-        metrics.record_relay_notifications_lagged();
-        metrics.record_relay_notifications_dropped(4);
         metrics.record_relay_backlog_event_ignored();
         metrics.set_relay_subscription_lookback(172_800);
         metrics.record_inbox_relay_publish_failed();
@@ -1595,22 +1557,6 @@ mod tests {
                 &[("type", "onion")]
             ),
             1.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_relay_notifications_lagged_total",
-                &[]
-            ),
-            1.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_relay_notifications_dropped_total",
-                &[]
-            ),
-            4.0
         );
         assert_eq!(
             counter_value(

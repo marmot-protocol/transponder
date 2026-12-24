@@ -90,6 +90,7 @@ src/
 ├── nostr/
 │   ├── mod.rs        # Module exports
 │   ├── client.rs     # Relay connections (ClearNet + Tor via nostr-sdk)
+│   ├── intake.rs     # Takes new gift wraps from relay messages, before nostr-sdk
 │   └── events.rs     # Notification-trigger processing, replay protection, and admission
 ├── push/
 │   ├── mod.rs        # Module exports
@@ -117,6 +118,11 @@ src/
 - `server_key_id = SHA-256("marmot-push-server-key-v2" || 0x647a || server_kem_pk)[..8]`; `info = "marmot-push-token-v2" || 0x647a || server_nostr_pubkey[32] || server_key_id[8]`
 - `PushV2Keyring` holds the active keypair first, then grace-retained keypairs; `select` rejects a foreign `kem_id` or unknown `server_key_id` before any HPKE work
 - Private keys are 32-byte X-Wing seeds; the public key is regenerated from the seed at startup
+
+### Relay Intake (nostr/intake.rs)
+- Wraps the WebSocket transport and handles every message in its relay's own read loop, in the order sent, so EOSE separates stored events from new ones
+- Takes gift wraps before nostr-sdk sees them: live-subscription check, dedup by event ID across relays, signature and expiry checks, then a bounded queue that slows relays down instead of dropping events
+- Passes every other readable message on to nostr-sdk (NIP-42, publish results, kind 10050 fetches)
 
 ### Event Processing (nostr/events.rs)
 - Replay protection retains `(v, SHA-256(decoded kind 446 content))` keys in memory for minutes; it never keys on outer gift-wrap IDs or persists trigger state

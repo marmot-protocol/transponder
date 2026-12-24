@@ -1,6 +1,5 @@
 //! Server startup, event loop, and operational wiring.
 
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -9,8 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use nostr_sdk::prelude::*;
-use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{EnvFilter, Layer, fmt, prelude::*};
@@ -19,31 +17,11 @@ use zeroize::Zeroizing;
 use crate::config::AppConfig;
 use crate::crypto::{Nip59Handler, PushV2Keyring, ServerKemKeypair, TokenDecryptor};
 use crate::metrics::Metrics;
-use crate::nostr::client::{LiveGiftWrapSubscriptions, RelayClient};
+use crate::nostr::client::RelayClient;
 use crate::nostr::events::EventProcessor;
 use crate::push::{ApnsClient, FcmClient, PushDispatcher};
 use crate::server::HealthServer;
 use crate::shutdown::{ShutdownHandler, ShutdownTrigger};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NotificationReceiveAction {
-    Continue,
-    Shutdown,
-}
-
-fn classify_notification_receive_error(error: &RecvError) -> NotificationReceiveAction {
-    match error {
-        RecvError::Lagged(_) => NotificationReceiveAction::Continue,
-        RecvError::Closed => NotificationReceiveAction::Shutdown,
-    }
-}
-
-fn record_notification_receive_metrics(metrics: &Metrics, error: &RecvError) {
-    if let RecvError::Lagged(skipped) = error {
-        metrics.record_relay_notifications_lagged();
-        metrics.record_relay_notifications_dropped(*skipped);
-    }
-}
 
 #[cfg(feature = "tor")]
 const TOR_FEATURE_ENABLED: bool = true;
@@ -59,81 +37,11 @@ const TOR_FEATURE_ENABLED: bool = false;
 /// interval behind real connection changes for typical orchestrator probe
 /// periods (10s+) while enumerating the relay pool rarely.
 const RELAY_STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-/// Grace period before rebuilding a live gift-wrap subscription that a relay
-/// closed. For `auth-required` this lets the client's NIP-42 response land
-/// first; for `rate-limited` and similar reasons it avoids hammering the relay.
-/// A rebuild that is closed again is retried after a doubled delay, up to
-/// [`CLOSED_RESUBSCRIBE_MAX_DELAY`].
-const CLOSED_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(2);
-/// Upper bound on the retry delay for a relay that keeps closing the live
-/// subscription, e.g. because NIP-42 never succeeds or reads stay restricted.
-const CLOSED_RESUBSCRIBE_MAX_DELAY: Duration = Duration::from_secs(60);
 
 /// First retry delay after a kind 10050 inbox relay list reached no relay.
 const INBOX_RELAY_PUBLISH_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Upper bound on the kind 10050 publication retry delay.
 const INBOX_RELAY_PUBLISH_RETRY_MAX_DELAY: Duration = Duration::from_secs(30 * 60);
-
-/// Consecutive closes from one relay and the subscription whose delayed retry
-/// is pending.
-struct ClosedRetry {
-    attempts: u32,
-    subscription_id: SubscriptionId,
-}
-
-/// Record a close of a relay's current live subscription and return its
-/// 1-based attempt number, or `None` when a retry for this exact
-/// subscription is already pending.
-///
-/// Relays may repeat CLOSED for one REQ, and the pool forwards every copy.
-/// Only distinct rejected subscriptions advance the backoff or schedule a
-/// retry, so duplicates cannot pile up sleeping tasks.
-fn record_subscription_close(
-    retries: &mut BTreeMap<RelayUrl, ClosedRetry>,
-    relay_url: &RelayUrl,
-    subscription_id: &SubscriptionId,
-) -> Option<u32> {
-    match retries.get_mut(relay_url) {
-        Some(retry) if retry.subscription_id == *subscription_id => None,
-        Some(retry) => {
-            retry.attempts = retry.attempts.saturating_add(1);
-            retry.subscription_id = subscription_id.clone();
-            Some(retry.attempts)
-        }
-        None => {
-            retries.insert(
-                relay_url.clone(),
-                ClosedRetry {
-                    attempts: 1,
-                    subscription_id: subscription_id.clone(),
-                },
-            );
-            Some(1)
-        }
-    }
-}
-
-/// Delay before re-subscribing after the `attempt`-th consecutive close from
-/// one relay (1-based).
-fn closed_resubscribe_delay(attempt: u32) -> Duration {
-    CLOSED_RESUBSCRIBE_DELAY
-        .saturating_mul(2u32.saturating_pow(attempt.saturating_sub(1)))
-        .min(CLOSED_RESUBSCRIBE_MAX_DELAY)
-}
-
-/// The NIP-01 machine-readable prefix of a relay's CLOSED message (e.g.
-/// `rate-limited`), for logs. The relay's free-form text is not logged.
-fn closed_reason_prefix(message: &str) -> &str {
-    let prefix = message.split(':').next().unwrap_or_default().trim();
-    if !prefix.is_empty()
-        && prefix.len() <= 32
-        && prefix.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
-    {
-        prefix
-    } else {
-        "unknown"
-    }
-}
 
 fn validate_startup_config(
     server_private_key: &str,
@@ -233,8 +141,8 @@ async fn acquire_event_processing_permit_or_shutdown(
 enum EventLoopExit {
     /// The loop observed the shutdown signal; expected during teardown.
     ShutdownRequested,
-    /// The relay notification channel closed while the process was supposed
-    /// to keep running; unexpected, must tear the process down.
+    /// The relay event queue closed while the process was supposed to keep
+    /// running; unexpected, must tear the process down.
     ChannelClosed,
 }
 
@@ -248,7 +156,7 @@ fn event_loop_exit_to_supervision_result(
 ) -> std::result::Result<(), &'static str> {
     match exit {
         EventLoopExit::ShutdownRequested => Ok(()),
-        EventLoopExit::ChannelClosed => Err("relay notification channel closed"),
+        EventLoopExit::ChannelClosed => Err("relay event queue closed"),
     }
 }
 
@@ -290,184 +198,74 @@ async fn supervise_critical_task_handle<E: std::fmt::Display>(
     }
 }
 
-/// Drain relay notifications and process events with bounded concurrency.
+/// Process queued relay events with bounded concurrency.
 ///
-/// Each admitted event is processed in its own task spawned onto `event_tasks`,
-/// gated by a semaphore. The receive loop drains the broadcast channel quickly
-/// so it does not fall behind and trigger `Lagged` overflow, while the
-/// semaphore caps total in-flight gift-wrap unwrap (ECDH) work so a flood
-/// cannot spawn unbounded crypto tasks. An owned permit is acquired BEFORE
-/// spawning and dropped when the spawned task finishes; when the budget is
-/// exhausted the loop awaits a free permit (applying back-pressure) while
-/// still remaining responsive to shutdown signals.
+/// Each event is processed in its own task spawned onto `event_tasks`, gated
+/// by a semaphore that caps total in-flight gift-wrap unwrap (ECDH) work, so a
+/// flood cannot spawn unbounded crypto tasks. An owned permit is acquired
+/// BEFORE spawning and dropped when the spawned task finishes; when the budget
+/// is exhausted the loop awaits a free permit, the queue fills, and relays are
+/// read more slowly. The loop stays responsive to shutdown signals throughout.
 ///
 /// Spawning through the [`TaskTracker`] keeps in-flight unwrap work joinable:
 /// [`staged_teardown`] waits for these tasks before draining the push
 /// dispatcher, so notifications mid-unwrap at shutdown are delivered instead
 /// of aborted (#84, #173).
 async fn run_event_loop(
-    mut notifications: broadcast::Receiver<ClientNotification>,
+    mut events: mpsc::Receiver<Event>,
     mut shutdown: watch::Receiver<bool>,
     event_semaphore: Arc<Semaphore>,
     processor: Arc<EventProcessor>,
     event_tasks: TaskTracker,
-    gift_wrap_subscriptions: LiveGiftWrapSubscriptions,
     metrics: Metrics,
 ) -> EventLoopExit {
-    // Consecutive closes of the current subscription per relay, cleared once
-    // the relay delivers EOSE. Keyed only by relays with a current live subscription.
-    let mut closed_retries: BTreeMap<RelayUrl, ClosedRetry> = BTreeMap::new();
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             _ = shutdown.changed() => {
                 info!("Event processor shutting down");
                 return EventLoopExit::ShutdownRequested;
             }
-            result = notifications.recv() => {
-                match result {
-                    Ok(notification) => {
-                        let event = match notification {
-                            ClientNotification::Message { relay_url, message } => match *message {
-                                RelayMessage::EndOfStoredEvents(subscription_id) => {
-                                    if gift_wrap_subscriptions
-                                        .mark_eose(&relay_url, subscription_id.as_ref())
-                                        .await
-                                    {
-                                        closed_retries.remove(&relay_url);
-                                    }
-                                    continue;
-                                }
-                                // A relay can CLOSE the raw live REQ while the socket stays
-                                // connected: "auth-required" before the client has answered
-                                // NIP-42 (e.g. wok with restricted_read_kinds), or
-                                // "rate-limited", "error", and so on. The pool only re-sends
-                                // subscriptions it tracks, so without this the server never
-                                // receives another trigger on that relay. Only the closing
-                                // relay is rebuilt; other relays stay live.
-                                RelayMessage::Closed { subscription_id, message } => {
-                                    if !gift_wrap_subscriptions
-                                        .is_current(&relay_url, subscription_id.as_ref())
-                                        .await
-                                    {
-                                        continue;
-                                    }
-                                    if let Some(attempt) = record_subscription_close(
-                                        &mut closed_retries,
-                                        &relay_url,
-                                        subscription_id.as_ref(),
-                                    ) {
-                                        let delay = closed_resubscribe_delay(attempt);
-                                        let reason = closed_reason_prefix(&message);
-                                        if attempt == 1 {
-                                            warn!(
-                                                relay = %relay_url,
-                                                reason,
-                                                "Live gift-wrap subscription closed by relay; re-subscribing"
-                                            );
-                                        } else {
-                                            debug!(
-                                                relay = %relay_url,
-                                                reason,
-                                                attempt,
-                                                delay_secs = delay.as_secs(),
-                                                "Live gift-wrap subscription closed by relay again; retrying"
-                                            );
-                                        }
-                                        let subscriptions = gift_wrap_subscriptions.clone();
-                                        let subscription_id = subscription_id.into_owned();
-                                        tokio::spawn(async move {
-                                            tokio::time::sleep(delay).await;
-                                            // Re-checks ownership now: a subscription that
-                                            // replaced this one during the delay is kept.
-                                            subscriptions
-                                                .resubscribe_relay(&relay_url, &subscription_id)
-                                                .await;
-                                        });
-                                    }
-                                    continue;
-                                }
-                                _ => continue,
-                            },
-                            ClientNotification::Event {
-                                relay_url,
-                                subscription_id,
-                                event,
-                            } => {
-                                if !gift_wrap_subscriptions
-                                    .is_live(&relay_url, &subscription_id)
-                                    .await
-                                {
-                                    metrics.record_relay_backlog_event_ignored();
-                                    continue;
-                                }
-                                event
-                            }
-                            _ => continue,
-                        };
+            event = events.recv() => match event {
+                Some(event) => event,
+                None => return EventLoopExit::ChannelClosed,
+            },
+        };
 
-                        // Acquire a permit before spawning so total in-flight
-                        // unwrap work stays bounded. `None` means shutdown won
-                        // while waiting (or the semaphore closed, which never
-                        // happens here), so intentionally drop this event.
-                        let Some(permit) = acquire_event_processing_permit_or_shutdown(
-                            Arc::clone(&event_semaphore),
-                            &mut shutdown,
-                        )
-                        .await
-                        else {
-                            return EventLoopExit::ShutdownRequested;
-                        };
+        // Acquire a permit before spawning so total in-flight unwrap work stays
+        // bounded. `None` means shutdown won while waiting (or the semaphore
+        // closed, which never happens here), so intentionally drop this event.
+        let Some(permit) = acquire_event_processing_permit_or_shutdown(
+            Arc::clone(&event_semaphore),
+            &mut shutdown,
+        )
+        .await
+        else {
+            return EventLoopExit::ShutdownRequested;
+        };
 
-                        let processor = processor.clone();
-                        let task_metrics = metrics.clone();
-                        event_tasks.spawn(async move {
-                            // Observe panics through the JoinError while keeping
-                            // one malformed event isolated from the receive loop.
-                            let result = tokio::spawn(async move {
-                                // Hold the permit for the lifetime of processing.
-                                let _permit = permit;
-                                processor.process(&event).await
-                            })
-                            .await;
-                            match result {
-                                Ok(Ok(_)) => {}
-                                Ok(Err(e)) => debug!(error = %e, "Event processing error"),
-                                Err(error) if error.is_panic() => {
-                                    task_metrics.record_event_processing_panic();
-                                    error!("Event processing task panicked");
-                                }
-                                Err(error) => {
-                                    debug!(error = %error, "Event processing task cancelled");
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        record_notification_receive_metrics(&metrics, &e);
-
-                        match classify_notification_receive_error(&e) {
-                            NotificationReceiveAction::Continue => {
-                                // The dropped range may contain an EOSE. Clear
-                                // every current ID immediately and ask the
-                                // relay monitor to install fresh subscriptions
-                                // on relays that are still connected.
-                                gift_wrap_subscriptions
-                                    .recover_after_notification_lag()
-                                    .await;
-                                warn!(
-                                    error = %e,
-                                    "Lagged relay notifications; rebuilding live subscriptions"
-                                );
-                            }
-                            NotificationReceiveAction::Shutdown => {
-                                error!(error = %e, "Notification channel closed");
-                                return EventLoopExit::ChannelClosed;
-                            }
-                        }
-                    }
+        let processor = processor.clone();
+        let task_metrics = metrics.clone();
+        event_tasks.spawn(async move {
+            // Observe panics through the JoinError while keeping one malformed
+            // event isolated from the receive loop.
+            let result = tokio::spawn(async move {
+                // Hold the permit for the lifetime of processing.
+                let _permit = permit;
+                processor.process(&event).await
+            })
+            .await;
+            match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => debug!(error = %e, "Event processing error"),
+                Err(error) if error.is_panic() => {
+                    task_metrics.record_event_processing_panic();
+                    error!("Event processing task panicked");
+                }
+                Err(error) => {
+                    debug!(error = %error, "Event processing task cancelled");
                 }
             }
-        }
+        });
     }
 }
 
@@ -582,8 +380,7 @@ async fn publish_inbox_relays_with_retry(
 /// 3. Drain the push dispatcher. `wait_for_completion` rejects new dispatches
 ///    from its first instant, so it must run only after every producer above
 ///    is quiesced.
-/// 4. Disconnect relays. This closes the notification broadcast channel, which
-///    is only safe (no spurious `Closed` error) once the event loop is gone.
+/// 4. Disconnect relays. Nothing has read their events since step 1.
 /// 5. Join the remaining supervised tasks (health server, cleanup, relay
 ///    status refresher).
 ///
@@ -729,8 +526,7 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
 
     // Create the event processor with configured replay protection and rate
     // limiting. Constructed before any relay network work so the event
-    // consumer can start polling the moment the notification receiver exists
-    // (see below).
+    // consumer can start before the first subscription (see below).
     let rate_limit_config =
         crate::nostr::events::TokenRateLimitConfig::from_server_config(&config.server);
     let replay_config =
@@ -749,16 +545,15 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
     );
 
     // Initialize relay client
-    let relay_client = Arc::new(
-        RelayClient::with_metrics_and_shutdown_trigger(
-            keys.clone(),
-            config.relays.clone(),
-            metrics.clone(),
-            shutdown.trigger_handle(),
-        )
-        .await
-        .context("Failed to create relay client")?,
-    );
+    let (relay_client, events) = RelayClient::with_metrics_and_shutdown_trigger(
+        keys.clone(),
+        config.relays.clone(),
+        metrics.clone(),
+        shutdown.trigger_handle(),
+    )
+    .await
+    .context("Failed to create relay client")?;
+    let relay_client = Arc::new(relay_client);
 
     // Bind the health server before any relay work so a bind failure — almost
     // always a permanent misconfiguration — fails startup fast instead of
@@ -817,22 +612,12 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         }
     }
 
-    // Obtain the broadcast receiver BEFORE issuing the subscription REQ.
+    // Spawn the event consumer before `subscribe()` so the first live event is
+    // processed at once.
     //
-    // `notifications()` returns a fresh `tokio::sync::broadcast::Receiver`,
-    // which only observes messages broadcast after it is created. The live-only
-    // subscription remains pending until this receiver observes the matching
-    // EOSE, so it must exist before the raw REQ is issued.
-    let notifications = relay_client.notifications();
-    let gift_wrap_subscriptions = relay_client.gift_wrap_subscriptions();
-
-    // Spawn the event consumer before `subscribe()` so it can establish the
-    // per-relay EOSE boundary. Stored events (including any sent by a relay
-    // despite `limit = 0`) and events from stale subscription IDs are ignored.
-    //
-    // The loop runs under supervision: an unexpected exit (notification
-    // channel closed) triggers global shutdown instead of leaving a zombie
-    // process that reports healthy while processing nothing.
+    // The loop runs under supervision: an unexpected exit (event queue closed)
+    // triggers global shutdown instead of leaving a zombie process that reports
+    // healthy while processing nothing.
     let event_semaphore = Arc::new(Semaphore::new(
         config.server.max_concurrent_event_processing,
     ));
@@ -845,12 +630,11 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         let event_metrics = metrics.clone();
         tokio::spawn(async move {
             let exit = run_event_loop(
-                notifications,
+                events,
                 event_shutdown,
                 event_semaphore,
                 processor,
                 event_tasks,
-                gift_wrap_subscriptions,
                 event_metrics,
             )
             .await;
@@ -954,7 +738,7 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
     info!("Transponder running");
 
     // Wait for a shutdown signal or an internal trigger from a supervised
-    // task (health-server failure, notification channel close).
+    // task (health-server failure, event queue close).
     let shutdown_reason = shutdown.wait_for_signal_or_trigger().await;
 
     info!("Initiating graceful shutdown");
@@ -1649,40 +1433,6 @@ mod tests {
         assert!(error.to_string().contains("critical task failure"));
     }
 
-    #[test]
-    fn notification_receive_lag_is_recoverable() {
-        let action = classify_notification_receive_error(&RecvError::Lagged(3));
-
-        assert_eq!(action, NotificationReceiveAction::Continue);
-    }
-
-    #[test]
-    fn notification_receive_close_is_terminal() {
-        let action = classify_notification_receive_error(&RecvError::Closed);
-
-        assert_eq!(action, NotificationReceiveAction::Shutdown);
-    }
-
-    #[test]
-    fn notification_receive_lag_records_metrics() {
-        let metrics = Metrics::new().unwrap();
-
-        record_notification_receive_metrics(&metrics, &RecvError::Lagged(3));
-
-        assert_eq!(metrics.relay_notifications_lagged_total.get(), 1);
-        assert_eq!(metrics.relay_notifications_dropped_total.get(), 3);
-    }
-
-    #[test]
-    fn notification_receive_close_does_not_record_metrics() {
-        let metrics = Metrics::new().unwrap();
-
-        record_notification_receive_metrics(&metrics, &RecvError::Closed);
-
-        assert_eq!(metrics.relay_notifications_lagged_total.get(), 0);
-        assert_eq!(metrics.relay_notifications_dropped_total.get(), 0);
-    }
-
     fn test_event_processor() -> Arc<EventProcessor> {
         test_event_processor_with_keys().0
     }
@@ -1703,45 +1453,13 @@ mod tests {
         )
     }
 
-    async fn test_event_notification(server_keys: &Keys) -> ClientNotification {
-        test_event_notification_with_subscription(server_keys, test_subscription_id()).await
-    }
-
-    async fn test_event_notification_with_subscription(
-        server_keys: &Keys,
-        subscription_id: SubscriptionId,
-    ) -> ClientNotification {
-        let sender_keys = Keys::generate();
-        let event = crate::test_vectors::scenarios::single_apns_notification(
+    async fn test_event(server_keys: &Keys) -> Event {
+        crate::test_vectors::scenarios::single_apns_notification(
             server_keys,
-            &sender_keys,
+            &Keys::generate(),
             "deadbeef12345678deadbeef12345678deadbeef12345678deadbeef12345678",
         )
-        .await;
-        ClientNotification::Event {
-            relay_url: test_relay_url(),
-            subscription_id,
-            event: Box::new(event),
-        }
-    }
-
-    fn test_relay_url() -> RelayUrl {
-        RelayUrl::parse("ws://127.0.0.1:7777").unwrap()
-    }
-
-    fn test_subscription_id() -> SubscriptionId {
-        SubscriptionId::new("test-sub")
-    }
-
-    async fn test_live_subscriptions() -> LiveGiftWrapSubscriptions {
-        let subscriptions = LiveGiftWrapSubscriptions::default();
-        let relay_url = test_relay_url();
-        let subscription_id = test_subscription_id();
-        subscriptions
-            .replace_pending(relay_url.clone(), subscription_id.clone())
-            .await;
-        assert!(subscriptions.mark_eose(&relay_url, &subscription_id).await);
-        subscriptions
+        .await
     }
 
     fn test_relay_client_config() -> crate::config::RelayConfig {
@@ -1778,7 +1496,7 @@ mod tests {
         let error = event_loop_exit_to_supervision_result(EventLoopExit::ChannelClosed)
             .expect_err("channel close must be supervised as a failure");
 
-        assert!(error.contains("notification channel closed"));
+        assert!(error.contains("event queue closed"));
     }
 
     #[test]
@@ -1818,19 +1536,18 @@ mod tests {
 
     #[tokio::test]
     async fn run_event_loop_exits_when_shutdown_signal_fires() {
-        let (_notification_tx, notifications) = broadcast::channel::<ClientNotification>(4);
+        let (_event_tx, events) = mpsc::channel(4);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         shutdown_tx.send(true).unwrap();
 
         let exit = tokio::time::timeout(
             Duration::from_secs(1),
             run_event_loop(
-                notifications,
+                events,
                 shutdown_rx,
                 Arc::new(Semaphore::new(1)),
                 test_event_processor(),
                 TaskTracker::new(),
-                LiveGiftWrapSubscriptions::default(),
                 Metrics::disabled(),
             ),
         )
@@ -1842,19 +1559,18 @@ mod tests {
 
     #[tokio::test]
     async fn run_event_loop_reports_channel_close_as_unexpected_exit() {
-        let (notification_tx, notifications) = broadcast::channel::<ClientNotification>(4);
-        drop(notification_tx);
+        let (event_tx, events) = mpsc::channel(4);
+        drop(event_tx);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let exit = tokio::time::timeout(
             Duration::from_secs(1),
             run_event_loop(
-                notifications,
+                events,
                 shutdown_rx,
                 Arc::new(Semaphore::new(1)),
                 test_event_processor(),
                 TaskTracker::new(),
-                LiveGiftWrapSubscriptions::default(),
                 Metrics::disabled(),
             ),
         )
@@ -1866,26 +1582,22 @@ mod tests {
 
     #[tokio::test]
     async fn run_event_loop_processes_events_through_the_task_tracker() {
-        let (notification_tx, notifications) = broadcast::channel(16);
+        let (event_tx, events) = mpsc::channel(16);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let semaphore = Arc::new(Semaphore::new(2));
         let (processor, server_keys) = test_event_processor_with_keys();
         let event_tasks = TaskTracker::new();
-        let subscriptions = test_live_subscriptions().await;
 
         let loop_handle = tokio::spawn(run_event_loop(
-            notifications,
+            events,
             shutdown_rx,
             Arc::clone(&semaphore),
             Arc::clone(&processor),
             event_tasks.clone(),
-            subscriptions,
             Metrics::disabled(),
         ));
 
-        notification_tx
-            .send(test_event_notification(&server_keys).await)
-            .unwrap();
+        event_tx.send(test_event(&server_keys).await).await.unwrap();
 
         assert!(
             wait_for_cache_len(&processor, 1).await,
@@ -1906,305 +1618,6 @@ mod tests {
             .await
             .expect("tracked processing tasks must drain");
         assert_eq!(semaphore.available_permits(), 2);
-    }
-
-    fn closed_notification(id: SubscriptionId, message: &str) -> ClientNotification {
-        closed_notification_from(test_relay_url(), id, message)
-    }
-
-    fn closed_notification_from(
-        relay_url: RelayUrl,
-        id: SubscriptionId,
-        message: &str,
-    ) -> ClientNotification {
-        ClientNotification::Message {
-            relay_url,
-            message: Box::new(RelayMessage::Closed {
-                subscription_id: std::borrow::Cow::Owned(id),
-                message: std::borrow::Cow::Owned(message.to_string()),
-            }),
-        }
-    }
-
-    fn eose_notification(relay_url: RelayUrl, id: SubscriptionId) -> ClientNotification {
-        ClientNotification::Message {
-            relay_url,
-            message: Box::new(RelayMessage::EndOfStoredEvents(std::borrow::Cow::Owned(id))),
-        }
-    }
-
-    fn spawn_test_event_loop(
-        notifications: broadcast::Receiver<ClientNotification>,
-        shutdown_rx: watch::Receiver<bool>,
-        subscriptions: &LiveGiftWrapSubscriptions,
-    ) -> tokio::task::JoinHandle<EventLoopExit> {
-        tokio::spawn(run_event_loop(
-            notifications,
-            shutdown_rx,
-            Arc::new(Semaphore::new(1)),
-            test_event_processor(),
-            TaskTracker::new(),
-            subscriptions.clone(),
-            Metrics::disabled(),
-        ))
-    }
-
-    async fn shut_down_test_event_loop(
-        shutdown_tx: watch::Sender<bool>,
-        loop_handle: tokio::task::JoinHandle<EventLoopExit>,
-    ) {
-        shutdown_tx.send(true).unwrap();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), loop_handle)
-                .await
-                .expect("loop must exit on shutdown")
-                .expect("loop task must not panic"),
-            EventLoopExit::ShutdownRequested
-        );
-    }
-
-    #[test]
-    fn closed_resubscribe_delay_doubles_up_to_cap() {
-        assert_eq!(closed_resubscribe_delay(1), Duration::from_secs(2));
-        assert_eq!(closed_resubscribe_delay(2), Duration::from_secs(4));
-        assert_eq!(closed_resubscribe_delay(5), Duration::from_secs(32));
-        assert_eq!(closed_resubscribe_delay(6), CLOSED_RESUBSCRIBE_MAX_DELAY);
-        assert_eq!(
-            closed_resubscribe_delay(u32::MAX),
-            CLOSED_RESUBSCRIBE_MAX_DELAY
-        );
-    }
-
-    #[test]
-    fn record_subscription_close_counts_distinct_subscriptions_only() {
-        let mut retries = BTreeMap::new();
-        let relay_url = test_relay_url();
-        let first = SubscriptionId::new("first");
-        let second = SubscriptionId::new("second");
-
-        assert_eq!(
-            record_subscription_close(&mut retries, &relay_url, &first),
-            Some(1)
-        );
-        assert_eq!(
-            record_subscription_close(&mut retries, &relay_url, &first),
-            None,
-            "a duplicate close must not schedule another retry"
-        );
-        assert_eq!(
-            record_subscription_close(&mut retries, &relay_url, &second),
-            Some(2)
-        );
-        assert_eq!(
-            record_subscription_close(&mut retries, &relay_url, &second),
-            None
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn run_event_loop_coalesces_duplicate_auth_required_closes() {
-        // The pool forwards every CLOSED copy. Duplicates for one REQ must not
-        // stack retries or inflate the backoff for the next real rejection.
-        let (notification_tx, notifications) = broadcast::channel(16);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let subscriptions = LiveGiftWrapSubscriptions::default();
-        let first = SubscriptionId::new("first");
-        subscriptions
-            .replace_pending(test_relay_url(), first.clone())
-            .await;
-        let loop_handle = spawn_test_event_loop(notifications, shutdown_rx, &subscriptions);
-
-        for _ in 0..6 {
-            notification_tx
-                .send(closed_notification(first.clone(), "auth-required: no"))
-                .unwrap();
-        }
-        tokio::time::timeout(
-            CLOSED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
-            subscriptions.wait_for_rebuild_request(),
-        )
-        .await
-        .expect("the first close schedules a retry");
-
-        let second = SubscriptionId::new("second");
-        subscriptions
-            .replace_pending(test_relay_url(), second.clone())
-            .await;
-        notification_tx
-            .send(closed_notification(second, "auth-required: no"))
-            .unwrap();
-        tokio::time::timeout(
-            closed_resubscribe_delay(2) + Duration::from_millis(100),
-            subscriptions.wait_for_rebuild_request(),
-        )
-        .await
-        .expect("duplicates must not push the next retry past the second-attempt delay");
-
-        shut_down_test_event_loop(shutdown_tx, loop_handle).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn run_event_loop_rebuilds_only_the_relay_closed_with_auth_required() {
-        // A relay that gates kind 1059 behind NIP-42 closes the raw live REQ before
-        // the client has authenticated; nostr-sdk does not re-send raw REQs, so the
-        // loop must request a rebuild or the server never receives a trigger. The
-        // rebuild must not touch other relays: re-subscribing them would drop live
-        // triggers that `limit(0)` never fetches again.
-        let (notification_tx, notifications) = broadcast::channel(4);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let subscriptions = test_live_subscriptions().await;
-        let other_relay = RelayUrl::parse("ws://127.0.0.1:7778").unwrap();
-        let other_id = SubscriptionId::new("other-relay-sub");
-        subscriptions
-            .replace_pending(other_relay.clone(), other_id.clone())
-            .await;
-        assert!(subscriptions.mark_eose(&other_relay, &other_id).await);
-
-        let loop_handle = spawn_test_event_loop(notifications, shutdown_rx, &subscriptions);
-
-        notification_tx
-            .send(closed_notification(
-                test_subscription_id(),
-                "auth-required: requested filter requires authentication",
-            ))
-            .unwrap();
-        tokio::time::timeout(
-            CLOSED_RESUBSCRIBE_DELAY + Duration::from_secs(1),
-            subscriptions.wait_for_rebuild_request(),
-        )
-        .await
-        .expect("an auth-required close of the live subscription must request a rebuild");
-
-        assert!(
-            !subscriptions
-                .is_live(&test_relay_url(), &test_subscription_id())
-                .await,
-            "the closed subscription must be invalidated"
-        );
-        assert!(
-            subscriptions.is_live(&other_relay, &other_id).await,
-            "other relays must keep their live subscription"
-        );
-
-        shut_down_test_event_loop(shutdown_tx, loop_handle).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn run_event_loop_keeps_subscription_that_replaced_closed_one_during_delay() {
-        let (notification_tx, notifications) = broadcast::channel(4);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let subscriptions = LiveGiftWrapSubscriptions::default();
-        subscriptions
-            .replace_pending(test_relay_url(), test_subscription_id())
-            .await;
-
-        let loop_handle = spawn_test_event_loop(notifications, shutdown_rx, &subscriptions);
-
-        notification_tx
-            .send(closed_notification(
-                test_subscription_id(),
-                "auth-required: no",
-            ))
-            .unwrap();
-        // Let the loop schedule the retry, then replace the subscription (e.g. a
-        // reconnect) and see it go live before the delayed retry fires.
-        tokio::task::yield_now().await;
-        let replacement_id = SubscriptionId::new("replacement");
-        subscriptions
-            .replace_pending(test_relay_url(), replacement_id.clone())
-            .await;
-        assert!(
-            subscriptions
-                .mark_eose(&test_relay_url(), &replacement_id)
-                .await
-        );
-
-        assert!(
-            tokio::time::timeout(
-                CLOSED_RESUBSCRIBE_DELAY * 3,
-                subscriptions.wait_for_rebuild_request(),
-            )
-            .await
-            .is_err(),
-            "a delayed retry must not invalidate a newer subscription"
-        );
-        assert!(
-            subscriptions
-                .is_live(&test_relay_url(), &replacement_id)
-                .await
-        );
-
-        shut_down_test_event_loop(shutdown_tx, loop_handle).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn run_event_loop_backs_off_repeated_auth_required_closes_until_eose() {
-        let (notification_tx, notifications) = broadcast::channel(4);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let subscriptions = LiveGiftWrapSubscriptions::default();
-        let loop_handle = spawn_test_event_loop(notifications, shutdown_rx, &subscriptions);
-
-        // Each round stands in for the monitor installing a fresh subscription
-        // that the relay closes again because NIP-42 has not succeeded.
-        let close_with_auth_required = async |round: usize| {
-            let id = SubscriptionId::new(format!("attempt-{round}"));
-            subscriptions
-                .replace_pending(test_relay_url(), id.clone())
-                .await;
-            notification_tx
-                .send(closed_notification(id.clone(), "auth-required: no"))
-                .unwrap();
-            id
-        };
-
-        close_with_auth_required(1).await;
-        tokio::time::timeout(
-            CLOSED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
-            subscriptions.wait_for_rebuild_request(),
-        )
-        .await
-        .expect("first retry uses the base delay");
-
-        close_with_auth_required(2).await;
-        assert!(
-            tokio::time::timeout(
-                CLOSED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
-                subscriptions.wait_for_rebuild_request(),
-            )
-            .await
-            .is_err(),
-            "a repeated close must wait longer than the base delay"
-        );
-        tokio::time::timeout(
-            CLOSED_RESUBSCRIBE_DELAY,
-            subscriptions.wait_for_rebuild_request(),
-        )
-        .await
-        .expect("second retry uses the doubled delay");
-
-        // Authentication succeeds: EOSE on the current subscription resets the
-        // backoff, so a later close retries after the base delay again.
-        let id = SubscriptionId::new("authenticated");
-        subscriptions
-            .replace_pending(test_relay_url(), id.clone())
-            .await;
-        notification_tx
-            .send(eose_notification(test_relay_url(), id.clone()))
-            .unwrap();
-        tokio::task::yield_now().await;
-        assert!(subscriptions.is_live(&test_relay_url(), &id).await);
-
-        notification_tx
-            .send(closed_notification(id, "auth-required: session expired"))
-            .unwrap();
-        tokio::time::timeout(
-            CLOSED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
-            subscriptions.wait_for_rebuild_request(),
-        )
-        .await
-        .expect("EOSE must reset the backoff");
-
-        shut_down_test_event_loop(shutdown_tx, loop_handle).await;
     }
 
     #[tokio::test]
@@ -2319,321 +1732,6 @@ mod tests {
 
         observer.disconnect().await;
         relay_client.disconnect().await.unwrap();
-    }
-
-    #[test]
-    fn closed_reason_prefix_reports_only_machine_readable_prefixes() {
-        assert_eq!(
-            closed_reason_prefix("rate-limited: slow down"),
-            "rate-limited"
-        );
-        assert_eq!(closed_reason_prefix("Rate Limited: slow down"), "unknown");
-        assert_eq!(closed_reason_prefix(""), "unknown");
-        assert_eq!(closed_reason_prefix(&"a".repeat(33)), "unknown");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn run_event_loop_rebuilds_after_any_close_of_the_current_subscription() {
-        // A relay may CLOSE a live REQ for reasons other than auth (rate
-        // limiting, overload, a restart of its subscription layer) while the
-        // socket stays connected. Nothing else re-sends the raw REQ, so
-        // without a rebuild that relay never delivers another trigger.
-        for reason in [
-            "rate-limited: slow down",
-            "error: shutting down",
-            "restricted: no",
-        ] {
-            let (notification_tx, notifications) = broadcast::channel(4);
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let subscriptions = test_live_subscriptions().await;
-            let loop_handle = spawn_test_event_loop(notifications, shutdown_rx, &subscriptions);
-
-            notification_tx
-                .send(closed_notification(test_subscription_id(), reason))
-                .unwrap();
-            tokio::time::timeout(
-                CLOSED_RESUBSCRIBE_DELAY + Duration::from_millis(100),
-                subscriptions.wait_for_rebuild_request(),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("a `{reason}` close must request a rebuild"));
-            assert!(
-                !subscriptions
-                    .is_live(&test_relay_url(), &test_subscription_id())
-                    .await
-            );
-
-            shut_down_test_event_loop(shutdown_tx, loop_handle).await;
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn run_event_loop_ignores_unrelated_closes() {
-        let (notification_tx, notifications) = broadcast::channel(4);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let subscriptions = LiveGiftWrapSubscriptions::default();
-        subscriptions
-            .replace_pending(test_relay_url(), test_subscription_id())
-            .await;
-
-        let loop_handle = tokio::spawn(run_event_loop(
-            notifications,
-            shutdown_rx,
-            Arc::new(Semaphore::new(1)),
-            test_event_processor(),
-            TaskTracker::new(),
-            subscriptions.clone(),
-            Metrics::disabled(),
-        ));
-
-        // a close of a subscription that is not the relay's current one
-        notification_tx
-            .send(closed_notification(
-                SubscriptionId::new("other"),
-                "auth-required: no",
-            ))
-            .unwrap();
-        assert!(
-            tokio::time::timeout(
-                CLOSED_RESUBSCRIBE_DELAY * 3,
-                subscriptions.wait_for_rebuild_request(),
-            )
-            .await
-            .is_err(),
-            "unrelated closes must not trigger a rebuild"
-        );
-
-        shutdown_tx.send(true).unwrap();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), loop_handle)
-                .await
-                .expect("loop must exit on shutdown")
-                .expect("loop task must not panic"),
-            EventLoopExit::ShutdownRequested
-        );
-    }
-
-    #[tokio::test]
-    async fn run_event_loop_ignores_events_until_matching_eose() {
-        let (notification_tx, notifications) = broadcast::channel(16);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let metrics = Metrics::new().unwrap();
-        let (processor, server_keys) = test_event_processor_with_keys();
-        let event_tasks = TaskTracker::new();
-        let subscriptions = LiveGiftWrapSubscriptions::default();
-        subscriptions
-            .replace_pending(test_relay_url(), test_subscription_id())
-            .await;
-
-        let loop_handle = tokio::spawn(run_event_loop(
-            notifications,
-            shutdown_rx,
-            Arc::new(Semaphore::new(1)),
-            Arc::clone(&processor),
-            event_tasks.clone(),
-            subscriptions,
-            metrics.clone(),
-        ));
-
-        notification_tx
-            .send(test_event_notification(&server_keys).await)
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(processor.cache_len(), 0);
-        assert_eq!(metrics.relay_backlog_events_ignored_total.get(), 1);
-
-        notification_tx
-            .send(ClientNotification::Message {
-                relay_url: test_relay_url(),
-                message: Box::new(RelayMessage::EndOfStoredEvents(std::borrow::Cow::Owned(
-                    test_subscription_id(),
-                ))),
-            })
-            .unwrap();
-        notification_tx
-            .send(test_event_notification(&server_keys).await)
-            .unwrap();
-        assert!(
-            wait_for_cache_len(&processor, 1).await,
-            "the matching EOSE must activate live event processing"
-        );
-
-        shutdown_tx.send(true).unwrap();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), loop_handle)
-                .await
-                .expect("loop must exit on shutdown")
-                .expect("loop task must not panic"),
-            EventLoopExit::ShutdownRequested
-        );
-        event_tasks.close();
-        event_tasks.wait().await;
-    }
-
-    #[tokio::test]
-    async fn run_event_loop_ignores_superseded_subscription_ids() {
-        let (notification_tx, notifications) = broadcast::channel(4);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let metrics = Metrics::new().unwrap();
-        let (processor, server_keys) = test_event_processor_with_keys();
-        let subscriptions = test_live_subscriptions().await;
-        subscriptions
-            .replace_pending(test_relay_url(), SubscriptionId::new("replacement"))
-            .await;
-
-        let loop_handle = tokio::spawn(run_event_loop(
-            notifications,
-            shutdown_rx,
-            Arc::new(Semaphore::new(1)),
-            Arc::clone(&processor),
-            TaskTracker::new(),
-            subscriptions,
-            metrics.clone(),
-        ));
-
-        notification_tx
-            .send(test_event_notification(&server_keys).await)
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(processor.cache_len(), 0);
-        assert_eq!(metrics.relay_backlog_events_ignored_total.get(), 1);
-
-        shutdown_tx.send(true).unwrap();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), loop_handle)
-                .await
-                .expect("loop must exit on shutdown")
-                .expect("loop task must not panic"),
-            EventLoopExit::ShutdownRequested
-        );
-    }
-
-    #[tokio::test]
-    async fn run_event_loop_skips_non_event_notifications() {
-        let (notification_tx, notifications) = broadcast::channel(4);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let processor = test_event_processor();
-        let event_tasks = TaskTracker::new();
-
-        let loop_handle = tokio::spawn(run_event_loop(
-            notifications,
-            shutdown_rx,
-            Arc::new(Semaphore::new(1)),
-            Arc::clone(&processor),
-            event_tasks.clone(),
-            LiveGiftWrapSubscriptions::default(),
-            Metrics::disabled(),
-        ));
-
-        notification_tx.send(ClientNotification::Shutdown).unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        shutdown_tx.send(true).unwrap();
-        let exit = tokio::time::timeout(Duration::from_secs(1), loop_handle)
-            .await
-            .expect("loop must exit on shutdown")
-            .expect("loop task must not panic");
-
-        assert_eq!(exit, EventLoopExit::ShutdownRequested);
-        assert_eq!(
-            processor.cache_len(),
-            0,
-            "non-event notifications must not spawn processing work"
-        );
-        assert!(event_tasks.is_empty());
-    }
-
-    #[tokio::test]
-    async fn run_event_loop_rebuilds_after_lagged_eose() {
-        // Capacity 1: the filler overwrites EOSE before the loop starts, so the
-        // first recv reports `Lagged`. Recovery must invalidate the pending ID
-        // and request a fresh subscription instead of blackholing it forever.
-        let (notification_tx, notifications) = broadcast::channel(1);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let metrics = Metrics::new().unwrap();
-        let (processor, server_keys) = test_event_processor_with_keys();
-        let event_tasks = TaskTracker::new();
-        let subscriptions = LiveGiftWrapSubscriptions::default();
-        subscriptions
-            .replace_pending(test_relay_url(), test_subscription_id())
-            .await;
-
-        notification_tx
-            .send(ClientNotification::Message {
-                relay_url: test_relay_url(),
-                message: Box::new(RelayMessage::EndOfStoredEvents(std::borrow::Cow::Owned(
-                    test_subscription_id(),
-                ))),
-            })
-            .unwrap();
-        notification_tx.send(ClientNotification::Shutdown).unwrap();
-
-        let loop_handle = tokio::spawn(run_event_loop(
-            notifications,
-            shutdown_rx,
-            Arc::new(Semaphore::new(1)),
-            Arc::clone(&processor),
-            event_tasks.clone(),
-            subscriptions.clone(),
-            metrics.clone(),
-        ));
-
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            subscriptions.wait_for_rebuild_request(),
-        )
-        .await
-        .expect("losing EOSE must request a live-subscription rebuild");
-        assert!(
-            !subscriptions
-                .is_live(&test_relay_url(), &test_subscription_id())
-                .await
-        );
-        assert_eq!(metrics.relay_notifications_lagged_total.get(), 1);
-        assert_eq!(metrics.relay_notifications_dropped_total.get(), 1);
-
-        let replacement_id = SubscriptionId::new("replacement");
-        subscriptions
-            .replace_pending(test_relay_url(), replacement_id.clone())
-            .await;
-        notification_tx
-            .send(ClientNotification::Message {
-                relay_url: test_relay_url(),
-                message: Box::new(RelayMessage::EndOfStoredEvents(std::borrow::Cow::Owned(
-                    replacement_id.clone(),
-                ))),
-            })
-            .unwrap();
-        for _ in 0..100 {
-            if subscriptions
-                .is_live(&test_relay_url(), &replacement_id)
-                .await
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            subscriptions
-                .is_live(&test_relay_url(), &replacement_id)
-                .await,
-            "replacement EOSE must establish a new live boundary"
-        );
-
-        notification_tx
-            .send(test_event_notification_with_subscription(&server_keys, replacement_id).await)
-            .unwrap();
-        assert!(
-            wait_for_cache_len(&processor, 1).await,
-            "events must resume after the replacement subscription reaches EOSE"
-        );
-
-        shutdown_tx.send(true).unwrap();
-        let exit = tokio::time::timeout(Duration::from_secs(1), loop_handle)
-            .await
-            .expect("loop must exit on shutdown")
-            .expect("loop task must not panic");
-        assert_eq!(exit, EventLoopExit::ShutdownRequested);
     }
 
     #[tokio::test]

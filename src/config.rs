@@ -210,9 +210,8 @@ pub struct ServerConfig {
     /// Maximum number of events processed concurrently.
     ///
     /// Bounds total in-flight gift-wrap unwrap (ECDH) work. The relay event
-    /// loop admits up to this many events at once; excess events wait for a
-    /// permit. This drains the broadcast channel quickly (avoiding `Lagged`
-    /// overflow) while capping CPU spent on asymmetric crypto.
+    /// loop admits up to this many events at once; while all permits are taken,
+    /// relays are read more slowly.
     /// Default: 64.
     #[serde(default = "default_max_concurrent_event_processing")]
     pub max_concurrent_event_processing: usize,

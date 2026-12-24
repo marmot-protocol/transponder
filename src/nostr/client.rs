@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nostr_sdk::prelude::*;
-use tokio::sync::{Notify, RwLock, broadcast};
+use nostr_sdk::transport::websocket::{DefaultWebsocketTransport, WebSocketTransport};
+use tokio::sync::{Notify, RwLock, broadcast, mpsc};
 use tracing::{debug, error, info, warn};
 
+use super::intake::RelayIntake;
 use crate::config::RelayConfig;
 use crate::defaults::NIP59_TIMESTAMP_TWEAK_WINDOW_SECS;
 use crate::error::{Error, Result};
@@ -21,7 +23,8 @@ use crate::shutdown::ShutdownTrigger;
 
 // Type alias to avoid confusion with our RelayStatus
 use nostr_sdk::relay::RelayStatus as NostrRelayStatus;
-type BoxedFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+pub(super) type BoxedFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 #[cfg(feature = "tor")]
 const TOR_FEATURE_ENABLED: bool = true;
@@ -34,36 +37,67 @@ const RELAY_MONITOR_CHANNEL_SIZE: usize = 64;
 /// rest of the event (id, keys, signature, tags) and the
 /// `["EVENT", <subscription id>, ...]` frame. About 399 KB.
 ///
-/// The SDK default is 5 MiB. Every relay message is parsed and buffered in
-/// the notification channel before any trigger check runs, so a relay passing
-/// large events could otherwise hold gigabytes in that buffer.
+/// The SDK default is 5 MiB. Every relay message is parsed before any trigger
+/// check runs, so a relay passing large events could otherwise make the server
+/// parse and queue far more than any trigger needs.
 pub(crate) const MAX_RELAY_MESSAGE_LEN: usize =
     crate::crypto::nip59::json_escaped_len_bound(crate::crypto::nip59::MAX_GIFT_WRAP_CONTENT_LEN)
         + 16 * 1024;
 
-/// Relay notifications buffered for the event loop before it reports lag.
-///
-/// With [`MAX_RELAY_MESSAGE_LEN`] this bounds the buffer to about 390 MiB of
-/// maximum-size gift wraps. Ordinary triggers are a few kilobytes, and the
-/// event loop drains the buffer with up to 64 concurrent processors.
-const NOTIFICATION_CHANNEL_SIZE: std::num::NonZeroUsize =
-    std::num::NonZeroUsize::new(1024).unwrap();
 const DEGRADED_RELAY_CLASS_WARNING_GRACE: Duration = Duration::from_secs(10);
 /// Delay before retrying relays whose replacement live subscription failed to
 /// send. Without a retry, a relay whose REQ never left stays connected but deaf
 /// until it disconnects, since no CLOSED or EOSE arrives to trigger recovery.
 const LIVE_SUBSCRIPTION_INSTALL_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Grace period before replacing a live gift-wrap subscription that a relay
+/// closed. For `auth-required` this lets the client's NIP-42 response land
+/// first; for `rate-limited` and similar reasons it avoids hammering the relay.
+/// A replacement that is closed again is retried after a doubled delay, up to
+/// [`CLOSED_RESUBSCRIBE_MAX_DELAY`].
+const CLOSED_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(2);
+/// Upper bound on the retry delay for a relay that keeps closing the live
+/// subscription, e.g. because NIP-42 never succeeds or reads stay restricted.
+const CLOSED_RESUBSCRIBE_MAX_DELAY: Duration = Duration::from_secs(60);
+
+/// Delay before re-subscribing after the `attempt`-th consecutive close from
+/// one relay (1-based).
+fn closed_resubscribe_delay(attempt: u32) -> Duration {
+    CLOSED_RESUBSCRIBE_DELAY
+        .saturating_mul(2u32.saturating_pow(attempt.saturating_sub(1)))
+        .min(CLOSED_RESUBSCRIBE_MAX_DELAY)
+}
+
+/// The NIP-01 machine-readable prefix of a relay's CLOSED message (e.g.
+/// `rate-limited`), for logs. The relay's free-form text is not logged.
+fn closed_reason_prefix(message: &str) -> &str {
+    let prefix = message.split(':').next().unwrap_or_default().trim();
+    if !prefix.is_empty()
+        && prefix.len() <= 32
+        && prefix.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    {
+        prefix
+    } else {
+        "unknown"
+    }
+}
 
 #[derive(Debug, Clone)]
 struct LiveGiftWrapSubscription {
     id: SubscriptionId,
     state: LiveGiftWrapSubscriptionState,
+    /// Subscriptions this relay closed in a row, up to this one.
+    closes: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveGiftWrapSubscriptionState {
+    /// Requested; the relay has not sent EOSE yet.
     Pending,
+    /// EOSE received: events on this subscription are new.
     Live,
+    /// Closed by the relay; a replacement is due after a delay.
+    Closed,
+    /// To be replaced now.
     Invalidated,
 }
 
@@ -79,21 +113,22 @@ enum LiveGiftWrapInstall {
 ///
 /// A relay/subscription pair is not eligible for event processing until its
 /// matching EOSE has arrived. Replacing or removing an entry immediately makes
-/// notifications from the old subscription stale.
+/// events from the old subscription stale.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct LiveGiftWrapSubscriptions {
+pub(super) struct LiveGiftWrapSubscriptions {
     subscriptions: Arc<RwLock<BTreeMap<RelayUrl, LiveGiftWrapSubscription>>>,
     rebuild: Arc<Notify>,
 }
 
 impl LiveGiftWrapSubscriptions {
     #[cfg(test)]
-    pub(crate) async fn replace_pending(&self, relay_url: RelayUrl, id: SubscriptionId) {
+    pub(super) async fn replace_pending(&self, relay_url: RelayUrl, id: SubscriptionId) {
         self.subscriptions.write().await.insert(
             relay_url,
             LiveGiftWrapSubscription {
                 id,
                 state: LiveGiftWrapSubscriptionState::Pending,
+                closes: 0,
             },
         );
     }
@@ -104,17 +139,20 @@ impl LiveGiftWrapSubscriptions {
         subscription_id: SubscriptionId,
     ) -> LiveGiftWrapInstall {
         let mut subscriptions = self.subscriptions.write().await;
-        if subscriptions.get(&relay_url).is_some_and(|subscription| {
+        let previous = subscriptions.get(&relay_url);
+        if previous.is_some_and(|subscription| {
             subscription.state != LiveGiftWrapSubscriptionState::Invalidated
         }) {
             return LiveGiftWrapInstall::Current;
         }
 
+        let closes = previous.map_or(0, |subscription| subscription.closes);
         let previous = subscriptions.insert(
             relay_url,
             LiveGiftWrapSubscription {
                 id: subscription_id.clone(),
                 state: LiveGiftWrapSubscriptionState::Pending,
+                closes,
             },
         );
         LiveGiftWrapInstall::Replace {
@@ -160,16 +198,8 @@ impl LiveGiftWrapSubscriptions {
         }
     }
 
-    /// Fail closed after relay-pool notification loss and request fresh
-    /// subscriptions for every relay that is still connected.
-    pub(crate) async fn recover_after_notification_lag(&self) {
-        self.invalidate_all_for_rebuild().await;
-        self.rebuild.notify_one();
-    }
-
-    /// Wait until the event loop requests a rebuild of invalidated
-    /// subscriptions.
-    pub(crate) async fn wait_for_rebuild_request(&self) {
+    /// Wait until a rebuild of invalidated subscriptions is requested.
+    async fn wait_for_rebuild_request(&self) {
         self.rebuild.notified().await;
     }
 
@@ -193,38 +223,73 @@ impl LiveGiftWrapSubscriptions {
             .any(|subscription| subscription.state == LiveGiftWrapSubscriptionState::Invalidated)
     }
 
-    /// Mark a relay/subscription pair live after receiving its matching EOSE.
+    /// Mark a relay's current subscription live after receiving its EOSE.
     ///
-    /// Returns `true` only when the pair is the relay's current subscription.
-    pub(crate) async fn mark_eose(&self, relay_url: &RelayUrl, id: &SubscriptionId) -> bool {
+    /// Returns `false` without changing anything when `id` is not the pending
+    /// subscription of that relay.
+    pub(super) async fn mark_eose(&self, relay_url: &RelayUrl, id: &SubscriptionId) -> bool {
         let mut subscriptions = self.subscriptions.write().await;
-        let Some(subscription) = subscriptions.get_mut(relay_url) else {
+        let Some(subscription) = subscriptions.get_mut(relay_url).filter(|subscription| {
+            subscription.id == *id && subscription.state == LiveGiftWrapSubscriptionState::Pending
+        }) else {
             return false;
         };
-        if subscription.id != *id {
-            return false;
-        }
-        match subscription.state {
-            LiveGiftWrapSubscriptionState::Pending => {
-                subscription.state = LiveGiftWrapSubscriptionState::Live;
-                true
-            }
-            LiveGiftWrapSubscriptionState::Live => true,
-            LiveGiftWrapSubscriptionState::Invalidated => false,
-        }
+        subscription.state = LiveGiftWrapSubscriptionState::Live;
+        subscription.closes = 0;
+        true
     }
 
-    /// Return whether `id` is the relay's current subscription, pending or
-    /// live, with no replacement requested yet.
-    pub(crate) async fn is_current(&self, relay_url: &RelayUrl, id: &SubscriptionId) -> bool {
-        self.subscriptions
-            .read()
-            .await
-            .get(relay_url)
-            .is_some_and(|subscription| {
+    /// Record that a relay closed its current subscription, and replace it
+    /// after a delay that doubles while the relay keeps closing.
+    ///
+    /// A relay can CLOSE the raw live REQ while the socket stays connected:
+    /// `auth-required` before the client has answered NIP-42 (e.g. wok with
+    /// `restricted_read_kinds`), or `rate-limited`, `error`, and so on. The
+    /// pool re-sends only subscriptions it tracks, so without this the relay
+    /// would never deliver another trigger. Other relays stay live. A repeated
+    /// CLOSED, or one for a subscription already replaced, changes nothing.
+    pub(super) async fn closed(&self, relay_url: &RelayUrl, id: &SubscriptionId, message: &str) {
+        let attempt = {
+            let mut subscriptions = self.subscriptions.write().await;
+            let Some(subscription) = subscriptions.get_mut(relay_url).filter(|subscription| {
                 subscription.id == *id
-                    && subscription.state != LiveGiftWrapSubscriptionState::Invalidated
-            })
+                    && matches!(
+                        subscription.state,
+                        LiveGiftWrapSubscriptionState::Pending
+                            | LiveGiftWrapSubscriptionState::Live
+                    )
+            }) else {
+                return;
+            };
+            subscription.state = LiveGiftWrapSubscriptionState::Closed;
+            subscription.closes = subscription.closes.saturating_add(1);
+            subscription.closes
+        };
+
+        let delay = closed_resubscribe_delay(attempt);
+        let reason = closed_reason_prefix(message);
+        if attempt == 1 {
+            warn!(
+                relay = %relay_url,
+                reason,
+                "Live gift-wrap subscription closed by relay; re-subscribing"
+            );
+        } else {
+            debug!(
+                relay = %relay_url,
+                reason,
+                attempt,
+                delay_secs = delay.as_secs(),
+                "Live gift-wrap subscription closed by relay again; retrying"
+            );
+        }
+
+        let subscriptions = self.clone();
+        let (relay_url, id) = (relay_url.clone(), id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            subscriptions.resubscribe_relay(&relay_url, &id).await;
+        });
     }
 
     /// Invalidate one relay's subscription after the relay closed it and ask
@@ -233,11 +298,7 @@ impl LiveGiftWrapSubscriptions {
     /// Returns `false` without changing anything when `id` is no longer the
     /// relay's current subscription or a replacement is already requested, so
     /// a delayed request never tears down a newer subscription.
-    pub(crate) async fn resubscribe_relay(
-        &self,
-        relay_url: &RelayUrl,
-        id: &SubscriptionId,
-    ) -> bool {
+    async fn resubscribe_relay(&self, relay_url: &RelayUrl, id: &SubscriptionId) -> bool {
         {
             let mut subscriptions = self.subscriptions.write().await;
             let Some(subscription) = subscriptions.get_mut(relay_url) else {
@@ -256,7 +317,7 @@ impl LiveGiftWrapSubscriptions {
 
     /// Return whether this is the current relay/subscription pair and its EOSE
     /// boundary has been observed.
-    pub(crate) async fn is_live(&self, relay_url: &RelayUrl, id: &SubscriptionId) -> bool {
+    pub(super) async fn is_live(&self, relay_url: &RelayUrl, id: &SubscriptionId) -> bool {
         self.subscriptions
             .read()
             .await
@@ -506,9 +567,8 @@ async fn run_live_subscription_monitor(
                 install_for_connected_relays(&client, &subscriptions, server_pubkey).await;
             }
             _ = &mut rebuild_request => {
-                // The event loop logs why it asked for a rebuild.
                 debug!("Rebuilding invalidated live gift-wrap subscriptions");
-                // The event loop invalidates the affected IDs before signaling.
+                // The affected IDs are invalidated before the signal.
                 // Installation is idempotent, so a queued Connected status that
                 // already replaced them is retained.
                 install_for_connected_relays(&client, &subscriptions, server_pubkey).await;
@@ -606,14 +666,6 @@ fn relay_options_for_config(config: &RelayConfig) -> RelayOptions {
     RelayOptions::default()
         .retry_interval(Duration::from_secs(config.reconnect_interval_secs))
         .connect_timeout(Duration::from_secs(config.connection_timeout_secs))
-        .limits(relay_limits())
-}
-
-/// SDK relay limits with the message size capped at [`MAX_RELAY_MESSAGE_LEN`].
-fn relay_limits() -> RelayLimits {
-    let mut limits = RelayLimits::default();
-    limits.messages.max_size = Some(MAX_RELAY_MESSAGE_LEN as u32);
-    limits
 }
 
 /// Status of relay connections.
@@ -675,23 +727,32 @@ pub struct RelayClient {
 
 impl RelayClient {
     /// Create a new relay client with the given keys and configuration.
+    ///
+    /// The gift wraps it receives are discarded; see
+    /// [`Self::with_metrics_and_shutdown_trigger`] to process them.
     #[allow(dead_code)]
     pub async fn new(keys: Keys, config: RelayConfig) -> Result<Self> {
         Self::with_metrics(keys, config, Metrics::disabled()).await
     }
 
-    /// Create a new relay client with metrics.
+    /// Like [`Self::new`], with metrics.
     pub async fn with_metrics(keys: Keys, config: RelayConfig, metrics: Metrics) -> Result<Self> {
-        Self::with_optional_shutdown_trigger(keys, config, metrics, None).await
+        Self::with_optional_shutdown_trigger(keys, config, metrics, None)
+            .await
+            .map(|(client, _events)| client)
     }
 
     /// Create a relay client with metrics and critical-task shutdown signaling.
+    ///
+    /// Also returns the queue of new gift wraps. Each is verified and queued
+    /// once, whichever relays deliver it. While the queue is full, relays are
+    /// read more slowly, so its reader must keep up.
     pub async fn with_metrics_and_shutdown_trigger(
         keys: Keys,
         config: RelayConfig,
         metrics: Metrics,
         shutdown_trigger: ShutdownTrigger,
-    ) -> Result<Self> {
+    ) -> Result<(Self, mpsc::Receiver<Event>)> {
         Self::with_optional_shutdown_trigger(keys, config, metrics, Some(shutdown_trigger)).await
     }
 
@@ -700,19 +761,13 @@ impl RelayClient {
         config: RelayConfig,
         metrics: Metrics,
         shutdown_trigger: Option<ShutdownTrigger>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, mpsc::Receiver<Event>)> {
         validate_relay_config(&config)?;
 
         let reconnect_attempt_limiter = ReconnectAttemptLimiter::new(config.max_reconnect_attempts);
         let relay_monitor = Monitor::new(RELAY_MONITOR_CHANNEL_SIZE);
         let shutting_down = Arc::new(AtomicBool::new(false));
 
-        let client_builder = Client::builder()
-            .notification_channel_size(NOTIFICATION_CHANNEL_SIZE)
-            .relay_limits(relay_limits())
-            .authenticator(SignerAuthenticator::new(keys.clone()))
-            .admit_policy(reconnect_attempt_limiter.clone())
-            .monitor(relay_monitor.clone());
         #[cfg(feature = "tor")]
         let tor_transport = if config.onion.is_empty() {
             None
@@ -722,13 +777,22 @@ impl RelayClient {
                     .map_err(|_| Error::Nostr("Failed to configure embedded Tor".into()))?,
             ))
         };
+        let transport: Arc<dyn WebSocketTransport> = Arc::new(DefaultWebsocketTransport);
         #[cfg(feature = "tor")]
-        let client_builder = if let Some(transport) = &tor_transport {
-            client_builder.websocket_transport(transport.clone())
-        } else {
-            client_builder
+        let transport = match &tor_transport {
+            Some(tor_transport) => tor_transport.clone() as Arc<dyn WebSocketTransport>,
+            None => transport,
         };
-        let client = client_builder.build();
+        let gift_wrap_subscriptions = LiveGiftWrapSubscriptions::default();
+        let (intake, events) =
+            RelayIntake::new(transport, gift_wrap_subscriptions.clone(), metrics.clone());
+
+        let client = Client::builder()
+            .websocket_transport(intake)
+            .authenticator(SignerAuthenticator::new(keys.clone()))
+            .admit_policy(reconnect_attempt_limiter.clone())
+            .monitor(relay_monitor.clone())
+            .build();
         spawn_reconnect_attempt_monitor(
             relay_monitor.clone(),
             reconnect_attempt_limiter.clone(),
@@ -742,7 +806,7 @@ impl RelayClient {
         metrics.set_relay_counts(config.clearnet.len(), config.onion.len());
         metrics.set_relay_subscription_lookback(NIP59_TIMESTAMP_TWEAK_WINDOW_SECS);
 
-        Ok(Self {
+        let relay_client = Self {
             client,
             keys,
             #[cfg(feature = "tor")]
@@ -756,11 +820,12 @@ impl RelayClient {
                 live_subscriptions: 0,
             })),
             origins: Mutex::new(BTreeMap::new()),
-            gift_wrap_subscriptions: LiveGiftWrapSubscriptions::default(),
+            gift_wrap_subscriptions,
             metrics,
             shutting_down,
             shutdown_trigger,
-        })
+        };
+        Ok((relay_client, events))
     }
 
     fn origins(&self) -> MutexGuard<'_, BTreeMap<RelayUrl, RelayKind>> {
@@ -905,16 +970,6 @@ impl RelayClient {
 
         info!("Subscribed to live gift wrap events");
         Ok(())
-    }
-
-    /// Get relay-scoped gift-wrap subscription state for EOSE admission.
-    pub(crate) fn gift_wrap_subscriptions(&self) -> LiveGiftWrapSubscriptions {
-        self.gift_wrap_subscriptions.clone()
-    }
-
-    /// Get the event stream for handling incoming events.
-    pub fn notifications(&self) -> broadcast::Receiver<ClientNotification> {
-        self.client.notification_receiver()
     }
 
     /// Recompute the relay connection status and publish it.
@@ -1323,67 +1378,35 @@ fn clearnet_relay_scheme(url: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
-    async fn receive_gift_wrap(
-        notifications: &mut broadcast::Receiver<ClientNotification>,
-        timeout: std::time::Duration,
-    ) -> Option<Box<Event>> {
-        receive_gift_wrap_notification(notifications, timeout)
-            .await
-            .map(|(_, event)| event)
-    }
-
-    async fn receive_gift_wrap_notification(
-        notifications: &mut broadcast::Receiver<ClientNotification>,
-        timeout: std::time::Duration,
-    ) -> Option<(SubscriptionId, Box<Event>)> {
-        tokio::time::timeout(timeout, async {
-            loop {
-                match notifications.recv().await {
-                    Ok(ClientNotification::Event {
-                        subscription_id,
-                        event,
-                        ..
-                    }) => {
-                        if event.kind == Kind::GiftWrap {
-                            return Some((subscription_id, event));
-                        }
-                    }
-                    Ok(_) => continue,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                }
-            }
-        })
-        .await
-        .ok()
-        .flatten()
-    }
-
     async fn receive_eose(
-        notifications: &mut broadcast::Receiver<ClientNotification>,
+        notifications: &mut (impl StreamExt<Item = ClientNotification> + Unpin),
         relay_url: &RelayUrl,
         timeout: std::time::Duration,
     ) -> Option<SubscriptionId> {
         tokio::time::timeout(timeout, async {
-            loop {
-                match notifications.recv().await {
-                    Ok(ClientNotification::Message {
-                        relay_url: received_url,
-                        message,
-                    }) if received_url == *relay_url => {
-                        if let RelayMessage::EndOfStoredEvents(subscription_id) = *message {
-                            return Some(subscription_id.into_owned());
-                        }
-                    }
-                    Ok(_) => continue,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
+            while let Some(notification) = notifications.next().await {
+                if let ClientNotification::Message {
+                    relay_url: received_url,
+                    message,
+                } = notification
+                    && received_url == *relay_url
+                    && let RelayMessage::EndOfStoredEvents(subscription_id) = *message
+                {
+                    return Some(subscription_id.into_owned());
                 }
             }
+            None
         })
         .await
         .ok()
         .flatten()
+    }
+
+    async fn next_event(events: &mut mpsc::Receiver<Event>) -> Event {
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the relay must deliver the gift wrap")
+            .expect("the event queue must stay open")
     }
 
     #[test]
@@ -2034,67 +2057,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_relay_messages_never_reach_the_event_loop() {
-        use nostr_sdk::local_relay::LocalRelay;
-
-        // A permissive relay: it stores and forwards events far larger than
-        // any valid trigger (the SDK's own test relay caps events at 64 KiB).
-        let relay = LocalRelay::builder()
-            .max_event_size(2 * MAX_RELAY_MESSAGE_LEN)
-            .build();
-        relay.run().await.unwrap();
-        let relay_url = relay.url().await;
-        let server_keys = Keys::generate();
-        let server_pubkey = server_keys.public_key();
-        let receiver =
-            RelayClient::new(server_keys, test_relay_config(vec![relay_url.to_string()]))
-                .await
-                .unwrap();
-        receiver.connect().await.unwrap();
-
-        let sender_keys = Keys::generate();
-        let sender = Client::builder()
-            .authenticator(SignerAuthenticator::new(sender_keys.clone()))
-            .build();
-        sender.add_relay(&relay_url).await.unwrap();
-        sender.connect().await;
-
-        let mut notifications = receiver.notifications();
-        receiver.subscribe(server_pubkey).await.unwrap();
-        receive_eose(&mut notifications, &relay_url, Duration::from_secs(2))
-            .await
-            .expect("live-only subscription must receive EOSE");
-
-        // Larger than any gift wrap a valid trigger produces; the SDK default
-        // limit (5 MiB) would have passed it to the event loop.
-        let oversized = EventBuilder::new(Kind::GiftWrap, "a".repeat(MAX_RELAY_MESSAGE_LEN))
-            .tags([Tag::public_key(server_pubkey)])
-            .finalize(&sender_keys)
-            .unwrap();
-        let normal = EventBuilder::new(Kind::GiftWrap, "normal")
-            .tags([Tag::public_key(server_pubkey)])
-            .finalize(&sender_keys)
-            .unwrap();
-        let accepted = sender.send_event(&oversized).await.unwrap();
-        assert!(accepted.failed.is_empty(), "the relay must forward it");
-        sender.send_event(&normal).await.unwrap();
-
-        let received = receive_gift_wrap(&mut notifications, Duration::from_secs(2)).await;
-        assert!(
-            matches!(received.as_deref(), Some(event) if event.id == normal.id),
-            "the relay connection must survive and deliver the next gift wrap"
-        );
-        assert!(
-            receive_gift_wrap(&mut notifications, Duration::from_millis(200))
-                .await
-                .is_none()
-        );
-
-        sender.disconnect().await;
-        receiver.disconnect().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn test_relay_client_receives_nip59_backdated_gift_wraps() {
         use nostr_sdk::local_relay::MockRelay;
         use std::time::Duration;
@@ -2106,7 +2068,11 @@ mod tests {
         let server_pubkey = server_keys.public_key();
         let config = test_relay_config(vec![relay_url.to_string()]);
 
-        let receiver = RelayClient::new(server_keys, config).await.unwrap();
+        let metrics = Metrics::new().unwrap();
+        let (receiver, mut events) =
+            RelayClient::with_optional_shutdown_trigger(server_keys, config, metrics.clone(), None)
+                .await
+                .unwrap();
         receiver.client.add_relay(&relay_url).await.unwrap();
         receiver.client.connect().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2126,19 +2092,13 @@ mod tests {
         sender.send_event(&stored).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let mut notifications = receiver.notifications();
+        // The intake handles EOSE before nostr-sdk reports it here.
+        let mut notifications = receiver.client.notifications();
         receiver.subscribe(server_pubkey).await.unwrap();
         let first_subscription =
             receive_eose(&mut notifications, &relay_url, Duration::from_secs(2))
                 .await
                 .expect("live-only subscription must receive EOSE");
-
-        assert!(
-            receive_gift_wrap(&mut notifications, Duration::from_millis(100))
-                .await
-                .is_none(),
-            "limit zero must suppress stored gift wraps"
-        );
         assert!(
             receiver.client.subscriptions().await.is_empty(),
             "raw live-only subscriptions must not be retained by nostr-sdk"
@@ -2157,10 +2117,9 @@ mod tests {
 
         sender.send_event(&gift_wrap).await.unwrap();
 
-        let received = receive_gift_wrap(&mut notifications, Duration::from_secs(2)).await;
-
-        assert!(
-            matches!(received.as_deref(), Some(event) if event.id == gift_wrap.id),
+        assert_eq!(
+            next_event(&mut events).await.id,
+            gift_wrap.id,
             "subscription must receive kind 1059 events backdated within the NIP-59 tweak window"
         );
 
@@ -2173,18 +2132,13 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            receive_eose(&mut notifications, &relay_url, Duration::from_millis(100))
-                .await
-                .is_none(),
+            receiver
+                .gift_wrap_subscriptions
+                .is_live(&relay_url, &first_subscription)
+                .await,
             "installing an existing live subscription must be idempotent"
         );
 
-        assert!(
-            receiver
-                .gift_wrap_subscriptions
-                .mark_eose(&relay_url, &first_subscription)
-                .await
-        );
         receiver
             .gift_wrap_subscriptions
             .invalidate_all_for_rebuild()
@@ -2202,30 +2156,21 @@ mod tests {
                 .await
                 .expect("replacement subscription must receive EOSE");
         assert_ne!(first_subscription, replacement_subscription);
-        assert!(
-            receive_gift_wrap(&mut notifications, Duration::from_millis(100))
-                .await
-                .is_none(),
-            "rotating the raw subscription must not redispatch stored wraps"
-        );
 
-        let after_rotation = EventBuilder::new(Kind::GiftWrap, "after-rotation")
-            .tags([Tag::public_key(server_pubkey)])
-            .finalize(&sender_keys)
-            .unwrap();
-        sender.send_event(&after_rotation).await.unwrap();
-
-        let (delivery_subscription, delivery) =
-            receive_gift_wrap_notification(&mut notifications, Duration::from_secs(2))
-                .await
-                .expect("replacement subscription must receive new gift wraps");
-        assert_eq!(delivery.id, after_rotation.id);
-        assert_eq!(delivery_subscription, replacement_subscription);
-        assert!(
-            receive_gift_wrap_notification(&mut notifications, Duration::from_millis(100))
-                .await
-                .is_none(),
-            "rotation must close the old relay-side subscription"
+        // The second event proves every copy of the first has been read.
+        for content in ["after-rotation", "last"] {
+            let event = EventBuilder::new(Kind::GiftWrap, content)
+                .tags([Tag::public_key(server_pubkey)])
+                .finalize(&sender_keys)
+                .unwrap();
+            sender.send_event(&event).await.unwrap();
+            assert_eq!(next_event(&mut events).await.id, event.id);
+        }
+        assert_eq!(
+            metrics.relay_backlog_events_ignored_total.get(),
+            0,
+            "limit zero must suppress stored gift wraps, and rotation must close the old \
+             relay-side subscription"
         );
 
         receiver.disconnect().await.unwrap();
@@ -2351,33 +2296,38 @@ mod tests {
 
     #[tokio::test]
     async fn failed_first_live_subscription_send_leaves_relay_marked_for_retry() {
+        // The SDK reports one failure per relay, or an error for the whole send.
         let client = Client::default();
-        let relay_url = RelayUrl::parse("wss://relay.example.com").unwrap();
-        client.add_relay(&relay_url).await.unwrap();
-        let subscriptions = LiveGiftWrapSubscriptions::default();
+        let unconnected = RelayUrl::parse("wss://relay.example.com").unwrap();
+        client.add_relay(&unconnected).await.unwrap();
+        let unknown = RelayUrl::parse("wss://unknown.example.com").unwrap();
 
-        let error = install_live_gift_wrap_subscription(
-            &client,
-            &subscriptions,
-            relay_url.clone(),
-            Keys::generate().public_key(),
-        )
-        .await
-        .expect_err("an unconnected relay must reject the raw subscription");
+        for relay_url in [unconnected, unknown] {
+            let subscriptions = LiveGiftWrapSubscriptions::default();
+            let error = install_live_gift_wrap_subscription(
+                &client,
+                &subscriptions,
+                relay_url.clone(),
+                Keys::generate().public_key(),
+            )
+            .await
+            .expect_err("the raw subscription cannot be sent");
 
-        assert!(
-            error
-                .to_string()
-                .contains("Failed to send live subscription")
-        );
-        // Removing the entry would leave nothing for the monitor's retry timer
-        // to find, so a connected relay whose first REQ failed stayed deaf.
-        assert!(subscriptions.has_invalidated().await);
-        assert!(
-            !subscriptions
-                .is_live(&relay_url, &SubscriptionId::new("any"))
-                .await
-        );
+            assert!(
+                error
+                    .to_string()
+                    .contains("Failed to send live subscription")
+            );
+            // Removing the entry would leave nothing for the monitor's retry
+            // timer to find, so a connected relay whose first REQ failed stayed
+            // deaf.
+            assert!(subscriptions.has_invalidated().await);
+            assert!(
+                !subscriptions
+                    .is_live(&relay_url, &SubscriptionId::new("any"))
+                    .await
+            );
+        }
     }
 
     #[tokio::test]
@@ -2429,7 +2379,7 @@ mod tests {
             .await;
         assert!(subscriptions.mark_eose(&relay_url, &subscription_id).await);
         let (sender, receiver) = broadcast::channel(1);
-        let mut relay_notifications = client.notification_receiver();
+        let mut relay_notifications = client.notifications();
 
         for status in [
             NostrRelayStatus::Disconnected,
@@ -2484,7 +2434,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_subscription_monitor_rebuilds_after_event_notification_lag() {
+    async fn overlapping_rebuild_and_connected_signals_install_only_once() {
         use nostr_sdk::local_relay::MockRelay;
 
         let mock = MockRelay::run().await.unwrap();
@@ -2503,7 +2453,7 @@ mod tests {
         assert!(subscriptions.mark_eose(&relay_url, &stale_id).await);
 
         let (monitor_sender, monitor_notifications) = broadcast::channel(8);
-        let mut relay_notifications = client.notification_receiver();
+        let mut relay_notifications = client.notifications();
         let monitor_handle = tokio::spawn(run_live_subscription_monitor(
             monitor_notifications,
             client.clone(),
@@ -2511,8 +2461,7 @@ mod tests {
             server_pubkey,
         ));
 
-        subscriptions.recover_after_notification_lag().await;
-        assert!(!subscriptions.is_live(&relay_url, &stale_id).await);
+        assert!(subscriptions.resubscribe_relay(&relay_url, &stale_id).await);
         monitor_sender
             .send(MonitorNotification::StatusChanged {
                 relay_url: relay_url.clone(),
@@ -2523,7 +2472,7 @@ mod tests {
         let replacement_id =
             receive_eose(&mut relay_notifications, &relay_url, Duration::from_secs(2))
                 .await
-                .expect("event-notification lag must install a fresh subscription");
+                .expect("a rebuild request must install a fresh subscription");
         assert_ne!(replacement_id, stale_id);
         assert!(subscriptions.mark_eose(&relay_url, &replacement_id).await);
         assert!(subscriptions.is_live(&relay_url, &replacement_id).await);
@@ -2564,7 +2513,6 @@ mod tests {
 
         assert!(subscriptions.resubscribe_relay(&relay_url, &id).await);
         assert!(!subscriptions.is_live(&relay_url, &id).await);
-        assert!(!subscriptions.is_current(&relay_url, &id).await);
         assert!(
             !subscriptions.resubscribe_relay(&relay_url, &id).await,
             "a replacement is already requested"
@@ -2575,6 +2523,160 @@ mod tests {
         )
         .await
         .expect("resubscribing must wake the monitor");
+    }
+
+    #[test]
+    fn closed_resubscribe_delay_doubles_up_to_cap() {
+        assert_eq!(closed_resubscribe_delay(1), Duration::from_secs(2));
+        assert_eq!(closed_resubscribe_delay(2), Duration::from_secs(4));
+        assert_eq!(closed_resubscribe_delay(5), Duration::from_secs(32));
+        assert_eq!(closed_resubscribe_delay(6), CLOSED_RESUBSCRIBE_MAX_DELAY);
+        assert_eq!(
+            closed_resubscribe_delay(u32::MAX),
+            CLOSED_RESUBSCRIBE_MAX_DELAY
+        );
+    }
+
+    #[test]
+    fn closed_reason_prefix_reports_only_machine_readable_prefixes() {
+        assert_eq!(
+            closed_reason_prefix("rate-limited: slow down"),
+            "rate-limited"
+        );
+        assert_eq!(closed_reason_prefix("Rate Limited: slow down"), "unknown");
+        assert_eq!(closed_reason_prefix(""), "unknown");
+        assert_eq!(closed_reason_prefix(&"a".repeat(33)), "unknown");
+    }
+
+    /// Whether a replacement is requested within `delay`, plus some slack.
+    async fn rebuild_requested_within(
+        subscriptions: &LiveGiftWrapSubscriptions,
+        delay: Duration,
+    ) -> bool {
+        tokio::time::timeout(
+            delay + Duration::from_millis(100),
+            subscriptions.wait_for_rebuild_request(),
+        )
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_close_replaces_only_the_closing_relays_subscription() {
+        // The socket stays connected after a CLOSED, and nostr-sdk does not
+        // re-send raw REQs, so without a replacement that relay never delivers
+        // another trigger. Re-subscribing the others would drop live triggers
+        // that `limit(0)` never fetches again.
+        let closing_relay = RelayUrl::parse("ws://127.0.0.1:7777").unwrap();
+        let other_relay = RelayUrl::parse("ws://127.0.0.1:7778").unwrap();
+        let id = SubscriptionId::new("live");
+        for reason in [
+            "auth-required: requested filter requires authentication",
+            "rate-limited: slow down",
+            "error: shutting down",
+            "restricted: no",
+        ] {
+            let subscriptions = LiveGiftWrapSubscriptions::default();
+            for relay_url in [&closing_relay, &other_relay] {
+                subscriptions
+                    .replace_pending(relay_url.clone(), id.clone())
+                    .await;
+                assert!(subscriptions.mark_eose(relay_url, &id).await);
+            }
+
+            subscriptions.closed(&closing_relay, &id, reason).await;
+            assert!(!subscriptions.is_live(&closing_relay, &id).await);
+            assert!(
+                matches!(
+                    subscriptions
+                        .prepare_install(closing_relay.clone(), SubscriptionId::generate())
+                        .await,
+                    LiveGiftWrapInstall::Current
+                ),
+                "a rebuild requested for another relay must not cut the delay short"
+            );
+            assert!(
+                rebuild_requested_within(&subscriptions, CLOSED_RESUBSCRIBE_DELAY).await,
+                "a `{reason}` close must request a replacement"
+            );
+            assert!(subscriptions.has_invalidated().await);
+            assert!(subscriptions.is_live(&other_relay, &id).await);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closes_of_a_replaced_subscription_change_nothing() {
+        let relay_url = RelayUrl::parse("ws://127.0.0.1:7777").unwrap();
+        let (old, new) = (SubscriptionId::new("old"), SubscriptionId::new("new"));
+        let subscriptions = LiveGiftWrapSubscriptions::default();
+        subscriptions
+            .replace_pending(relay_url.clone(), old.clone())
+            .await;
+
+        // Closed, then replaced (e.g. after a reconnect) before the retry is due.
+        subscriptions
+            .closed(&relay_url, &old, "auth-required: no")
+            .await;
+        subscriptions
+            .replace_pending(relay_url.clone(), new.clone())
+            .await;
+        assert!(subscriptions.mark_eose(&relay_url, &new).await);
+        // A late copy of the same CLOSED.
+        subscriptions
+            .closed(&relay_url, &old, "auth-required: no")
+            .await;
+
+        assert!(!rebuild_requested_within(&subscriptions, CLOSED_RESUBSCRIBE_DELAY * 3).await);
+        assert!(subscriptions.is_live(&relay_url, &new).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_closes_back_off_until_eose() {
+        let relay_url = RelayUrl::parse("ws://127.0.0.1:7777").unwrap();
+        let subscriptions = LiveGiftWrapSubscriptions::default();
+        let install = async |id: &str| {
+            let id = SubscriptionId::new(id);
+            assert!(matches!(
+                subscriptions
+                    .prepare_install(relay_url.clone(), id.clone())
+                    .await,
+                LiveGiftWrapInstall::Replace { .. }
+            ));
+            id
+        };
+
+        // Relays may repeat CLOSED for one REQ: that is still one rejection.
+        let first = install("first").await;
+        for _ in 0..6 {
+            subscriptions
+                .closed(&relay_url, &first, "auth-required: no")
+                .await;
+        }
+        assert!(rebuild_requested_within(&subscriptions, CLOSED_RESUBSCRIBE_DELAY).await);
+
+        let second = install("second").await;
+        subscriptions
+            .closed(&relay_url, &second, "auth-required: no")
+            .await;
+        assert!(
+            !rebuild_requested_within(&subscriptions, CLOSED_RESUBSCRIBE_DELAY).await,
+            "a second close in a row must wait longer than the base delay"
+        );
+        assert!(
+            rebuild_requested_within(&subscriptions, CLOSED_RESUBSCRIBE_DELAY).await,
+            "the second retry uses the doubled delay"
+        );
+
+        // Authentication succeeds, so a later close starts over.
+        let authenticated = install("authenticated").await;
+        assert!(subscriptions.mark_eose(&relay_url, &authenticated).await);
+        subscriptions
+            .closed(&relay_url, &authenticated, "auth-required: session expired")
+            .await;
+        assert!(
+            rebuild_requested_within(&subscriptions, CLOSED_RESUBSCRIBE_DELAY).await,
+            "EOSE must reset the backoff"
+        );
     }
 
     #[tokio::test]
@@ -2603,7 +2705,7 @@ mod tests {
         }
 
         let (_monitor_sender, monitor_notifications) = broadcast::channel(8);
-        let mut relay_notifications = client.notification_receiver();
+        let mut relay_notifications = client.notifications();
         let monitor_handle = tokio::spawn(run_live_subscription_monitor(
             monitor_notifications,
             client.clone(),
@@ -2669,7 +2771,7 @@ mod tests {
         subscriptions.invalidate_all_for_rebuild().await;
 
         let (_monitor_sender, monitor_notifications) = broadcast::channel(8);
-        let mut relay_notifications = client.notification_receiver();
+        let mut relay_notifications = client.notifications();
         let monitor_handle = tokio::spawn(run_live_subscription_monitor(
             monitor_notifications,
             client.clone(),
@@ -2747,75 +2849,6 @@ mod tests {
         assert_eq!(status.total_configured, 2);
 
         client.disconnect().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_relay_client_receives_events() {
-        use nostr_sdk::local_relay::MockRelay;
-        use std::time::Duration;
-
-        // Start a mock relay
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
-
-        // Create two clients: one to send events, one to receive
-        let receiver_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        // Setup receiver client
-        let receiver_config = test_relay_config(vec![relay_url.to_string()]);
-        let receiver = RelayClient::new(receiver_keys.clone(), receiver_config)
-            .await
-            .unwrap();
-
-        receiver.client.add_relay(&relay_url).await.unwrap();
-        receiver.client.connect().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Subscribe to text notes (kind 1) for testing
-        let filter = Filter::new().kind(Kind::TextNote).limit(10);
-        receiver.client.subscribe(filter).await.unwrap();
-
-        // Get notification receiver before sending
-        let mut notifications = receiver.notifications();
-
-        // Setup sender client
-        let sender = Client::builder()
-            .authenticator(SignerAuthenticator::new(sender_keys.clone()))
-            .build();
-        sender.add_relay(&relay_url).await.unwrap();
-        sender.connect().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Send a text note
-        let event_builder = EventBuilder::new(Kind::TextNote, "Hello from mock relay test!");
-        sender
-            .send_event(&event_builder.finalize(&sender_keys).unwrap())
-            .await
-            .unwrap();
-
-        // Wait for the event to arrive
-        let received = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                match notifications.recv().await {
-                    Ok(ClientNotification::Event { event, .. }) => {
-                        if event.kind == Kind::TextNote {
-                            return Some(event);
-                        }
-                    }
-                    Ok(_) => continue,
-                    Err(_) => return None,
-                }
-            }
-        })
-        .await;
-
-        assert!(received.is_ok(), "Should receive event within timeout");
-        let event = received.unwrap().expect("Should have received an event");
-        assert_eq!(event.content, "Hello from mock relay test!");
-
-        receiver.disconnect().await.unwrap();
-        sender.disconnect().await;
     }
 
     #[tokio::test]
