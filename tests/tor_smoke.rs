@@ -23,7 +23,6 @@ async fn live_onion_relay_delivers_eose() {
     .unwrap();
     let keys = Keys::generate();
     let client = RelayClient::new(keys.clone(), config).await.unwrap();
-    let mut notifications = client.notifications();
     let connected = client.connect().await;
     if connected.is_err() {
         client.disconnect().await.unwrap();
@@ -35,12 +34,9 @@ async fn live_onion_relay_delivers_eose() {
         "live Tor subscription could not be installed"
     );
     let eose = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let ClientNotification::Message { message, .. } = notifications.recv().await.unwrap()
-                && matches!(*message, RelayMessage::EndOfStoredEvents(_))
-            {
-                break;
-            }
+        while !client.is_receiving().await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            client.refresh_status().await;
         }
     })
     .await;

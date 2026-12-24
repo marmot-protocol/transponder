@@ -606,8 +606,6 @@ Under cache pressure, below-limit keys may be evicted to admit new keys. That re
 | `transponder_relays_connected` | Gauge | `type` | Currently connected relays |
 | `transponder_relay_live_subscriptions` | Gauge | - | Relays with a live gift-wrap subscription that can deliver triggers |
 | `transponder_relays_configured` | Gauge | `type` | Configured relays |
-| `transponder_relay_notifications_lagged_total` | Counter | - | Number of times the relay notification receiver reported lag |
-| `transponder_relay_notifications_dropped_total` | Counter | - | Total relay notifications dropped because the receiver lagged |
 | `transponder_relay_backlog_events_ignored_total` | Counter | - | Stored, pre-EOSE, or stale-subscription relay events ignored before processing |
 | `transponder_relay_subscription_lookback_seconds` | Gauge | - | Timestamp-filter lookback retained for the NIP-59 timestamp randomization window |
 

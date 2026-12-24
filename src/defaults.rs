@@ -20,7 +20,8 @@ pub const DEFAULT_RATE_LIMIT_PER_HOUR: u32 = 5000;
 
 /// Default global limit on gift-wrap unwraps plus token decrypts per minute.
 ///
-/// Admits 800 one-recipient triggers or 48 full 32-recipient triggers a minute.
+/// Admits at most 800 one-recipient triggers, or 48 full 32-chunk triggers, a
+/// minute. Each `marmot-push-v1` padding chunk costs as much as a recipient.
 pub const DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_MINUTE: u32 = 1_600;
 
 /// Default global limit on gift-wrap unwraps plus token decrypts per hour.

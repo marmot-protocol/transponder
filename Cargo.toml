@@ -8,7 +8,7 @@ license = "MIT"
 
 [features]
 default = []
-tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:async-wsocket", "dep:tokio-tungstenite", "dep:futures"]
+tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:tokio-tungstenite", "dep:futures"]
 
 [dependencies]
 # Async runtime
@@ -20,11 +20,12 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # Nostr
 nostr-sdk = { version = "=0.45.4", default-features = false, features = ["ring", "rustls-tls-webpki-roots"] }
 nostr = { version = "0.45.5", features = ["nip59"] }
+# The WebSocket message type of nostr-sdk's transport trait.
+async-wsocket = { version = "0.17", default-features = false }
 
 # Optional embedded Tor transport. Keep the runtime and TLS backend explicit.
 arti-client = { version = "0.47", optional = true, default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "static-sqlite"] }
 tor-rtcompat = { version = "0.47", optional = true, default-features = false, features = ["tokio", "rustls"] }
-async-wsocket = { version = "0.17", optional = true, default-features = false }
 tokio-tungstenite = { version = "0.28", optional = true, default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 futures = { version = "0.3", optional = true }
 
@@ -139,6 +140,7 @@ nostr-sdk = { version = "=0.45.4", default-features = false, features = ["local-
 getrandom = "0.3"
 wiremock = "0.6"
 
-# Preserve loss reporting until upstream exposes a fallible notification API.
+# Keeps rejected relay messages out of the SDK's logs; see
+# vendor/nostr-sdk/TRANSPONDER-PATCH.md.
 [patch.crates-io]
 nostr-sdk = { path = "vendor/nostr-sdk" }

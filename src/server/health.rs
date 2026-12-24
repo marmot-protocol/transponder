@@ -757,16 +757,21 @@ mod tests {
         let _ = server_task.await;
     }
 
-    /// Stand in for the event loop marking a relay's live subscription live
-    /// at EOSE, then refresh the cached status `/ready` reads.
-    async fn mark_relay_live(relay_client: &RelayClient, relay_url: &RelayUrl) {
-        let subscriptions = relay_client.gift_wrap_subscriptions();
-        let id = SubscriptionId::new("live");
-        subscriptions
-            .replace_pending(relay_url.clone(), id.clone())
-            .await;
-        assert!(subscriptions.mark_eose(relay_url, &id).await);
-        relay_client.refresh_status().await;
+    /// Subscribe, and wait until the relay's EOSE makes the subscription live
+    /// in the cached status `/ready` reads.
+    async fn mark_relay_live(relay_client: &RelayClient) {
+        relay_client
+            .subscribe(Keys::generate().public_key())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !relay_client.is_receiving().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                relay_client.refresh_status().await;
+            }
+        })
+        .await
+        .expect("the relay must answer the live subscription with EOSE");
     }
 
     #[tokio::test]
@@ -836,7 +841,7 @@ mod tests {
         assert!(body.relays_connected);
         assert!(!body.relays_subscribed);
 
-        mark_relay_live(&relay_client, &relay_url).await;
+        mark_relay_live(&relay_client).await;
         let response = client.get(&url).send().await.unwrap();
         assert_eq!(response.status(), 200);
         let body: ReadyResponse = response.json().await.unwrap();
@@ -871,7 +876,7 @@ mod tests {
         let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
         // Connect to the relay so is_connected() returns true
         relay_client.connect().await.unwrap();
-        mark_relay_live(&relay_client, &relay_url).await;
+        mark_relay_live(&relay_client).await;
 
         // Create mock APNs client that is configured
         let apns_config = ApnsConfig {
@@ -947,7 +952,7 @@ mod tests {
 
         let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
         relay_client.connect().await.unwrap();
-        mark_relay_live(&relay_client, &relay_url).await;
+        mark_relay_live(&relay_client).await;
 
         let apns_config = ApnsConfig {
             enabled: true,

@@ -13,7 +13,7 @@ WORKDIR /app
 
 # Copy manifests
 COPY Cargo.toml Cargo.lock ./
-# SDK patch preserves observable notification-channel overflow.
+# Patched SDK; see vendor/nostr-sdk/TRANSPONDER-PATCH.md.
 COPY vendor/nostr-sdk ./vendor/nostr-sdk
 
 # Create a dummy main.rs to build dependencies
