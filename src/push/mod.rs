@@ -10,7 +10,19 @@ pub use apns::ApnsClient;
 pub use dispatcher::PushDispatcher;
 pub use fcm::FcmClient;
 
+use std::time::Duration;
+
 use serde::de::DeserializeOwned;
+
+/// Longest wait for a provider connection to open: DNS, TCP and TLS.
+///
+/// The time is divided between the provider's addresses, so a dead one does not
+/// use it all up. Nothing has been sent yet when it runs out, so the push is
+/// tried once more (see [`retry::with_transport_retry`]).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest wait for a provider request, including the connection.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum number of bytes read from a provider error response before JSON
 /// parsing.
@@ -38,6 +50,13 @@ pub(crate) enum BoundedJsonBodyError {
     TooLarge,
     Read(reqwest::Error),
     Parse,
+}
+
+/// Start building a provider's HTTP client with the timeouts both share.
+fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
 }
 
 /// Read at most `max_bytes` of a response body and deserialize the bounded
@@ -107,8 +126,12 @@ fn auth_jwt_iat_exp(now_secs: u64, max_lifetime_secs: u64) -> (u64, u64) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
+    use crate::metrics::Metrics;
     use serde::Deserialize;
+    use tokio::time::timeout;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -181,6 +204,49 @@ mod tests {
 
         let parsed = parse_body(body).await;
         assert_eq!(parsed, Some(TestError { reason }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_that_does_not_answer_is_given_up() {
+        // The kernel accepts connections to it, but nothing answers them.
+        let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = provider.local_addr().unwrap();
+        let metrics = Metrics::new().unwrap();
+        let expiry = SystemTime::now() + Duration::from_secs(3600);
+        let config = serde_json::from_str("{}").unwrap();
+        let mut apns = ApnsClient::with_metrics(config, metrics.clone())
+            .await
+            .unwrap();
+        apns.seed_token("token", expiry).await;
+        let config = serde_json::from_str(r#"{"project_id": "project"}"#).unwrap();
+        let mut fcm = FcmClient::with_metrics(config, metrics.clone())
+            .await
+            .unwrap();
+        fcm.seed_token("token", expiry).await;
+
+        // The request gets no answer, and then the TLS connection never opens.
+        for scheme in ["http", "https"] {
+            metrics.push_retries_total.reset();
+            apns.test_base_url = Some(format!("{scheme}://{address}"));
+            fcm.test_fcm_api_base_url = Some(format!("{scheme}://{address}"));
+            let pushes = async {
+                tokio::join!(
+                    apns.send("aa".to_string().into(), None),
+                    fcm.send("aa".to_string().into(), None),
+                )
+            };
+            let (apns, fcm) = timeout(Duration::from_secs(60), pushes)
+                .await
+                .expect("both give up");
+            assert!(apns.is_err() && fcm.is_err());
+        }
+
+        // Without a connection nothing was sent, so each push was tried again.
+        for platform in ["apns", "fcm"] {
+            let retries = &metrics.push_retries_total;
+            let retries = retries.with_label_values(&[platform, "transport"]).get();
+            assert_eq!(retries, 1, "{platform}");
+        }
     }
 
     #[test]

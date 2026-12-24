@@ -5,6 +5,7 @@
 ### Fixed
 
 - Valid triggers are no longer lost when several relays carry them or when many arrive at once. The Nostr SDK remembered an event ID before Transponder knew whether that relay's subscription was live, so a relay that had not sent EOSE yet, for example just after a reconnect, could hide the copy a live relay delivered. The SDK also passed events on through a channel that dropped them when the event loop fell behind: in a test burst of 1,000 triggers from one relay, 26% were processed. Transponder now takes gift wraps from each relay connection itself, in the order the relay sent them. When it is busy it reads relays more slowly instead of dropping events; only a relay left unread for about a minute times out and reconnects ([#419](https://github.com/marmot-protocol/transponder/pull/419)).
+- Pushes are no longer lost when one of a provider's addresses does not answer. Opening a connection to APNs or FCM had no time limit of its own, so one dead address used up the whole 30-second request timeout, and every push waiting for that connection was dropped. A connection now has 10 seconds to open, divided between the provider's addresses, and a push whose connection does not open is tried once more ([#421](https://github.com/marmot-protocol/transponder/pull/421)).
 
 ### Removed
 

@@ -453,7 +453,7 @@ impl FcmClient {
 
     /// Create a new FCM client with metrics.
     pub async fn with_metrics(config: FcmConfig, metrics: Metrics) -> Result<Self> {
-        let http_client = Client::builder().timeout(Duration::from_secs(30)).build()?;
+        let http_client = crate::push::http_client_builder().build()?;
 
         // Load service account if configured
         let (service_account, encoding_key) = if !config.service_account_path.is_empty() {

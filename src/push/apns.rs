@@ -266,9 +266,8 @@ impl ApnsClient {
     /// Create a new APNs client with metrics.
     pub async fn with_metrics(config: ApnsConfig, metrics: Metrics) -> Result<Self> {
         let request_parts = ApnsRequestParts::for_config(&config)?;
-        let http_client = Client::builder()
+        let http_client = crate::push::http_client_builder()
             .http2_prior_knowledge()
-            .timeout(Duration::from_secs(30))
             .build()?;
 
         // Load encoding key for token auth
