@@ -26,7 +26,7 @@ MIP-05 support was retired on October 13, 2026. The [`release/mip05-v1`](https:/
 
 - **No persisted secrets or message/user content**: Device tokens, trigger plaintext, content hashes, message content, group identifiers, and recipient linkage are never persisted
 - **Cannot learn**: Message content, sender/recipient identities, or group membership
-- **Minimal metadata**: Only knows that a notification event occurred
+- **Minimal metadata**: Learns which device to wake and when, and remembers that for little more than an hour, in memory only ([Memory of Past Triggers](#memory-of-past-triggers))
 
 ## Requirements
 
@@ -105,7 +105,7 @@ shutdown_timeout_secs = 10
 # Rate limiting to prevent spam and replay attacks. Size fields must be >= 1;
 # a value of 0 is rejected at startup (it previously either silently swapped in
 # the default or rejected every event).
-# max_rate_limit_cache_size = 100000           # Tracked keys per limiter, not total timestamps
+# max_rate_limit_cache_size = 100000           # Tokens remembered per limiter, about 150 bytes each
 # max_tokens_per_event = 32                    # Per trigger; may be lowered, protocol max is 32
 # encrypted_token_rate_limit_per_minute = 240  # Per encrypted token (replay protection)
 # encrypted_token_rate_limit_per_hour = 5000
@@ -235,46 +235,24 @@ aggregate server traffic; the global hourly default is already at its ceiling.
 TOML and environment overrides above these ceilings fail at startup with the
 offending field's name.
 
+A limit holds in any 60 seconds or 60 minutes, not per calendar minute or hour.
+Uses are counted in slots of 10 seconds and 10 minutes, and each use counts until
+its whole slot is out of the window. A limit that was reached therefore lifts
+60 to 70 seconds, or 60 to 70 minutes, after the uses that filled it.
+
 Keep `global_unwrap_rate_limit_per_hour` at least 60 times
-`global_unwrap_rate_limit_per_minute`, as the defaults do. Hits stay in the
-hourly window for an hour, so with a higher minute limit a flood can fill that
-window, and pushes stay blocked long after the flood ends. At the hourly
-ceiling, that means a minute limit of at most 1,666.
+`global_unwrap_rate_limit_per_minute`, as the defaults do. The hourly limit counts
+work for an hour, so with a higher minute limit a flood can use it up, and pushes
+stay blocked long after the flood ends. At the hourly ceiling, that means a minute
+limit of at most 1,666.
 
-Rate-limit storage depends on admitted traffic. The global budget charges once
-before gift-wrap unwrap and once per token decrypt. If the decrypt charge is
-refused, the encrypted-token reservation is refunded; the device-token limiter
-is charged only after decryption. The maximum 32 chunks per trigger therefore
-cannot turn one global charge into 32 retained hits in each token limiter.
-Successful token admission can retain a hit in **both** token limiters.
-
-`global_unwrap_rate_limit_per_hour` is the main control on aggregate admitted-hit
-growth, together with its minute limit. For any limiter, a key's retained record
-count is bounded by `min(per_hour, 60 × per_minute)`, using one deque shared by
-both windows. The policy ceilings cap each token key at 10,000 records and the
-single global key at 100,000 records; lower minute limits can tighten these
-bounds. `max_rate_limit_cache_size` caps tracked keys separately, at up to
-1,000,000 keys in **each** token limiter.
-
-For capacity planning with regular cleanup and promptly completed processing,
-token histories typically cover about one to two hours of global admissions
-per limiter. Using two hours for each token limiter plus the global deque gives
-an approximate working set of `5 × G` records, where
-`G = min(global_per_hour, 60 × global_per_minute)`: roughly 11.5 MB at defaults
-or 12 MB at the global ceilings, at 24 bytes per `(Instant, u64)` record.
-This estimate excludes in-flight reservations and allocation overhead; it is
-not a hard byte limit. Cleanup runs every 60 seconds and scans at most 1,000
-entries per shard, so stale records can await a later scan. Pruning shrinks
-substantially oversized deques, but map nodes and spare deque capacity still add
-allocation overhead.
-Lower global rates to reduce aggregate growth, and lower cache sizes/per-token
-rates to reduce metadata and individual deque capacity on smaller hosts.
-
-`max_rate_limit_cache_size` is an aggregate key budget per limiter. Large
-caches are sharded for lock locality, and a new key can be rejected when its
-routed shard has no stale or below-limit victim even if sibling shards still
-have free entries. Size the cache with that stripe-local admission behavior in
-mind.
+`max_rate_limit_cache_size` caps how many tokens each of the two token limiters
+remembers, at most 1,000,000. A token takes about 150 bytes, however often it is
+used, so a full limiter takes about 15 MB at the default size and 150 MB at the
+maximum. When a limiter is full, a new token replaces the one unused for longest
+that is below its limits. The replaced token can then be used up to its limits
+again. If the 32 tokens unused for longest are all at a limit, the new token is
+rate limited instead.
 
 ### Environment Variables
 
@@ -571,13 +549,13 @@ Transponder exposes Prometheus metrics at `/metrics` on the health server port (
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `transponder_tokens_rate_limited_total` | Counter | `type`, `reason` | Tokens skipped due to rate limiting |
-| `transponder_rate_limit_cache_size` | Gauge | `type` | Current rate limit cache size in tracked keys, not stored timestamps |
-| `transponder_rate_limit_evictions_total` | Counter | `type` | Stale rate limit entries removed during cleanup |
-| `transponder_rate_limit_admission_evictions_total` | Counter | `type` | Rate limit entries evicted on the admission hot path to admit a new key |
+| `transponder_rate_limit_cache_size` | Gauge | `type` | Tokens the limiter currently remembers |
+| `transponder_rate_limit_evictions_total` | Counter | `type` | Tokens forgotten because they were unused for over an hour |
+| `transponder_rate_limit_admission_evictions_total` | Counter | `type` | Tokens forgotten early to make room for a new one |
 
 Label values: `type` = `encrypted_token` or `device_token`; `reason` = `minute`, `hour`, or `capacity`
 
-Under cache pressure, below-limit keys may be evicted to admit new keys. That resets their sliding-window hit counts (a precision trade-off, not a bypass). Capacity is enforced per routed shard, so a key can be rejected with `reason="capacity"` while other shards still have room; monitor `transponder_rate_limit_admission_evictions_total` and `transponder_tokens_rate_limited_total{reason="capacity"}` to size `max_rate_limit_cache_size`.
+A full limiter forgets tokens that are below their limits to make room for new ones, and their use counts start again at zero. A new token is rejected with `reason="capacity"` only when the tokens unused for longest are all at a limit. If `transponder_rate_limit_admission_evictions_total` or `transponder_tokens_rate_limited_total{reason="capacity"}` keeps growing, raise `max_rate_limit_cache_size`.
 
 `outcome` values vary by metric group:
 - Event processing: `processed`, `duplicate`, `failed`
@@ -712,6 +690,21 @@ The `marmot-push-v2` KEM private keys are equally sensitive: each one decrypts e
 - **Do not publish** the health or metrics port directly to the public internet unless you have a clear access-control plan
 - **Outbound policy**: Allow HTTPS egress to relays, APNs, and FCM; onion relay support may require broader Tor-compatible egress
 - **Tor is opt-in**: The default build rejects onion relay configuration unless you compile with `--features tor`
+
+### Memory of Past Triggers
+
+To ignore repeated triggers and to limit rates, the server remembers a little about past triggers. All of it is in memory only and gone after a restart. None of it is logged, and the metrics only count entries.
+
+| Remembered | As | What it could link | For how long |
+|---|---|---|---|
+| Gift wraps | Event ID, which is public | Copies of the same gift wrap | Until 35,000 newer ones have arrived |
+| Processed triggers | Version and SHA-256 hash of the content | Copies of the same trigger | `dedup_retention_secs`, 5 minutes by default, and until a cleanup reaches it |
+| Encrypted tokens | Keyed hash and use counts | Triggers that carry the same encrypted token, such as those of one group for one device | At most 71 minutes after the last use |
+| Device tokens | Keyed hash of platform and token, and use counts | All pushes to one app installation, from any group and for any account on it | At most 71 minutes after the last use |
+
+- The key of the hashes is random, never leaves the process, and is a different one for each limiter and after every restart. Without it, a hash cannot be matched to a token.
+- The use counts say how many uses fell into each 10 seconds of the last minute of use and each 10 minutes of its last hour. The limits need this much: with coarser counts, a device that reached a limit would stay blocked for longer.
+- A cleanup runs every minute. It removes up to 1,000 processed triggers that are due and every token that is, whatever the other traffic is.
 
 ### Logging Security
 

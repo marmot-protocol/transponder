@@ -913,12 +913,12 @@ impl Metrics {
     ///
     /// `cache_type` should be "encrypted_token" or "device_token".
     /// `reason` should be "minute", "hour", or "capacity".
-    pub fn record_rate_limited(&self, cache_type: &str, reason: Option<&str>) {
+    pub fn record_rate_limited(&self, cache_type: &str, reason: &str) {
         if !self.enabled {
             return;
         }
         self.tokens_rate_limited_total
-            .with_label_values(&[cache_type, reason.unwrap_or("unknown")])
+            .with_label_values(&[cache_type, reason])
             .inc();
     }
 
@@ -1670,8 +1670,8 @@ mod tests {
         let metrics = Metrics::new().unwrap();
 
         // Verify rate limit metrics exist by exercising them
-        metrics.record_rate_limited("encrypted_token", Some("minute"));
-        metrics.record_rate_limited("device_token", Some("hour"));
+        metrics.record_rate_limited("encrypted_token", "minute");
+        metrics.record_rate_limited("device_token", "hour");
 
         let families = metrics.registry.gather();
         let rate_limit_metric = families
@@ -1684,11 +1684,10 @@ mod tests {
     fn test_record_rate_limited() {
         let metrics = Metrics::new().unwrap();
 
-        metrics.record_rate_limited("encrypted_token", Some("minute"));
-        metrics.record_rate_limited("encrypted_token", Some("minute"));
-        metrics.record_rate_limited("encrypted_token", Some("hour"));
-        metrics.record_rate_limited("device_token", Some("minute"));
-        metrics.record_rate_limited("device_token", None);
+        metrics.record_rate_limited("encrypted_token", "minute");
+        metrics.record_rate_limited("encrypted_token", "minute");
+        metrics.record_rate_limited("encrypted_token", "hour");
+        metrics.record_rate_limited("device_token", "minute");
 
         // Verify counters incremented correctly
         let encrypted_minute = metrics
@@ -1703,15 +1702,10 @@ mod tests {
             .tokens_rate_limited_total
             .with_label_values(&["device_token", "minute"])
             .get();
-        let device_unknown = metrics
-            .tokens_rate_limited_total
-            .with_label_values(&["device_token", "unknown"])
-            .get();
 
         assert_eq!(encrypted_minute, 2);
         assert_eq!(encrypted_hour, 1);
         assert_eq!(device_minute, 1);
-        assert_eq!(device_unknown, 1);
     }
 
     #[test]

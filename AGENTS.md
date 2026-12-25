@@ -131,9 +131,10 @@ src/
 - Concurrent push dispatch (doesn't wait for completion)
 
 ### Rate Limiting (rate_limiter.rs)
-- Uses per-minute and per-hour sliding windows with bounded key cardinality
-- `max_rate_limit_cache_size` is an aggregate tracked-key budget per limiter
-- Large caches are sharded for lock locality; admission is stripe-local, so a key can be rejected when its stripe has no safe victim even if sibling stripes have free capacity
+- Limits hold in any 60 seconds and any 60 minutes; a use counts for up to a sixth longer (70 seconds, 70 minutes), never shorter
+- Remembers per key a hash that means nothing outside the process, and use counts for slots of 10 seconds and 10 minutes: never the key itself or the exact time of a use. Forgets a key at most 71 minutes after its last use
+- `charge` returns a `Charge` that refunds the use when dropped; call `keep` once the work it pays for is on its way
+- A full limiter forgets the key with the oldest last use, but never one at a limit; a new key is rejected with `capacity` when the 32 oldest are all at one
 
 ### Push Dispatcher (push/dispatcher.rs)
 - Each configured provider has its own lane: a bounded queue (10,000), a queue loop, an active-request semaphore (100) and a live-task semaphore (200), so a throttled or failing provider cannot stall the other

@@ -47,16 +47,12 @@ shutdown_timeout_secs = 10
 # dedup_retention_secs = 300
 
 # Maximum tracked keys for each rate limit cache (encrypted_token and device_token).
-# Caps key cardinality separately from admitted-hit storage. Global crypto
-# rates control aggregate traffic; token rates bound each key's hit deque.
-# See the README rate-limit memory model for sizing and allocation caveats.
-# Large caches are sharded for lock locality. At shard capacity, new keys evict
-# stale or below-limit entries from their routed shard when possible. If no safe
-# same-shard eviction candidate exists, the new key is rate limited even if
-# another shard has room.
+# A key takes about 150 bytes, however often it is used. When a cache is full, a
+# new key replaces the one unused for longest that is below its limits. If the
+# keys unused for longest are all at a limit, the new key is rate limited.
 # Must be >= 1; a value of 0 is rejected at startup (it was previously swapped
 # for the 100000 default silently, per limiter).
-# Default: 100000 entries per cache
+# Default: 100000 keys per cache
 # max_rate_limit_cache_size = 100000
 
 # Maximum encrypted tokens accepted in a single notification event.
