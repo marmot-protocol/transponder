@@ -146,29 +146,30 @@ impl ServerKemKeypair {
     ///
     /// The public key is recomputed with X-Wing's deterministic key
     /// generation, so only the seed needs to be stored.
-    pub fn from_seed(seed: Zeroizing<[u8; SERVER_KEM_PRIVATE_KEY_SIZE]>) -> Result<Self> {
+    #[must_use]
+    pub fn from_seed(seed: Zeroizing<[u8; SERVER_KEM_PRIVATE_KEY_SIZE]>) -> Self {
         let (public_key, private_key) =
-            HpkeRustCrypto::kem_key_gen_derand(KemAlgorithm::XWingDraft06, seed.as_ref()).map_err(
-                |_| Error::Crypto("Invalid marmot-push-v2 server KEM private key".to_string()),
-            )?;
+            HpkeRustCrypto::kem_key_gen_derand(KemAlgorithm::XWingDraft06, seed.as_ref())
+                .expect("any 32 bytes are an X-Wing private key");
         // The provider echoes the seed back as the private key; drop that copy
         // through a zeroizing wrapper rather than leaving it on the heap.
         drop(Zeroizing::new(private_key));
-        let public_key: Box<[u8; SERVER_KEM_PUBLIC_KEY_SIZE]> =
-            public_key.into_boxed_slice().try_into().map_err(|_| {
-                Error::Crypto("marmot-push-v2 KEM produced a malformed public key".to_string())
-            })?;
+        let public_key: Box<[u8; SERVER_KEM_PUBLIC_KEY_SIZE]> = public_key
+            .into_boxed_slice()
+            .try_into()
+            .expect("an X-Wing public key has a fixed size");
         let key_id = server_key_id(&public_key);
 
-        Ok(Self {
+        Self {
             seed,
             public_key,
             key_id,
-        })
+        }
     }
 
     /// Generate a fresh keypair from the operating system RNG.
-    pub fn generate() -> Result<Self> {
+    #[must_use]
+    pub fn generate() -> Self {
         let mut seed = Zeroizing::new([0u8; SERVER_KEM_PRIVATE_KEY_SIZE]);
         rand::rng().fill_bytes(seed.as_mut());
         Self::from_seed(seed)
@@ -182,7 +183,7 @@ impl ServerKemKeypair {
                 "marmot-push-v2 server KEM private key must be 64 hex characters".to_string(),
             )
         })?;
-        Self::from_seed(seed)
+        Ok(Self::from_seed(seed))
     }
 
     /// The 1,216-byte `server_kem_pk` clients seal tokens to.
@@ -433,9 +434,7 @@ mod tests {
     }
 
     fn keyring(server_pubkey: [u8; 32], count: usize) -> PushV2Keyring {
-        let keys = (0..count)
-            .map(|_| ServerKemKeypair::generate().unwrap())
-            .collect();
+        let keys = (0..count).map(|_| ServerKemKeypair::generate()).collect();
         PushV2Keyring::new(server_pubkey, keys).unwrap()
     }
 
@@ -544,10 +543,10 @@ mod tests {
     #[test]
     fn grace_retained_keys_still_decrypt() {
         let server_pubkey = spec_server_pubkey();
-        let old = ServerKemKeypair::generate().unwrap();
+        let old = ServerKemKeypair::generate();
         let old_pk = *old.public_key();
         let old_seed = Zeroizing::new(*old.seed);
-        let new = ServerKemKeypair::generate().unwrap();
+        let new = ServerKemKeypair::generate();
         let new_pk = *new.public_key();
 
         // Before rotation the old key is active.
@@ -561,7 +560,7 @@ mod tests {
         // After rotation the new key is active and the old one is retained.
         let after = PushV2Keyring::new(
             server_pubkey,
-            vec![new, ServerKemKeypair::from_seed(old_seed).unwrap()],
+            vec![new, ServerKemKeypair::from_seed(old_seed)],
         )
         .unwrap();
         assert_eq!(after.active().public_key(), &new_pk);
@@ -584,8 +583,8 @@ mod tests {
 
     #[test]
     fn parse_keyring_text() {
-        let a = ServerKemKeypair::generate().unwrap();
-        let b = ServerKemKeypair::generate().unwrap();
+        let a = ServerKemKeypair::generate();
+        let b = ServerKemKeypair::generate();
         let text = format!(
             "# active\n{}\n\n  # retired 2026-12-01\n{}  # trailing comment\n",
             a.seed_hex().as_str(),
@@ -607,7 +606,7 @@ mod tests {
 
     #[test]
     fn parse_errors_and_debug_never_echo_seeds() {
-        let a = ServerKemKeypair::generate().unwrap();
+        let a = ServerKemKeypair::generate();
         let seed = a.seed_hex();
         let mut corrupted = seed.to_string();
         corrupted.push('0');

@@ -37,7 +37,9 @@ chacha20poly1305 = "0.10.1"
 # itself is now a dev-dependency (reference implementation for test vectors).
 hmac = "0.12.1"
 sha2 = "0.10.9"
-secp256k1 = { version = "0.29", features = ["rand", "std"] }
+# The version that nostr uses. With another one, the library would be built twice,
+# and the server's key would not fit both.
+secp256k1 = "0.30"
 # Marmot Push v2: RFC 9180 HPKE Base mode over MLKEM768-X25519 (X-Wing,
 # kem_id 0x647a) / HKDF-SHA384 / ChaCha20Poly1305. The same hpke-rs provider
 # the MDK reference client uses, so both sides run one implementation of the
