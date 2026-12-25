@@ -36,7 +36,7 @@ Zeroization ensures sensitive data is overwritten with zeros when no longer need
 |------|----------|------|
 | `TokenPayload::device_token` | `crypto/token.rs` | Struct field |
 | `UnwrappedNotification::content`, `ParsedTrigger::content` | `crypto/nip59.rs` | Struct field |
-| Token strings in dispatcher | `push/dispatcher.rs` | Local/message |
+| Token strings in dispatcher | `push/dispatcher/` | Local/message |
 
 ## Implementation
 
@@ -73,6 +73,11 @@ Ensure existing tests pass with zeroization enabled.
 
 ## Coverage and residual gaps
 
+### Server key
+
+Everything that needs the server's Nostr key holds it as nostr's `Keys` or
+`SecretKey`. Both erase it on drop.
+
 ### HKDF PRK (Priority 1)
 
 `decrypt` performs the HKDF-SHA256 extract and expand steps manually with
@@ -98,12 +103,6 @@ no zeroize integration:
   has absorbed the ECDH shared secret). `finalize()` consumes them, but their
   memory is released without being wiped.
 - The same applies to transient SHA-256 compression state on the stack.
-- The server's Nostr identity key is also held by `nostr-sdk`'s `Keys` type for
-  NIP-59 unwraps and relay signing. `Keys` has no zeroize-on-drop support, so
-  that long-lived copy cannot currently be erased by Transponder. The local
-  `Nip59Handler` is deliberately non-`Clone`, but a complete fix requires
-  upstream zeroization support in `nostr-sdk`.
-
 - `marmot-push-v2` KEM seeds are held in `Zeroizing` buffers, and the
   decrypted plaintext is zeroized after parsing. hpke-rs wipes its
   `HpkePrivateKey` copy and key-schedule context on drop, and Transponder
@@ -131,7 +130,7 @@ All verification steps completed successfully:
   extract/expand) and demoted `hkdf` to a dev-dependency
 - `src/crypto/token.rs` - Wrapped the device token and local variables, derived
   the encryption key via manual HKDF so the PRK is a `Zeroizing` buffer
-- `src/push/dispatcher.rs` - Wrapped token strings in `Zeroizing<String>`
+- `src/push/dispatcher/` - Wrapped token strings in `Zeroizing<String>`
 
 ## Security Notes
 

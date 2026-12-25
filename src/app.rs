@@ -11,7 +11,6 @@ use tokio::task::JoinSet;
 use tokio::time::sleep;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, error, info, warn};
-use zeroize::Zeroizing;
 
 use crate::config::AppConfig;
 use crate::crypto::{Nip59Handler, TokenDecryptor};
@@ -250,11 +249,7 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
 
     // Initialize crypto handlers
     let nip59_handler = Nip59Handler::new(keys.clone());
-    // Convert nostr_sdk SecretKey to secp256k1 SecretKey for TokenDecryptor
-    let secret_bytes = Zeroizing::new(keys.secret_key().to_secret_bytes());
-    let mut secp_secret_key = secp256k1::SecretKey::from_slice(secret_bytes.as_ref())
-        .context("Failed to create secp256k1 secret key")?;
-    let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+    let token_decryptor = TokenDecryptor::new(&keys);
     let push_v2_keyring = load_push_v2_keyring(&mut config.server, &keys)?;
     match &push_v2_keyring {
         Some(keyring) => info!(
@@ -510,10 +505,7 @@ mod tests {
     fn test_event_processor_with_keys() -> (Arc<EventProcessor>, Keys) {
         let keys = Keys::generate();
         let nip59_handler = Nip59Handler::new(keys.clone());
-        let mut secp_secret_key =
-            secp256k1::SecretKey::from_slice(&keys.secret_key().to_secret_bytes())
-                .expect("valid secret key");
-        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+        let token_decryptor = TokenDecryptor::new(&keys);
         let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
         (
             Arc::new(

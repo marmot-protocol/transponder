@@ -850,10 +850,7 @@ mod tests {
 
     fn create_processor(server_keys: &Keys) -> EventProcessor {
         let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let mut secp_secret_key =
-            secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
-                .expect("valid secret key");
-        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+        let token_decryptor = TokenDecryptor::new(server_keys);
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             None,
             None,
@@ -864,10 +861,7 @@ mod tests {
 
     fn create_processor_with_cache_size(server_keys: &Keys, cache_size: usize) -> EventProcessor {
         let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let mut secp_secret_key =
-            secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
-                .expect("valid secret key");
-        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+        let token_decryptor = TokenDecryptor::new(server_keys);
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             None,
             None,
@@ -895,10 +889,7 @@ mod tests {
 
     fn builder_with_apns(server_keys: &Keys) -> (EventProcessorBuilder, Metrics) {
         let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let mut secp_secret_key =
-            secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
-                .expect("valid secret key");
-        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+        let token_decryptor = TokenDecryptor::new(server_keys);
         let metrics = Metrics::new();
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             Some(mock_apns()),
@@ -925,10 +916,7 @@ mod tests {
         rate_limit_config: TokenRateLimitConfig,
     ) -> (EventProcessor, Metrics) {
         let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let mut secp_secret_key =
-            secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
-                .expect("valid secret key");
-        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+        let token_decryptor = TokenDecryptor::new(server_keys);
         let metrics = Metrics::new();
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             Some(mock_apns()),
@@ -1458,10 +1446,7 @@ mod tests {
         let server_keys = Keys::generate();
         let sender_keys = Keys::generate();
         let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let mut secp_secret_key =
-            secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
-                .expect("valid secret key");
-        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+        let token_decryptor = TokenDecryptor::new(&server_keys);
         let metrics = Metrics::new();
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             Some(mock_apns()),
@@ -1900,10 +1885,7 @@ mod tests {
         rate_limit_config: TokenRateLimitConfig,
     ) -> EventProcessor {
         let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let mut secp_secret_key =
-            secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
-                .expect("valid secret key");
-        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+        let token_decryptor = TokenDecryptor::new(server_keys);
         // Wire a configured APNs mock so APNs tokens are genuinely dispatchable.
         // With no client the #177 pre-charge filter would (correctly) drop and
         // refund every APNs token as "unconfigured", so the device/encrypted
@@ -2106,10 +2088,7 @@ mod tests {
 
         // FCM-only dispatcher, but the event carries an APNs token → unconfigured.
         let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let mut secp_secret_key =
-            secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
-                .expect("valid secret key");
-        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+        let token_decryptor = TokenDecryptor::new(&server_keys);
         let metrics = Metrics::new();
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             None,
@@ -2164,10 +2143,7 @@ mod tests {
 
         let server_keys = Keys::generate();
         let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let mut secp_secret_key =
-            secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
-                .expect("valid secret key");
-        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+        let token_decryptor = TokenDecryptor::new(&server_keys);
         let metrics = Metrics::new();
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             None,
@@ -3021,10 +2997,7 @@ mod tests {
             keyring: Option<PushV2Keyring>,
         ) -> (EventProcessor, Metrics) {
             let nip59_handler = Nip59Handler::new(server_keys.clone());
-            let mut secp_secret_key =
-                secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
-                    .expect("valid secret key");
-            let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
+            let token_decryptor = TokenDecryptor::new(server_keys);
             let metrics = Metrics::new();
             let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
                 Some(mock_apns()),

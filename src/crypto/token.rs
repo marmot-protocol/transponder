@@ -7,9 +7,8 @@
 //!
 //! # Security
 //!
-//! Sensitive cryptographic material is stored in zeroizing buffers where possible;
-//! temporary secp256k1 secret keys are erased with the crate's erasure hook. The
-//! HKDF extract/expand steps are performed manually so the PRK lives in a
+//! Sensitive cryptographic material is stored in zeroizing buffers where possible.
+//! The HKDF extract/expand steps are performed manually so the PRK lives in a
 //! `Zeroizing` buffer rather than un-erasable state inside an `Hkdf` value (see
 //! `docs/zeroization-plan.md` for the residual gaps the pinned crates leave).
 
@@ -18,9 +17,9 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
 };
 use hmac::{Hmac, Mac};
-use secp256k1::{
-    Parity, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey, constants::SECRET_KEY_SIZE,
-};
+use nostr_sdk::prelude::{Keys, SecretKey};
+use secp256k1::ecdh::shared_secret_point;
+use secp256k1::{Parity, PublicKey, XOnlyPublicKey};
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -144,29 +143,11 @@ impl TokenPayload {
 
 /// Token decryptor using server's private key.
 pub struct TokenDecryptor {
-    // secp256k1::SecretKey is Copy and does not zeroize on drop in 0.29.x.
-    secret_key: Zeroizing<[u8; SECRET_KEY_SIZE]>,
+    secret_key: SecretKey,
 }
 
-struct ZeroizingSecretKey(SecretKey);
-
-impl ZeroizingSecretKey {
-    fn from_bytes(bytes: &[u8; SECRET_KEY_SIZE]) -> Result<Self> {
-        SecretKey::from_slice(bytes)
-            .map(Self)
-            .map_err(|e| Error::Crypto(format!("Invalid server secret key: {e}")))
-    }
-
-    fn as_ref(&self) -> &SecretKey {
-        &self.0
-    }
-}
-
-impl Drop for ZeroizingSecretKey {
-    fn drop(&mut self) {
-        self.0.non_secure_erase();
-    }
-}
+// nostr's `SecretKey` wipes the key on drop, but that of `secp256k1` does not.
+const _: () = assert!(std::mem::needs_drop::<TokenDecryptor>());
 
 /// Drain an HMAC-SHA256 tag into a fixed array, wiping the intermediate output
 /// buffer so the only surviving copy is the caller's (which the caller wraps in
@@ -200,18 +181,11 @@ fn derive_encryption_key(shared_x: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 }
 
 impl TokenDecryptor {
-    /// Create a new token decryptor with the given secret key.
-    ///
-    /// # Arguments
-    ///
-    /// * `secret_key` - The server's secp256k1 secret key for ECDH key agreement.
-    ///   The supplied key is erased before this function returns.
-    pub fn new(secret_key: &mut SecretKey) -> Self {
-        let secret_key_bytes = Zeroizing::new(secret_key.secret_bytes());
-        secret_key.non_secure_erase();
-
+    /// Create a decryptor for tokens that are encrypted to the server's `keys`.
+    #[must_use]
+    pub fn new(keys: &Keys) -> Self {
         Self {
-            secret_key: secret_key_bytes,
+            secret_key: keys.secret_key().clone(),
         }
     }
 
@@ -243,12 +217,9 @@ impl TokenDecryptor {
         let ephemeral_xonly = XOnlyPublicKey::from_slice(ephemeral_pubkey)
             .map_err(|e| Error::Crypto(format!("Invalid ephemeral public key: {e}")))?;
         let ephemeral_pubkey = PublicKey::from_x_only_public_key(ephemeral_xonly, Parity::Even);
-        let secret_key = ZeroizingSecretKey::from_bytes(&self.secret_key)?;
 
         // Perform ECDH to get shared point (wrapped for zeroization)
-        let shared_point: Zeroizing<[u8; 64]> = Zeroizing::new(
-            secp256k1::ecdh::shared_secret_point(&ephemeral_pubkey, secret_key.as_ref()),
-        );
+        let shared_point = Zeroizing::new(shared_secret_point(&ephemeral_pubkey, &self.secret_key));
 
         // Use only the x-coordinate (first 32 bytes) as the shared secret
         let shared_x: Zeroizing<[u8; 32]> = {
@@ -281,24 +252,6 @@ impl TokenDecryptor {
 
         // Parse the decrypted payload
         TokenPayload::from_decrypted(&plaintext)
-    }
-
-    /// Get the public key corresponding to this decryptor's secret key.
-    #[must_use]
-    #[allow(dead_code)]
-    pub fn public_key(&self) -> PublicKey {
-        let secret_key = ZeroizingSecretKey::from_bytes(&self.secret_key)
-            .expect("TokenDecryptor stores a validated secp256k1 secret key");
-        let secp = Secp256k1::signing_only();
-        PublicKey::from_secret_key(&secp, secret_key.as_ref())
-    }
-
-    /// Get the public key as a hex string (x-only, 32 bytes).
-    #[must_use]
-    #[allow(dead_code)]
-    pub fn public_key_hex(&self) -> String {
-        let (xonly, _parity) = self.public_key().x_only_public_key();
-        hex::encode(xonly.serialize())
     }
 }
 
@@ -370,36 +323,13 @@ mod tests {
 
     #[test]
     fn an_encrypted_token_of_another_size_is_rejected() {
-        let mut secret_key = SecretKey::from_slice(&[0x11; SECRET_KEY_SIZE]).unwrap();
-        let decryptor = TokenDecryptor::new(&mut secret_key);
+        let decryptor = TokenDecryptor::new(&Keys::generate());
         for size in [0, ENCRYPTED_TOKEN_SIZE - 1, ENCRYPTED_TOKEN_SIZE + 1] {
             let error = decryptor.decrypt_bytes(&vec![0; size]).unwrap_err();
             let expected =
                 format!("Invalid token size: expected {ENCRYPTED_TOKEN_SIZE}, got {size}");
             assert!(error.to_string().contains(&expected), "{error}");
         }
-    }
-
-    #[test]
-    fn test_token_decryptor_creation() {
-        use nostr_sdk::prelude::Keys;
-
-        let keys = Keys::generate();
-        let secret_bytes = keys.secret_key().to_secret_bytes();
-        let mut secret_key = SecretKey::from_slice(&secret_bytes).unwrap();
-        let decryptor = TokenDecryptor::new(&mut secret_key);
-        assert_eq!(decryptor.public_key_hex(), keys.public_key().to_hex());
-    }
-
-    #[test]
-    fn test_token_decryptor_stores_secret_as_zeroizing_bytes() {
-        let secret_bytes = [0x11; SECRET_KEY_SIZE];
-        let mut secret_key = SecretKey::from_slice(&secret_bytes).unwrap();
-        let decryptor = TokenDecryptor::new(&mut secret_key);
-
-        let stored_secret: &Zeroizing<[u8; SECRET_KEY_SIZE]> = &decryptor.secret_key;
-        assert_eq!(stored_secret.as_ref(), &secret_bytes);
-        assert_ne!(secret_key.secret_bytes(), secret_bytes);
     }
 
     #[test]

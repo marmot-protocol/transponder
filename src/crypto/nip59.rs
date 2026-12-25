@@ -174,13 +174,6 @@ impl Nip59Handler {
         Self { keys }
     }
 
-    /// Get the server's public key.
-    #[must_use]
-    #[allow(dead_code)]
-    pub fn public_key(&self) -> PublicKey {
-        self.keys.public_key()
-    }
-
     /// Unwrap a gift-wrapped event and extract the notification request rumor.
     ///
     /// The unwrap is performed manually with nostr-sdk primitives instead of
@@ -423,13 +416,6 @@ mod tests {
         let debug = format!("{notification:?}");
         assert!(!debug.contains(&content), "{debug}");
         assert!(!debug.contains("a-recipient"), "{debug}");
-    }
-
-    #[test]
-    fn test_handler_creation() {
-        let keys = Keys::generate();
-        let handler = Nip59Handler::new(keys.clone());
-        assert_eq!(handler.public_key(), keys.public_key());
     }
 
     /// Build a kind 446 rumor claiming the given author.
