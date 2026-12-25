@@ -37,11 +37,10 @@ unsupported version, as the spec requires for versions a server has not enabled.
   chunks; the encoded length is bounded before decoding, and the decoded length
   must be a non-zero multiple of 2,170. Both checks run before any HPKE work.
 - chunks are processed independently. A chunk with `kem_id != 0x647a` or an
-  unknown `server_key_id` is skipped by a header check without HPKE work and
-  without charging the global crypto budget. Failed decapsulation, failed AEAD
-  authentication, and an invalid platform or token length are skipped after
-  decryption. Random padding takes the same path. A trigger is never rejected
-  for appearing to carry no padding.
+  unknown `server_key_id` is skipped by a header check without HPKE work. Failed
+  decapsulation, failed AEAD authentication, and an invalid platform or token
+  length are skipped after decryption. Random padding takes the same path. A
+  trigger is never rejected for appearing to carry no padding.
 - one APNs/FCM wake per successfully decrypted token, through the same rate
   limits and dispatcher as v1
 - replay suppression keyed by `(v, SHA-256(decoded content))`, padding

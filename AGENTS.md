@@ -128,13 +128,15 @@ src/
 - Replay protection retains `(v, SHA-256(decoded kind 446 content))` keys in memory for minutes; it never keys on outer gift-wrap IDs or persists trigger state
 - The parser requires `["v", "marmot-push-v1"]` or `["v", "marmot-push-v2"]` as the rumor's only tag (v2 only when a KEM key is configured) and standard padded base64 content of 1,084-byte (v1) or 2,170-byte (v2) chunks
 - Silently ignores invalid, stale, or replayed notification triggers as local push hygiene under the adopted feature
+- Has no limit on events in total: anyone could use it up and keep every push out. `max_concurrent_event_processing` bounds the CPU, and relays are read more slowly when it is reached
+- Logs what any sender can cause at debug level at most. Otherwise senders would decide how much is logged. Where an error about a device token can also mean a wrong setting, the push clients warn once
 - Concurrent push dispatch (doesn't wait for completion)
 
 ### Rate Limiting (rate_limiter.rs)
 - Limits hold in any 60 seconds and any 60 minutes; a use counts for up to a sixth longer (70 seconds, 70 minutes), never shorter
 - Remembers per key a hash that means nothing outside the process, and use counts for slots of 10 seconds and 10 minutes: never the key itself or the exact time of a use. Forgets a key at most 71 minutes after its last use
-- `charge` returns a `Charge` that refunds the use when dropped; call `keep` once the work it pays for is on its way
-- A full limiter forgets the key with the oldest last use, but never one at a limit; a new key is rejected with `capacity` when the 32 oldest are all at one
+- `charge` returns a `Charge` that leaves no trace when dropped; call `keep` once the work it pays for is on its way
+- A full limiter forgets the key with the oldest last use, even one at a limit. If it refused new keys instead, a sender could fill it and block every new device
 
 ### Push Dispatcher (push/dispatcher.rs)
 - Each configured provider has its own lane: a bounded queue (10,000), a queue loop, an active-request semaphore (100) and a live-task semaphore (200), so a throttled or failing provider cannot stall the other

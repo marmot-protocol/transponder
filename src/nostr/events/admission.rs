@@ -39,8 +39,8 @@ impl StageTimer {
 ///
 /// Distinguishes a terminal result (notifications admitted, or the event
 /// genuinely carried nothing dispatchable) from a purely transient per-token
-/// rate-limit shed, which must be treated like the global-limiter shed:
-/// retryable, not marked terminally seen, and not counted as processed.
+/// rate-limit shed, which must stay retryable: not marked terminally seen, and
+/// not counted as processed.
 pub(crate) enum ProcessOutcome {
     /// The event reached a terminal state: its admitted notifications (possibly
     /// zero when every token was invalid or targeted an unconfigured platform)

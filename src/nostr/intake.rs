@@ -20,7 +20,7 @@ use nostr_sdk::error::Error;
 use nostr_sdk::prelude::*;
 use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use super::client::{BoxedFuture, LiveGiftWrapSubscriptions, MAX_RELAY_MESSAGE_LEN};
 use crate::metrics::Metrics;
@@ -104,7 +104,7 @@ impl RelayIntake {
     async fn receive(&self, relay_url: &RelayUrl, text: &str) -> bool {
         // Log sizes only: a relay controls the text.
         if text.len() > MAX_RELAY_MESSAGE_LEN {
-            warn!(relay = %relay_url, size = text.len(), "Dropped oversized relay message");
+            debug!(relay = %relay_url, size = text.len(), "Dropped oversized relay message");
             return false;
         }
         let Ok(message) = RelayMessage::from_json(text) else {
@@ -215,6 +215,7 @@ mod tests {
     use tokio_test::{assert_pending, assert_ready, task};
 
     use super::*;
+    use crate::test_support::LogCapture;
 
     fn test_intake() -> (RelayIntake, mpsc::Receiver<Event>) {
         test_intake_for(&Keys::generate())
@@ -415,6 +416,7 @@ mod tests {
             .unwrap();
         // The SDK's own limit (5 MiB) would let this one through.
         let oversized = gift_wrap(&"a".repeat(MAX_RELAY_MESSAGE_LEN));
+        let log = LogCapture::start(tracing::Level::INFO);
 
         for event in [&forged, &expired, &oversized, &trigger] {
             let passed_on = intake.receive(&relay_url, &event_message(&id, event)).await;
@@ -423,6 +425,7 @@ mod tests {
         let taken = events.try_recv().unwrap();
         assert_eq!((taken.id, taken.sig), (trigger.id, trigger.sig));
         assert_eq!(queued(&mut events), []);
+        assert_eq!(log.text(), "", "senders must not be able to fill the log");
     }
 
     #[tokio::test]
