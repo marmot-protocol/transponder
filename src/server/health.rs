@@ -74,16 +74,16 @@ pub struct HealthServer {
     config: HealthConfig,
     relay_client: Arc<RelayClient>,
     push_dispatcher: Arc<PushDispatcher>,
-    metrics: Metrics,
+    metrics: Option<Metrics>,
 }
 
 impl HealthServer {
-    /// Create a new health server.
+    /// Create a new health server. It serves `/metrics` if it gets `metrics`.
     pub fn new(
         config: HealthConfig,
         relay_client: Arc<RelayClient>,
         push_dispatcher: Arc<PushDispatcher>,
-        metrics: Metrics,
+        metrics: Option<Metrics>,
     ) -> Self {
         Self {
             config,
@@ -101,14 +101,12 @@ impl HealthServer {
     /// use, bad `health.bind_address`) — instead of running indefinitely
     /// with dead `/health`, `/ready`, and `/metrics` endpoints.
     ///
-    /// A listener is bound when the health endpoints are enabled OR a metrics
-    /// collector exists: `/metrics` availability follows `metrics.enabled`,
-    /// independent of `health.enabled`, so disabling the health endpoints
-    /// cannot silently strand a running collector without a scrape endpoint.
-    /// Only when both are disabled is nothing bound.
+    /// A listener is bound when the health endpoints are enabled OR there are
+    /// metrics to serve, so disabling the health endpoints does not take
+    /// `/metrics` away. Only when both are disabled is nothing bound.
     pub async fn bind(&self) -> std::io::Result<Option<TcpListener>> {
         let serve_health = self.config.enabled;
-        let serve_metrics = self.metrics.is_enabled();
+        let serve_metrics = self.metrics.is_some();
 
         if !serve_health && !serve_metrics {
             info!("Health server and metrics disabled; not binding a listener");
@@ -142,7 +140,7 @@ impl HealthServer {
     /// in progress still get their answer, but no new connection is accepted.
     ///
     /// Routes are mounted by flag: `/health` + `/ready` when `health.enabled`,
-    /// `/metrics` whenever a metrics collector exists (see [`Self::bind`]).
+    /// `/metrics` when `metrics.enabled` (see [`Self::bind`]).
     pub async fn serve(self, listener: TcpListener) -> anyhow::Result<Infallible> {
         let mut router = Router::new();
         if self.config.enabled {
@@ -150,10 +148,11 @@ impl HealthServer {
                 .route("/health", get(health_handler))
                 .route("/ready", get(ready_handler));
         }
-        if self.metrics.is_enabled() {
+        if let Some(metrics) = self.metrics.clone() {
+            let push_dispatcher = self.push_dispatcher.clone();
             router = router.route(
                 "/metrics",
-                get(metrics_handler)
+                get(move || metrics_handler(metrics, push_dispatcher))
                     .layer(GlobalConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS)),
             );
         }
@@ -239,9 +238,12 @@ async fn ready_handler(State(server): State<Arc<HealthServer>>) -> impl IntoResp
 }
 
 /// Prometheus metrics handler.
-async fn metrics_handler(State(server): State<Arc<HealthServer>>) -> impl IntoResponse {
-    server.push_dispatcher.publish_gauges();
-    let metric_families = server.metrics.gather();
+async fn metrics_handler(
+    metrics: Metrics,
+    push_dispatcher: Arc<PushDispatcher>,
+) -> impl IntoResponse {
+    push_dispatcher.publish_gauges();
+    let metric_families = metrics.gather();
     let encoder = TextEncoder::new();
     let mut buffer = vec![];
 
@@ -299,7 +301,7 @@ mod tests {
             },
             relay_client: Arc::new(relay_client.await.unwrap()),
             push_dispatcher: Arc::new(PushDispatcher::new(None, None)),
-            metrics: Metrics::disabled(),
+            metrics: None,
         }
     }
 
@@ -429,8 +431,7 @@ mod tests {
     async fn metrics_do_not_need_the_health_endpoints() {
         let mut server = test_server().await;
         server.config.enabled = false;
-        server.metrics = Metrics::new();
-        server.metrics.init_server_info("0.0.0");
+        server.metrics = Some(Metrics::new());
         let url = start(server).await;
 
         let response = reqwest::get(format!("{url}/metrics")).await.unwrap();
@@ -446,14 +447,15 @@ mod tests {
 
     #[tokio::test]
     async fn metrics_show_the_queues_as_they_are_at_the_request() {
-        let mut server = test_server().await;
-        server.metrics = Metrics::new();
+        let metrics = Metrics::new();
         let dispatcher = Arc::new(PushDispatcher::with_metrics(
             Some(mock_apns()),
             Some(mock_fcm()),
-            server.metrics.clone(),
+            metrics.clone(),
         ));
         let _full = dispatcher.fill_queue_for_test(Platform::Fcm);
+        let mut server = test_server().await;
+        server.metrics = Some(metrics);
         server.push_dispatcher = dispatcher.clone();
         let url = start(server).await + "/metrics";
 

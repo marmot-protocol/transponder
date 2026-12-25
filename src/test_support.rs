@@ -122,7 +122,7 @@ pub fn mock_apns() -> ApnsClient {
 #[must_use]
 pub fn mock_apns_with(config: ApnsConfig) -> ApnsClient {
     let key = EncodingKey::from_secret(b"cannot sign for APNs");
-    ApnsClient::with_key(config, key, Metrics::disabled()).expect("an APNs client")
+    ApnsClient::with_key(config, key, Metrics::new()).expect("an APNs client")
 }
 
 /// An FCM client that never reaches Google (see [`mock_apns`]).
@@ -136,7 +136,7 @@ pub fn mock_fcm() -> FcmClient {
     };
     let config = serde_json::from_str("{}").expect("no setting is required");
     let key = EncodingKey::from_secret(b"cannot sign for FCM");
-    FcmClient::with_key(&config, account, key, Metrics::disabled()).expect("an FCM client")
+    FcmClient::with_key(&config, account, key, Metrics::new()).expect("an FCM client")
 }
 
 /// A server that takes every push after `delay`.
