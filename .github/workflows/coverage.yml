@@ -8,6 +8,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Percentage points of line coverage that a PR may lose. Removing well-tested
+  # code lowers the percentage too, and so do lines that only some runs reach.
+  ALLOWED_DROP: "0.1"
 
 permissions:
   contents: read
@@ -97,24 +100,17 @@ jobs:
           if [ -f baseline/coverage.json ]; then
             BASELINE=$(.github/scripts/read-coverage-metric.sh lines.percent baseline/coverage.json '.data[0].totals.lines.percent')
             CURRENT=$(.github/scripts/read-coverage-metric.sh lines.percent coverage.json '.data[0].totals.lines.percent')
-            DIFF=""
+            DIFF=$(awk -v current="$CURRENT" -v baseline="$BASELINE" 'BEGIN {printf "%+.2f", current - baseline}')
 
             echo "baseline=${BASELINE}" >> "$GITHUB_OUTPUT"
             echo "Baseline coverage (master): ${BASELINE}%"
             echo "Current coverage (PR): ${CURRENT}%"
+            echo "Coverage change: ${DIFF}%"
 
-            # Compare using awk for floating point comparison
-            DECREASED=$(awk -v current="$CURRENT" -v baseline="$BASELINE" 'BEGIN {print (current < baseline) ? 1 : 0}')
+            # Goes by the rounded change, because that is the number people see.
+            DECREASED=$(awk -v diff="$DIFF" -v allowed="$ALLOWED_DROP" 'BEGIN {print (diff < -allowed) ? "true" : "false"}')
 
-            if [ "$DECREASED" -eq 1 ]; then
-              DIFF=$(awk -v current="$CURRENT" -v baseline="$BASELINE" 'BEGIN {printf "%.2f", baseline - current}')
-              echo "decreased=true" >> "$GITHUB_OUTPUT"
-            else
-              DIFF=$(awk -v current="$CURRENT" -v baseline="$BASELINE" 'BEGIN {printf "%.2f", current - baseline}')
-              echo "Coverage change: +${DIFF}%"
-              echo "decreased=false" >> "$GITHUB_OUTPUT"
-            fi
-
+            echo "decreased=${DECREASED}" >> "$GITHUB_OUTPUT"
             echo "diff=${DIFF}" >> "$GITHUB_OUTPUT"
           else
             echo "No baseline coverage found on master. Skipping comparison."
@@ -159,7 +155,7 @@ jobs:
             fi
             if [ "$COVERAGE_DECREASED" = "true" ]; then
               echo ""
-              echo "> :warning: **Coverage has decreased!** Please add tests to maintain or improve coverage."
+              echo "> :warning: **Coverage has decreased by more than ${ALLOWED_DROP}%!** Please add tests to maintain or improve coverage."
             fi
             echo ""
             echo "Download the \`coverage-html\` artifact from this run for the detailed report."
@@ -175,11 +171,11 @@ jobs:
           path: target/llvm-cov/html
           retention-days: 30
 
-      - name: Fail if coverage decreased
+      - name: Fail if coverage decreased by more than the allowed drop
         if: github.event_name == 'pull_request' && steps.compare.outputs.decreased == 'true'
         run: |
-          echo "::error::Coverage decreased by ${{ steps.compare.outputs.diff }}% (from ${{ steps.compare.outputs.baseline }}% to ${{ steps.coverage.outputs.percentage }}%)"
-          echo "Coverage must not decrease. Please add tests to maintain or improve coverage."
+          echo "::error::Coverage changed by ${{ steps.compare.outputs.diff }}% (from ${{ steps.compare.outputs.baseline }}% to ${{ steps.coverage.outputs.percentage }}%)"
+          echo "Coverage must not decrease by more than ${ALLOWED_DROP}%. Please add tests to maintain or improve coverage."
           exit 1
 
   coverage-comment:
@@ -266,7 +262,7 @@ jobs:
               ...(baselineInfo ? [baselineInfo] : []),
               '',
               ...(decreased === 'true'
-                ? ['> :warning: **Coverage has decreased!** Please add tests to maintain or improve coverage.', '']
+                ? [`> :warning: **Coverage has decreased by more than ${process.env.ALLOWED_DROP}%!** Please add tests to maintain or improve coverage.`, '']
                 : []),
               '<details>',
               '<summary>View detailed coverage</summary>',

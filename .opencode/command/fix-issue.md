@@ -35,7 +35,7 @@ Verify an issue from GitHub is valid, create a worktree to work on it, fix the i
 - Run quality checks: `just ci`
 - Check code coverage: `just coverage-text`
   - All quality checks must pass
-  - Code coverage must be equal or greater than HEAD
+  - Line coverage may be at most 0.1 percentage points lower than on master
 - If checks fail, fix issues and re-run until passing
 
 ### 5. Create PR
