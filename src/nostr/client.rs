@@ -1376,6 +1376,7 @@ fn clearnet_relay_scheme(url: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_relay_config;
 
     async fn receive_eose(
         notifications: &mut (impl StreamExt<Item = ClientNotification> + Unpin),
@@ -1633,19 +1634,6 @@ mod tests {
         );
 
         client.disconnect().await.unwrap();
-    }
-
-    /// Helper to create a test RelayConfig with default settings
-    fn test_relay_config(clearnet: Vec<String>) -> RelayConfig {
-        RelayConfig {
-            clearnet,
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5, // Short timeout for tests
-        }
     }
 
     #[test]

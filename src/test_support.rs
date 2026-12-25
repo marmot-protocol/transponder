@@ -13,7 +13,7 @@ use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use zeroize::Zeroizing;
 
-use crate::config::{ApnsConfig, ApnsEnvironment, ServerConfig};
+use crate::config::{ApnsConfig, ApnsEnvironment, RelayConfig, ServerConfig};
 use crate::defaults::{
     DEFAULT_DEDUP_RETENTION_SECS, DEFAULT_MAX_DEDUP_CACHE_SIZE, DEFAULT_MAX_SIZE,
     DEFAULT_MAX_TOKENS_PER_EVENT, DEFAULT_RATE_LIMIT_PER_HOUR, DEFAULT_RATE_LIMIT_PER_MINUTE,
@@ -54,6 +54,20 @@ pub fn server_config_with(
 ) -> ServerConfig {
     f(&mut config);
     config
+}
+
+/// The configuration of a relay client for these relays.
+#[must_use]
+pub fn test_relay_config(clearnet: Vec<String>) -> RelayConfig {
+    RelayConfig {
+        clearnet,
+        allow_unencrypted_clearnet_relays: true,
+        onion: vec![],
+        tor_data_dir: String::new(),
+        reconnect_interval_secs: 5,
+        max_reconnect_attempts: 10,
+        connection_timeout_secs: 5,
+    }
 }
 
 /// A key for APNs that only tests use.

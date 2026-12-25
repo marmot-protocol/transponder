@@ -54,14 +54,12 @@ const MAX_CONCURRENT_REQUESTS: usize = 32;
 
 /// Health check response.
 #[derive(Debug, Serialize)]
-#[cfg_attr(test, derive(serde::Deserialize))]
 struct HealthResponse {
     status: String,
 }
 
 /// Readiness check response.
 #[derive(Debug, Serialize)]
-#[cfg_attr(test, derive(serde::Deserialize))]
 struct ReadyResponse {
     status: String,
     relays_connected: bool,
@@ -209,17 +207,6 @@ impl HealthServer {
 
         Ok(())
     }
-
-    /// Run the health server until shutdown is signaled.
-    ///
-    /// Test-only convenience combining [`Self::bind`] and [`Self::serve`];
-    /// production startup calls them separately so a bind failure aborts
-    /// startup before any relay work begins.
-    #[cfg(test)]
-    pub async fn run(&self, shutdown: watch::Receiver<bool>) -> Result<()> {
-        let listener = self.bind().await?;
-        self.serve(listener, shutdown).await
-    }
 }
 
 /// Liveness check handler.
@@ -338,453 +325,44 @@ pub async fn run_healthcheck(url: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::RelayConfig;
-    use crate::test_support::{mock_apns, mock_fcm};
+    use crate::test_support::{mock_apns, mock_fcm, test_relay_config};
+    use nostr_sdk::local_relay::MockRelay;
     use nostr_sdk::prelude::*;
-    use std::time::Duration;
+    use serde_json::{Value, json};
 
-    async fn wait_for_server_response(client: &reqwest::Client, url: String) -> reqwest::Response {
-        for _ in 0..50 {
-            match client.get(&url).send().await {
-                Ok(response) => return response,
-                Err(error) if error.is_connect() => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(error) => panic!("request to health test server failed: {error}"),
-            }
+    /// A server for any free port, without relays, providers or metrics.
+    async fn test_server() -> HealthServer {
+        let relay_client = RelayClient::new(Keys::generate(), test_relay_config(vec![]));
+        HealthServer {
+            config: HealthConfig {
+                enabled: true,
+                bind_address: "127.0.0.1:0".to_string(),
+            },
+            relay_client: Arc::new(relay_client.await.unwrap()),
+            push_dispatcher: Arc::new(PushDispatcher::new(None, None)),
+            metrics: Metrics::disabled(),
         }
-
-        panic!("health test server did not accept connections at {url}");
     }
 
-    #[tokio::test]
-    #[should_panic(expected = "health test server did not accept connections")]
-    async fn wait_for_server_response_times_out_if_server_never_starts() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let client = reqwest::Client::new();
-        let _ = wait_for_server_response(&client, format!("http://{addr}/health")).await;
-    }
-
-    async fn test_health_server(config: HealthConfig) -> HealthServer {
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-        HealthServer::new(config, relay_client, push_dispatcher, Metrics::disabled())
-    }
-
-    #[tokio::test]
-    async fn bind_returns_none_when_disabled() {
-        let server = test_health_server(HealthConfig {
-            enabled: false,
-            bind_address: "127.0.0.1:0".to_string(),
-        })
-        .await;
-
-        let listener = server.bind().await.unwrap();
-
-        assert!(listener.is_none());
-    }
-
-    #[tokio::test]
-    async fn bind_returns_listener_on_the_configured_address() {
-        let server = test_health_server(HealthConfig {
-            enabled: true,
-            bind_address: "127.0.0.1:0".to_string(),
-        })
-        .await;
-
-        let listener = server.bind().await.unwrap();
-
-        let listener = listener.expect("enabled health server must bind a listener");
-        assert!(listener.local_addr().unwrap().ip().is_loopback());
-    }
-
-    #[tokio::test]
-    async fn bind_fails_fast_when_the_port_is_taken() {
-        // Occupy a port, then ask the health server to bind the same one.
-        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = occupied.local_addr().unwrap();
-
-        let server = test_health_server(HealthConfig {
-            enabled: true,
-            bind_address: addr.to_string(),
-        })
-        .await;
-
-        let error = server
-            .bind()
-            .await
-            .expect_err("binding an occupied port must fail");
-
-        assert!(
-            error.to_string().contains("Failed to bind health server"),
-            "error should carry bind context, got: {error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn serve_without_listener_waits_for_shutdown() {
-        let server = test_health_server(HealthConfig {
-            enabled: false,
-            bind_address: "127.0.0.1:0".to_string(),
-        })
-        .await;
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let serve = server.serve(None, shutdown_rx);
-        tokio::pin!(serve);
-
-        // Still parked while no shutdown has been signaled.
-        let pending = tokio::time::timeout(Duration::from_millis(10), &mut serve).await;
-        assert!(pending.is_err());
-
-        shutdown_tx.send(true).unwrap();
-
-        let result = tokio::time::timeout(Duration::from_secs(1), &mut serve)
-            .await
-            .expect("disabled health task must exit on shutdown");
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_health_response_serialization() {
-        let response = HealthResponse {
-            status: "ok".to_string(),
-        };
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("ok"));
-    }
-
-    #[test]
-    fn test_ready_response_serialization() {
-        let response = ReadyResponse {
-            status: "ready".to_string(),
-            relays_connected: true,
-            relays_subscribed: true,
-            apns_configured: true,
-            fcm_configured: false,
-            apns_delivering: true,
-            fcm_delivering: true,
-        };
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("ready"));
-        assert!(json.contains("relays_connected"));
-        assert!(json.contains("apns_delivering"));
-        assert!(json.contains("fcm_delivering"));
-    }
-
-    #[tokio::test]
-    async fn test_health_endpoint() {
-        use nostr_sdk::local_relay::MockRelay;
-
-        // Start mock relay
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
-
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![relay_url.to_string()],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-
-        // Find a free port
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let config = HealthConfig {
-            enabled: true,
-            bind_address: addr.to_string(),
-        };
-
-        let server = HealthServer::new(config, relay_client, push_dispatcher, Metrics::disabled());
-
-        // Create shutdown channel
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        // Spawn server
-        let server_handle = tokio::spawn(async move { server.run(shutdown_rx).await });
-
-        let client = reqwest::Client::new();
-        let response = wait_for_server_response(&client, format!("http://{}/health", addr)).await;
-
-        assert_eq!(response.status(), 200);
-        let body: HealthResponse = response.json().await.unwrap();
-        assert_eq!(body.status, "ok");
-
-        // Shutdown
-        shutdown_tx.send(true).unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
-    }
-
-    #[tokio::test]
-    async fn test_ready_endpoint_not_ready() {
-        use nostr_sdk::local_relay::MockRelay;
-
-        // Start mock relay
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
-
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![relay_url.to_string()],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        // Client not connected, no push services
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-
-        // Find a free port
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let config = HealthConfig {
-            enabled: true,
-            bind_address: addr.to_string(),
-        };
-
-        let server = HealthServer::new(config, relay_client, push_dispatcher, Metrics::disabled());
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let server_handle = tokio::spawn(async move { server.run(shutdown_rx).await });
-
-        let client = reqwest::Client::new();
-        let response = wait_for_server_response(&client, format!("http://{}/ready", addr)).await;
-
-        // Should be 503 because no relays connected and no push services
-        assert_eq!(response.status(), 503);
-        let body: ReadyResponse = response.json().await.unwrap();
-        assert_eq!(body.status, "not_ready");
-        assert!(!body.relays_connected);
-        assert!(!body.apns_configured);
-        assert!(!body.fcm_configured);
-        assert!(!body.apns_delivering);
-        assert!(!body.fcm_delivering);
-
-        shutdown_tx.send(true).unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
-    }
-
-    #[tokio::test]
-    async fn test_server_disabled() {
-        use nostr_sdk::local_relay::MockRelay;
-
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
-
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![relay_url.to_string()],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-
-        let config = HealthConfig {
-            enabled: false, // Disabled
-            bind_address: "127.0.0.1:0".to_string(),
-        };
-
-        let server = HealthServer::new(config, relay_client, push_dispatcher, Metrics::disabled());
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let server_handle = tokio::spawn(async move { server.run(shutdown_rx).await });
-
-        // Server should just wait for shutdown when disabled
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        shutdown_tx.send(true).unwrap();
-
-        let result = tokio::time::timeout(Duration::from_secs(2), server_handle)
-            .await
-            .expect("Server should complete")
-            .expect("Server task should not panic");
-
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_bind_error_contains_address() {
-        use nostr_sdk::local_relay::MockRelay;
-
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
-
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![relay_url.to_string()],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-
-        // Use an invalid bind address to trigger an error
-        let invalid_address = "999.999.999.999:9999";
-        let config = HealthConfig {
-            enabled: true,
-            bind_address: invalid_address.to_string(),
-        };
-
-        let server = HealthServer::new(config, relay_client, push_dispatcher, Metrics::disabled());
-
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let result = server.run(shutdown_rx).await;
-
-        assert!(result.is_err());
-        let error_message = result.unwrap_err().to_string();
-        assert!(
-            error_message.contains(invalid_address),
-            "Error message '{}' should contain the bind address '{}'",
-            error_message,
-            invalid_address
-        );
-        assert!(
-            error_message.contains("Failed to bind health server"),
-            "Error message '{}' should contain context about the health server",
-            error_message
-        );
-    }
-
-    #[tokio::test]
-    async fn test_metrics_endpoint() {
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![],
-            allow_unencrypted_clearnet_relays: false,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 1,
-            connection_timeout_secs: 1,
-        };
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let metrics = Metrics::new();
-        metrics.init_server_info("0.0.0");
-        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            Some(mock_apns()),
-            Some(mock_fcm()),
-            metrics.clone(),
-        ));
-        let dispatcher = push_dispatcher.clone();
-        let _full = dispatcher.fill_queue_for_test(Platform::Fcm);
-
-        // Find a free port
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let config = HealthConfig {
-            enabled: true,
-            bind_address: addr.to_string(),
-        };
-
-        let server = HealthServer::new(config, relay_client, push_dispatcher, metrics);
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let server_task = tokio::spawn(async move {
-            server.run(shutdown_rx).await.unwrap();
+    /// Start the server, and return its URL.
+    async fn start(server: HealthServer) -> String {
+        let listener = server.bind().await.unwrap().unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (shutdown, receiver) = watch::channel(false);
+        tokio::spawn(async move {
+            // The server stops when this is dropped.
+            let _shutdown = shutdown;
+            server.serve(Some(listener), receiver).await
         });
-
-        let client = reqwest::Client::new();
-        let response = wait_for_server_response(&client, format!("http://{}/metrics", addr)).await;
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = response.text().await.unwrap();
-        assert!(body.contains("transponder_server_info"));
-        // Nothing but the request itself updates these.
-        assert!(body.contains("transponder_push_queue_size{platform=\"apns\"} 0"));
-        assert!(body.contains("transponder_push_queue_size{platform=\"fcm\"} 10000"));
-
-        // Shutdown
-        let _ = shutdown_tx.send(true);
-        let _ = server_task.await;
+        url
     }
 
-    #[tokio::test]
-    async fn test_metrics_endpoint_disabled() {
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![],
-            allow_unencrypted_clearnet_relays: false,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 1,
-            connection_timeout_secs: 1,
-        };
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-        let metrics = Metrics::disabled();
-
-        // Find a free port
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let config = HealthConfig {
-            enabled: true,
-            bind_address: addr.to_string(),
-        };
-
-        let server = HealthServer::new(config, relay_client, push_dispatcher, metrics);
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let server_task = tokio::spawn(async move {
-            server.run(shutdown_rx).await.unwrap();
-        });
-
-        let client = reqwest::Client::new();
-        let response = wait_for_server_response(&client, format!("http://{}/metrics", addr)).await;
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-        // Shutdown
-        let _ = shutdown_tx.send(true);
-        let _ = server_task.await;
+    /// A client that is connected to `relay`, but not subscribed.
+    async fn connect_to(relay: &MockRelay) -> Arc<RelayClient> {
+        let config = test_relay_config(vec![relay.url().await.to_string()]);
+        let relay_client = RelayClient::new(Keys::generate(), config).await.unwrap();
+        relay_client.connect().await.unwrap();
+        Arc::new(relay_client)
     }
 
     /// Subscribe, and wait until the relay's EOSE makes the subscription live
@@ -804,318 +382,154 @@ mod tests {
         .expect("the relay must answer the live subscription with EOSE");
     }
 
+    async fn get(url: &str) -> (StatusCode, Value) {
+        let response = reqwest::get(url).await.unwrap();
+        (response.status(), response.json().await.unwrap())
+    }
+
     #[tokio::test]
-    async fn test_ready_requires_a_live_gift_wrap_subscription() {
+    async fn a_server_without_relays_and_providers_is_healthy_but_not_ready() {
+        let url = start(test_server().await).await;
+
+        let (status, body) = get(&format!("{url}/health")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "status": "ok" }));
+
+        let (status, body) = get(&format!("{url}/ready")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let not_ready = json!({
+            "status": "not_ready",
+            "relays_connected": false,
+            "relays_subscribed": false,
+            "apns_configured": false,
+            "fcm_configured": false,
+            "apns_delivering": false,
+            "fcm_delivering": false,
+        });
+        assert_eq!(body, not_ready);
+    }
+
+    #[tokio::test]
+    async fn ready_needs_a_live_gift_wrap_subscription() {
         // A connected socket is not enough: a relay that CLOSEd our REQ, or
         // never sent its EOSE, delivers no triggers while staying connected.
-        use nostr_sdk::local_relay::MockRelay;
+        let relay = MockRelay::run().await.unwrap();
+        let relay_client = connect_to(&relay).await;
+        let mut server = test_server().await;
+        server.relay_client = relay_client.clone();
+        server.push_dispatcher = Arc::new(PushDispatcher::new(Some(mock_apns()), None));
+        let url = start(server).await + "/ready";
 
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
-        let relay_config = RelayConfig {
-            clearnet: vec![relay_url.to_string()],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-        let relay_client = Arc::new(
-            RelayClient::new(Keys::generate(), relay_config)
-                .await
-                .unwrap(),
-        );
-        relay_client.connect().await.unwrap();
-
-        let push_dispatcher = Arc::new(PushDispatcher::new(Some(mock_apns()), None));
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let config = HealthConfig {
-            enabled: true,
-            bind_address: addr.to_string(),
-        };
-        let server = HealthServer::new(
-            config,
-            relay_client.clone(),
-            push_dispatcher,
-            Metrics::disabled(),
-        );
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let server_handle = tokio::spawn(async move { server.run(shutdown_rx).await });
-        let client = reqwest::Client::new();
-        let url = format!("http://{}/ready", addr);
-
-        let response = wait_for_server_response(&client, url.clone()).await;
-        assert_eq!(response.status(), 503);
-        let body: ReadyResponse = response.json().await.unwrap();
-        assert!(body.relays_connected);
-        assert!(!body.relays_subscribed);
+        let (status, body) = get(&url).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["relays_connected"], true);
+        assert_eq!(body["relays_subscribed"], false);
 
         mark_relay_live(&relay_client).await;
-        let response = client.get(&url).send().await.unwrap();
-        assert_eq!(response.status(), 200);
-        let body: ReadyResponse = response.json().await.unwrap();
-        assert!(body.relays_subscribed);
-
-        shutdown_tx.send(true).unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+        let (status, body) = get(&url).await;
+        assert_eq!(status, StatusCode::OK);
+        let ready = json!({
+            "status": "ready",
+            "relays_connected": true,
+            "relays_subscribed": true,
+            "apns_configured": true,
+            "fcm_configured": false,
+            "apns_delivering": true,
+            "fcm_delivering": false,
+        });
+        assert_eq!(body, ready);
     }
 
     #[tokio::test]
-    async fn test_ready_endpoint_ready() {
-        use nostr_sdk::local_relay::MockRelay;
-
-        // Start mock relay
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
-
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![relay_url.to_string()],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        // Create relay client and connect it
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        // Connect to the relay so is_connected() returns true
-        relay_client.connect().await.unwrap();
+    async fn ready_needs_a_provider_that_delivers() {
+        let relay = MockRelay::run().await.unwrap();
+        let relay_client = connect_to(&relay).await;
         mark_relay_live(&relay_client).await;
+        let mut server = test_server().await;
+        server.relay_client = relay_client.clone();
+        let url = start(server).await + "/ready";
+        let (status, _) = get(&url).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
-        // Create mock APNs client that is configured
-        let apns_client = mock_apns();
-        let push_dispatcher = Arc::new(PushDispatcher::new(Some(apns_client), None));
-
-        // Find a free port
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let config = HealthConfig {
-            enabled: true,
-            bind_address: addr.to_string(),
-        };
-
-        let server = HealthServer::new(config, relay_client, push_dispatcher, Metrics::disabled());
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let server_handle = tokio::spawn(async move { server.run(shutdown_rx).await });
-
-        let client = reqwest::Client::new();
-        let response = wait_for_server_response(&client, format!("http://{}/ready", addr)).await;
-
-        // Should be 200 OK because relays are connected, APNs is configured,
-        // and no delivery-failure streak has been observed.
-        assert_eq!(response.status(), 200);
-        let body: ReadyResponse = response.json().await.unwrap();
-        assert_eq!(body.status, "ready");
-        assert!(body.relays_connected);
-        assert!(body.apns_configured);
-        assert!(!body.fcm_configured);
-        assert!(body.apns_delivering);
-        assert!(!body.fcm_delivering);
-
-        shutdown_tx.send(true).unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
-    }
-
-    #[tokio::test]
-    async fn test_ready_stays_ready_when_one_of_two_providers_stops_delivering() {
-        use nostr_sdk::local_relay::MockRelay;
-
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
-
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![relay_url.to_string()],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        relay_client.connect().await.unwrap();
-        mark_relay_live(&relay_client).await;
-
-        let apns_client = mock_apns();
-        let fcm_client = mock_fcm();
-        let push_dispatcher = Arc::new(PushDispatcher::new(Some(apns_client), Some(fcm_client)));
+        let providers = PushDispatcher::new(Some(mock_apns()), Some(mock_fcm()));
+        let providers = Arc::new(providers);
+        let mut server = test_server().await;
+        server.relay_client = relay_client;
+        server.push_dispatcher = providers.clone();
+        let url = start(server).await + "/ready";
 
         // For example, Apple rejects every push because the key was revoked.
-        push_dispatcher.fail_provider_for_test(Platform::Apns);
+        // Android devices still get theirs.
+        providers.fail_provider_for_test(Platform::Apns);
+        let (status, body) = get(&url).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["apns_delivering"], false);
+        assert_eq!(body["fcm_delivering"], true);
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let config = HealthConfig {
-            enabled: true,
-            bind_address: addr.to_string(),
-        };
-
-        let server = HealthServer::new(config, relay_client, push_dispatcher, Metrics::disabled());
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let server_handle = tokio::spawn(async move { server.run(shutdown_rx).await });
-
-        let client = reqwest::Client::new();
-        let response = wait_for_server_response(&client, format!("http://{}/ready", addr)).await;
-
-        // APNs is down, but the same instance can still deliver FCM traffic.
-        assert_eq!(response.status(), 200);
-        let body: ReadyResponse = response.json().await.unwrap();
-        assert_eq!(body.status, "ready");
-        assert!(body.relays_connected);
-        assert!(body.apns_configured);
-        assert!(!body.apns_delivering);
-        assert!(body.fcm_configured);
-        assert!(body.fcm_delivering);
-
-        shutdown_tx.send(true).unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+        providers.fail_provider_for_test(Platform::Fcm);
+        let (status, _) = get(&url).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
-    async fn test_metrics_served_when_health_endpoints_disabled() {
-        use crate::metrics::Metrics;
+    async fn metrics_do_not_need_the_health_endpoints() {
+        let mut server = test_server().await;
+        server.config.enabled = false;
+        server.metrics = Metrics::new();
+        server.metrics.init_server_info("0.0.0");
+        let url = start(server).await;
 
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![],
-            allow_unencrypted_clearnet_relays: false,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 1,
-            connection_timeout_secs: 1,
-        };
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-        let metrics = Metrics::new();
-        metrics.init_server_info("0.0.0");
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let config = HealthConfig {
-            enabled: false, // health endpoints off, metrics still enabled
-            bind_address: addr.to_string(),
-        };
-
-        let server = HealthServer::new(config, relay_client, push_dispatcher, metrics);
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let server_handle = tokio::spawn(async move { server.run(shutdown_rx).await });
-
-        let client = reqwest::Client::new();
-        let response = wait_for_server_response(&client, format!("http://{}/metrics", addr)).await;
-
-        // /metrics must be reachable even though the health endpoints are off.
+        let response = reqwest::get(format!("{url}/metrics")).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.text().await.unwrap();
-        assert!(body.contains("transponder_server_info"));
+        assert!(body.contains("transponder_server_info"), "{body}");
 
-        // The health endpoints themselves stay unmounted.
-        let health = client
-            .get(format!("http://{}/health", addr))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(health.status(), StatusCode::NOT_FOUND);
-        let ready = client
-            .get(format!("http://{}/ready", addr))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(ready.status(), StatusCode::NOT_FOUND);
-
-        shutdown_tx.send(true).unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+        for path in ["health", "ready"] {
+            let response = reqwest::get(format!("{url}/{path}")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]
-    async fn bind_returns_listener_when_metrics_enabled_and_health_disabled() {
-        use crate::metrics::Metrics;
+    async fn metrics_show_the_queues_as_they_are_at_the_request() {
+        let mut server = test_server().await;
+        server.metrics = Metrics::new();
+        let dispatcher = Arc::new(PushDispatcher::with_metrics(
+            Some(mock_apns()),
+            Some(mock_fcm()),
+            server.metrics.clone(),
+        ));
+        let _full = dispatcher.fill_queue_for_test(Platform::Fcm);
+        server.push_dispatcher = dispatcher.clone();
+        let url = start(server).await + "/metrics";
 
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-
-        let server = HealthServer::new(
-            HealthConfig {
-                enabled: false,
-                bind_address: "127.0.0.1:0".to_string(),
-            },
-            relay_client,
-            push_dispatcher,
-            Metrics::new(),
-        );
-
-        let listener = server.bind().await.unwrap();
-
-        assert!(
-            listener.is_some(),
-            "metrics.enabled must bind a listener even with health.enabled=false"
-        );
+        let response = reqwest::get(url).await.unwrap();
+        let body = response.text().await.unwrap();
+        // Nothing but the request itself updates these.
+        for size in [
+            "transponder_push_queue_size{platform=\"apns\"} 0",
+            "transponder_push_queue_size{platform=\"fcm\"} 10000",
+        ] {
+            assert!(body.contains(size), "{size} is not in:\n{body}");
+        }
     }
 
     #[tokio::test]
-    async fn bind_returns_none_without_attempting_when_nothing_is_served() {
-        // An unbindable address proves no bind is attempted when both the
-        // health endpoints and metrics are disabled: bind() would fail if it
-        // tried to create a listener.
-        let server = test_health_server(HealthConfig {
-            enabled: false,
-            bind_address: "999.999.999.999:9999".to_string(),
-        })
-        .await;
+    async fn disabled_metrics_are_not_served() {
+        let url = start(test_server().await).await + "/metrics";
 
-        let listener = server.bind().await.unwrap();
+        let response = reqwest::get(url).await.unwrap();
 
-        assert!(listener.is_none());
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn test_metrics_handler_returns_not_found_without_metrics() {
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![],
-            allow_unencrypted_clearnet_relays: false,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 1,
-            connection_timeout_secs: 1,
-        };
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-
+        let server = test_server().await;
         let state = Arc::new(HealthState {
-            relay_client,
-            push_dispatcher,
-            metrics: Metrics::disabled(),
+            relay_client: server.relay_client,
+            push_dispatcher: server.push_dispatcher,
+            metrics: server.metrics,
         });
 
         // Defensive guard: the route is only mounted when a collector exists,
@@ -1126,92 +540,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_request_body_limit_rejects_oversized_bodies() {
-        use nostr_sdk::local_relay::MockRelay;
+    async fn bind_returns_none_without_attempting_when_nothing_is_served() {
+        // An unbindable address proves no bind is attempted when both the
+        // health endpoints and metrics are disabled: bind() would fail if it
+        // tried to create a listener.
+        let mut server = test_server().await;
+        server.config.enabled = false;
+        server.config.bind_address = "999.999.999.999:9999".to_string();
 
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
+        let listener = server.bind().await.unwrap();
 
-        let keys = Keys::generate();
-        let relay_config = RelayConfig {
-            clearnet: vec![relay_url.to_string()],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let config = HealthConfig {
-            enabled: true,
-            bind_address: addr.to_string(),
-        };
-
-        let server = HealthServer::new(config, relay_client, push_dispatcher, Metrics::disabled());
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let server_handle = tokio::spawn(async move { server.run(shutdown_rx).await });
-
-        let client = reqwest::Client::new();
-        // Wait until the listener is up before sending the oversized request.
-        let _ = wait_for_server_response(&client, format!("http://{}/health", addr)).await;
-
-        let response = client
-            .get(format!("http://{}/health", addr))
-            .body(vec![0u8; MAX_REQUEST_BODY_BYTES + 1])
-            .send()
-            .await
-            .unwrap();
-
-        // Health endpoints take no request bodies; oversized ones are
-        // rejected outright by the body-limit layer.
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-        shutdown_tx.send(true).unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+        assert!(listener.is_none());
     }
 
     #[tokio::test]
-    async fn healthcheck_command_accepts_success_status() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new().route("/health", get(|| async { StatusCode::OK }));
+    async fn serve_without_listener_waits_for_shutdown() {
+        let server = test_server().await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let serve = server.serve(None, shutdown_rx);
+        tokio::pin!(serve);
 
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        // Still parked while no shutdown has been signaled.
+        let pending = tokio::time::timeout(Duration::from_millis(10), &mut serve).await;
+        assert!(pending.is_err());
 
-        let result = run_healthcheck(&format!("http://{addr}/health")).await;
+        shutdown_tx.send(true).unwrap();
 
-        server.abort();
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut serve)
+            .await
+            .expect("disabled health task must exit on shutdown");
         assert!(result.is_ok());
     }
 
     #[tokio::test]
-    async fn healthcheck_command_rejects_error_status() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new().route(
-            "/health",
-            get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "not ready") }),
-        );
+    async fn a_request_with_a_large_body_is_rejected() {
+        let url = start(test_server().await).await + "/health";
+        let body = vec![0u8; MAX_REQUEST_BODY_BYTES + 1];
 
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        let request = reqwest::Client::new().get(url).body(body);
+        let response = request.send().await.unwrap();
 
-        let result = run_healthcheck(&format!("http://{addr}/health")).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
 
-        server.abort();
-        assert!(result.is_err());
+    #[tokio::test]
+    async fn healthcheck_command_fails_unless_the_answer_is_a_success() {
+        let url = start(test_server().await).await;
+
+        run_healthcheck(&format!("{url}/health")).await.unwrap();
+        let error = run_healthcheck(&format!("{url}/ready")).await.unwrap_err();
+
+        assert!(error.to_string().contains("503"), "{error}");
     }
 
     #[tokio::test]

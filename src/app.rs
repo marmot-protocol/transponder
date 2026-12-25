@@ -760,6 +760,8 @@ mod tests {
         // The log shows the error with its causes, and should not repeat itself.
         let logged = format!("{error:#}");
         assert_eq!(logged.matches(&address).count(), 1, "{logged}");
+        let reason = TcpListener::bind(&address).await.unwrap_err().to_string();
+        assert!(logged.contains(&reason), "{logged}");
     }
 
     #[tokio::test]
