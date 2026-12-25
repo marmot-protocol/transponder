@@ -83,7 +83,7 @@ src/
 ├── config.rs         # Configuration loading (TOML + env vars)
 ├── keys.rs           # The server's own keys: loading, creating and showing them
 ├── error.rs          # Error types using thiserror
-├── shutdown.rs       # Graceful shutdown handling (SIGTERM/SIGINT)
+├── shutdown.rs       # The signals that stop the server (SIGTERM/SIGINT)
 ├── telemetry.rs      # Logging and error reports to GlitchTip
 ├── crypto/
 │   ├── mod.rs        # Module exports

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use nostr_sdk::prelude::*;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, error, info, warn};
 
@@ -19,9 +19,7 @@ use crate::nostr::client::RelayClient;
 use crate::nostr::events::EventProcessor;
 use crate::push::PushDispatcher;
 use crate::server::HealthServer;
-use crate::shutdown::{
-    ShutdownHandler, ShutdownReason, force_quit_on_next_signal, graceful_shutdown,
-};
+use crate::shutdown::{force_quit_on_next_signal, stop_signal};
 
 /// How often [`clean_up`] does its work.
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
@@ -118,26 +116,21 @@ async fn publish_inbox_relays_with_retry(relay_client: Arc<RelayClient>, initial
 /// it again.
 async fn wait_for_stop(
     tasks: &mut JoinSet<Result<Infallible>>,
-    shutdown: &ShutdownHandler,
+    stop_signal: impl Future<Output = &'static str>,
 ) -> Result<()> {
     tokio::select! {
         // A failure counts even if a signal comes at the same moment.
         biased;
 
-        Some(ended) = tasks.join_next() => {
-            force_quit_on_next_signal();
-            Err(match ended {
-                Ok(Err(error)) => error,
-                // The panic itself was reported when it happened.
-                Err(_) => anyhow!("A critical task panicked"),
-            })
+        Some(ended) = tasks.join_next() => Err(match ended {
+            Ok(Err(error)) => error,
+            // The panic itself was reported when it happened.
+            Err(_) => anyhow!("A critical task panicked"),
+        }),
+        signal = stop_signal => {
+            info!(signal, "Received shutdown signal");
+            Ok(())
         }
-        reason = shutdown.wait_for_signal_or_trigger() => match reason {
-            ShutdownReason::Signal => Ok(()),
-            ShutdownReason::InternalTrigger => {
-                Err(anyhow!("shutting down after a critical task failure"))
-            }
-        },
     }
 }
 
@@ -153,8 +146,7 @@ async fn wait_for_stop(
 ///    is quiesced.
 /// 4. Disconnect relays. Nothing has read their events since step 1.
 ///
-/// The caller bounds the whole sequence with the configured shutdown timeout
-/// via [`graceful_shutdown`].
+/// The caller limits the time for the whole sequence.
 async fn tear_down(
     mut tasks: JoinSet<Result<Infallible>>,
     event_tasks: TaskTracker,
@@ -180,11 +172,8 @@ async fn tear_down(
 /// `crate::telemetry::init`, `init_logging`) occur before the subscriber and client
 /// exist, so they surface only on stderr, not in GlitchTip.
 pub async fn run(mut config: AppConfig) -> Result<()> {
-    // Poll signal streams before any fallible or networked initialization so
-    // SIGTERM/SIGINT cannot take the default, ungraceful action during startup.
-    let shutdown = ShutdownHandler::new();
-    let _signal_handler = shutdown.install_signal_handlers();
-
+    // First of all, so that a signal during startup also stops the server in order.
+    let stop_signal = stop_signal().context("Failed to listen for signals")?;
     let metrics = Metrics::new();
     let keys = load_server_keys(&mut config.server)?;
     if config.relays.clearnet.is_empty() && config.relays.onion.is_empty() {
@@ -259,18 +248,20 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
     tasks.spawn(clean_up(event_processor));
     tasks.spawn(run_relays(relay_client.clone()));
 
-    let result = wait_for_stop(&mut tasks, &shutdown).await;
+    let result = wait_for_stop(&mut tasks, stop_signal).await;
 
+    force_quit_on_next_signal();
     info!("Initiating graceful shutdown");
 
-    // Wait for the full shutdown sequence under one deadline. If an early step
-    // consumes the budget, `graceful_shutdown` drops the future and later cleanup
-    // steps are skipped rather than extending the configured shutdown bound.
-    graceful_shutdown(
-        || tear_down(tasks, event_tasks, push_dispatcher, relay_client),
-        config.server.shutdown_timeout_secs,
-    )
-    .await;
+    // One deadline for all steps. After it, those that are left are skipped.
+    let timeout_secs = config.server.shutdown_timeout_secs;
+    let steps = tear_down(tasks, event_tasks, push_dispatcher, relay_client);
+    if timeout(Duration::from_secs(timeout_secs), steps)
+        .await
+        .is_err()
+    {
+        warn!(timeout_secs, "Graceful shutdown timed out");
+    }
 
     info!("Transponder stopped");
     result
@@ -289,7 +280,6 @@ mod tests {
     use tempfile::NamedTempFile;
     use tokio::net::TcpListener;
     use tokio::task::yield_now;
-    use tokio::time::timeout;
     use tokio_test::assert_pending;
 
     fn startup_test_config(private_key: &str, health_bind_address: &str) -> AppConfig {
@@ -408,7 +398,7 @@ mod tests {
         let mut tasks = JoinSet::new();
         tasks.spawn(std::future::pending());
         tasks.spawn(task);
-        let result = wait_for_stop(&mut tasks, &ShutdownHandler::new()).await;
+        let result = wait_for_stop(&mut tasks, std::future::pending()).await;
         result.unwrap_err().to_string()
     }
 
@@ -425,13 +415,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_server_stops_with_an_error_if_the_relay_client_asks_for_it() {
-        let shutdown = ShutdownHandler::new();
-        shutdown.trigger_handle().trigger();
+    async fn a_signal_stops_the_server_without_an_error_unless_a_task_failed_too() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(std::future::pending());
+        let signal = || std::future::ready("SIGTERM");
+        wait_for_stop(&mut tasks, signal()).await.unwrap();
 
-        let result = wait_for_stop(&mut JoinSet::new(), &shutdown).await;
-
-        assert!(result.is_err());
+        tasks.spawn(async { Err(anyhow!("queue closed")) });
+        yield_now().await;
+        let error = wait_for_stop(&mut tasks, signal()).await.unwrap_err();
+        assert_eq!(error.to_string(), "queue closed");
     }
 
     fn test_event_processor_with_keys() -> (Arc<EventProcessor>, Keys) {
