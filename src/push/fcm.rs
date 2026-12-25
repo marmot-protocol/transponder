@@ -12,10 +12,12 @@ use tracing::{debug, trace, warn};
 use zeroize::Zeroizing;
 
 use crate::config::FcmConfig;
+use crate::crypto::Platform;
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
+use crate::push::Provider;
 use crate::push::auth::{AuthTokenGenerator, MintedToken, TokenAcquisitionError, TokenCache};
-use crate::push::retry::{self, PushSendOutcome, RetryConfig, SendAttemptResult};
+use crate::push::retry::{self, BackoffPermit, PushSendOutcome, RetryConfig, SendAttemptResult};
 
 /// FCM OAuth2 token endpoint.
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -483,52 +485,6 @@ impl FcmClient {
         validate_project_id(project_id)
     }
 
-    /// Send a silent push notification to a device.
-    ///
-    /// Returns [`PushSendOutcome::Sent`] if FCM accepted the notification,
-    /// [`PushSendOutcome::InvalidToken`] if the token is invalid/expired,
-    /// or `Err` for other failures.
-    ///
-    /// This method automatically retries transient failures (408, 429, 5xx)
-    /// with exponential backoff under [`RetryConfig::fcm`]: it honors
-    /// `Retry-After`, waits at least 60 seconds after a `429` without one and
-    /// at least 10 seconds before any other retry, and drops the push once a
-    /// retry would land past [`retry::FCM_DELIVERY_DEADLINE`].
-    ///
-    /// When `backoff_permit` is `Some`, the dispatcher concurrency permit is
-    /// released during backoff sleeps and re-acquired before each retry, so a
-    /// sleeping retry does not occupy an in-flight concurrency slot.
-    pub async fn send(
-        &self,
-        device_token: Zeroizing<String>,
-        backoff_permit: Option<&mut crate::push::retry::BackoffPermit>,
-    ) -> Result<PushSendOutcome> {
-        // Record one duration sample per logical push, across all retries, so
-        // push_request_duration_seconds counts notifications rather than HTTP
-        // attempts (issue #168). Per-attempt HTTP status stays in
-        // handle_response.
-        #[cfg(test)]
-        let retry_config = self
-            .test_retry_config
-            .clone()
-            .unwrap_or_else(RetryConfig::fcm);
-        #[cfg(not(test))]
-        let retry_config = RetryConfig::fcm();
-        let start = Instant::now();
-        let result = retry::with_retry(
-            &retry_config,
-            "FCM",
-            || self.send_once(&device_token),
-            backoff_permit,
-            self.metrics.clone(),
-        )
-        .await;
-        self.metrics
-            .observe_push_duration("fcm", start.elapsed().as_secs_f64());
-
-        result
-    }
-
     /// Build the outbound request from a pre-built `FcmRequest` template.
     ///
     /// The template (built once in `send_once`, outside the transport-retry
@@ -783,6 +739,54 @@ impl FcmClient {
     }
 }
 
+impl Provider for FcmClient {
+    const PLATFORM: Platform = Platform::Fcm;
+
+    /// FCM tokens are text (see [`is_valid_fcm_token`]).
+    fn encode_token(device_token: &[u8]) -> Option<Zeroizing<String>> {
+        let token = std::str::from_utf8(device_token).ok()?;
+        is_valid_fcm_token(token).then(|| Zeroizing::new(token.to_string()))
+    }
+
+    /// Send a silent push notification.
+    ///
+    /// Retries transient failures (408, 429, 5xx) with exponential backoff
+    /// under [`RetryConfig::fcm`]: it honors `Retry-After`, waits at least 60
+    /// seconds after a `429` without one and at least 10 seconds before any
+    /// other retry, and drops the push once a retry would land past
+    /// [`retry::FCM_DELIVERY_DEADLINE`].
+    async fn send(
+        &self,
+        device_token: Zeroizing<String>,
+        permit: Option<&mut BackoffPermit>,
+    ) -> Result<PushSendOutcome> {
+        // Record one duration sample per logical push, across all retries, so
+        // push_request_duration_seconds counts notifications rather than HTTP
+        // attempts (issue #168). Per-attempt HTTP status stays in
+        // handle_response.
+        #[cfg(test)]
+        let retry_config = self
+            .test_retry_config
+            .clone()
+            .unwrap_or_else(RetryConfig::fcm);
+        #[cfg(not(test))]
+        let retry_config = RetryConfig::fcm();
+        let start = Instant::now();
+        let result = retry::with_retry(
+            &retry_config,
+            "FCM",
+            || self.send_once(&device_token),
+            permit,
+            self.metrics.clone(),
+        )
+        .await;
+        self.metrics
+            .observe_push_duration("fcm", start.elapsed().as_secs_f64());
+
+        result
+    }
+}
+
 /// Cheap sanity check for an FCM registration token.
 ///
 /// FCM registration tokens are opaque, so this deliberately only rejects input
@@ -791,7 +795,7 @@ impl FcmClient {
 /// punctuation set that real tokens use. It does not (and cannot) guarantee the
 /// token is live.
 #[must_use]
-pub(super) fn is_valid_fcm_token(token: &str) -> bool {
+fn is_valid_fcm_token(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= MAX_FCM_TOKEN_LEN
         && token

@@ -85,6 +85,15 @@ impl Platform {
             Platform::Fcm => PLATFORM_FCM,
         }
     }
+
+    /// The platform's name in metrics and logs.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Platform::Apns => "apns",
+            Platform::Fcm => "fcm",
+        }
+    }
 }
 
 /// Decrypted token payload.
@@ -130,20 +139,6 @@ impl TokenPayload {
             platform,
             device_token: Zeroizing::new(data[3..payload_end].to_vec()),
         })
-    }
-
-    /// Get the device token as a zeroized hex string (for APNs).
-    #[must_use]
-    pub fn device_token_hex(&self) -> Zeroizing<String> {
-        Zeroizing::new(hex::encode(&self.device_token))
-    }
-
-    /// Get the device token as a zeroized string (for FCM).
-    #[must_use]
-    pub fn device_token_string(&self) -> Option<Zeroizing<String>> {
-        std::str::from_utf8(&self.device_token)
-            .ok()
-            .map(|token| Zeroizing::new(token.to_owned()))
     }
 }
 
@@ -405,35 +400,6 @@ mod tests {
         let stored_secret: &Zeroizing<[u8; SECRET_KEY_SIZE]> = &decryptor.secret_key;
         assert_eq!(stored_secret.as_ref(), &secret_bytes);
         assert_ne!(secret_key.secret_bytes(), secret_bytes);
-    }
-
-    #[test]
-    fn test_device_token_hex() {
-        let payload = TokenPayload {
-            platform: Platform::Apns,
-            device_token: vec![0xde, 0xad, 0xbe, 0xef].into(),
-        };
-        let token: Zeroizing<String> = payload.device_token_hex();
-        assert_eq!(token.as_str(), "deadbeef");
-    }
-
-    #[test]
-    fn test_device_token_string() {
-        let payload = TokenPayload {
-            platform: Platform::Fcm,
-            device_token: b"test-token-123".to_vec().into(),
-        };
-        let token: Option<Zeroizing<String>> = payload.device_token_string();
-        assert_eq!(token.as_ref().map(|s| s.as_str()), Some("test-token-123"));
-    }
-
-    #[test]
-    fn test_device_token_string_invalid_utf8() {
-        let payload = TokenPayload {
-            platform: Platform::Fcm,
-            device_token: vec![0xff, 0xfe, 0x00, 0x01].into(), // Invalid UTF-8
-        };
-        assert_eq!(payload.device_token_string(), None);
     }
 
     #[test]

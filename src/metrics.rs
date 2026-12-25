@@ -1005,11 +1005,8 @@ impl Metrics {
             .inc();
     }
 
-    /// Update the push queue size.
+    /// Set the push queue size, which `/metrics` is about to show.
     pub fn set_push_queue_size(&self, platform: &str, size: usize) {
-        if !self.enabled {
-            return;
-        }
         set_usize_gauge(&self.push_queue_size.with_label_values(&[platform]), size);
     }
 
@@ -1024,11 +1021,8 @@ impl Metrics {
         );
     }
 
-    /// Update available semaphore permits.
+    /// Set the available semaphore permits, which `/metrics` is about to show.
     pub fn set_push_semaphore_available(&self, platform: &str, available: usize) {
-        if !self.enabled {
-            return;
-        }
         set_usize_gauge(
             &self.push_semaphore_available.with_label_values(&[platform]),
             available,
@@ -1046,11 +1040,8 @@ impl Metrics {
         );
     }
 
-    /// Update available live-task permits.
+    /// Set the available live-task permits, which `/metrics` is about to show.
     pub fn set_push_live_tasks_available(&self, platform: &str, available: usize) {
-        if !self.enabled {
-            return;
-        }
         set_usize_gauge(
             &self
                 .push_live_tasks_available

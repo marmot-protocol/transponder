@@ -515,8 +515,8 @@ mod tests {
 
         assert_eq!(payload.platform, crate::crypto::Platform::Fcm);
         assert_eq!(
-            payload.device_token_string().as_ref().map(|s| s.as_str()),
-            Some("test-fcm-device-token-12345")
+            payload.device_token.as_slice(),
+            b"test-fcm-device-token-12345"
         );
     }
 
@@ -604,6 +604,6 @@ mod tests {
         // Decrypt token
         let payload = token_decryptor.decrypt_bytes(&trigger.content).unwrap();
         assert_eq!(payload.platform, crate::crypto::Platform::Apns);
-        assert_eq!(payload.device_token_hex().as_str(), device_token_hex);
+        assert_eq!(hex::encode(&payload.device_token), device_token_hex);
     }
 }

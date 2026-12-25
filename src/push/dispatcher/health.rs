@@ -2,8 +2,6 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::crypto::Platform;
-
 /// Accumulated hard-failure score after which a provider is reported as not
 /// delivering (see [`DeliveryHealth`]).
 ///
@@ -24,10 +22,10 @@ pub const DELIVERY_FAILURE_STREAK_THRESHOLD: u32 = 9;
 /// processed requests return it to delivering.
 const DELIVERY_FAILURE_SCORE_MAX: u32 = DELIVERY_FAILURE_STREAK_THRESHOLD * 2;
 
-/// Passive per-provider delivery-health signal derived from real send
+/// Passive delivery-health signal of one provider, derived from real send
 /// outcomes.
 ///
-/// Tracks a bounded leaky failure score per provider. A hard failure adds two
+/// Tracks a bounded leaky failure score. A hard failure adds two
 /// points while a demonstrably processed request removes one. This retains a
 /// fast signal for total outages while also detecting sustained brownouts;
 /// interleaved successes can no longer reset all accumulated evidence. The
@@ -39,23 +37,15 @@ const DELIVERY_FAILURE_SCORE_MAX: u32 = DELIVERY_FAILURE_STREAK_THRESHOLD * 2;
 /// state is retained until the next send.
 #[derive(Debug, Default)]
 pub struct DeliveryHealth {
-    apns_failure_score: AtomicU32,
-    fcm_failure_score: AtomicU32,
+    failure_score: AtomicU32,
 }
 
 impl DeliveryHealth {
-    fn score(&self, platform: Platform) -> &AtomicU32 {
-        match platform {
-            Platform::Apns => &self.apns_failure_score,
-            Platform::Fcm => &self.fcm_failure_score,
-        }
-    }
-
     /// Record that the provider processed a request (successful send, or a
     /// definitive invalid-token verdict), decaying the failure score.
-    pub(crate) fn record_processed(&self, platform: Platform) {
+    pub(crate) fn record_processed(&self) {
         let _ = self
-            .score(platform)
+            .failure_score
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |score| {
                 Some(score.saturating_sub(1))
             });
@@ -65,9 +55,9 @@ impl DeliveryHealth {
     ///
     /// Caps the score so an arbitrarily long outage cannot wrap it or make
     /// recovery time grow with the outage duration.
-    pub(crate) fn record_hard_failure(&self, platform: Platform) {
+    pub(crate) fn record_hard_failure(&self) {
         let _ = self
-            .score(platform)
+            .failure_score
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |score| {
                 Some(score.saturating_add(2).min(DELIVERY_FAILURE_SCORE_MAX))
             });
@@ -76,7 +66,7 @@ impl DeliveryHealth {
     /// Whether the provider's accumulated hard-failure score is below
     /// [`DELIVERY_FAILURE_STREAK_THRESHOLD`].
     #[must_use]
-    pub fn is_delivering(&self, platform: Platform) -> bool {
-        self.score(platform).load(Ordering::SeqCst) < DELIVERY_FAILURE_STREAK_THRESHOLD
+    pub fn is_delivering(&self) -> bool {
+        self.failure_score.load(Ordering::SeqCst) < DELIVERY_FAILURE_STREAK_THRESHOLD
     }
 }
