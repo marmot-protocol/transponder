@@ -3,7 +3,6 @@
 //! Handles deduplication and processing of gift-wrapped notification requests,
 //! including rate limiting to prevent spam and replay attacks.
 
-mod admission;
 mod dedup;
 mod processor;
 

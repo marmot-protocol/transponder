@@ -150,17 +150,14 @@ impl PushDispatcher {
     /// Each provider lane admits its share of the batch atomically: either all
     /// of that provider's notifications are queued or none are. A full lane
     /// rejects only its own share, so a backed-up provider cannot block the
-    /// other provider's notifications in the same batch. Returns `Err` when no
-    /// notification could be queued (shutdown, or every lane with work
-    /// rejected); otherwise [`DispatchAdmission::rejected`] names the providers
-    /// whose share was dropped.
+    /// other provider's notifications in the same batch.
     ///
     /// # Panics
     ///
     /// Panics outside of a Tokio runtime, on which the pushes run.
-    pub fn dispatch(&self, mut pushes: Vec<Push>) -> Result<DispatchAdmission> {
+    #[must_use]
+    pub fn dispatch(&self, mut pushes: Vec<Push>) -> DispatchAdmission {
         let mut admission = DispatchAdmission::default();
-        let mut last_error = None;
         for lane in &self.lanes {
             let share: Vec<_> = pushes
                 .extract_if(.., |push| push.platform == lane.platform())
@@ -170,18 +167,13 @@ impl PushDispatcher {
                 continue;
             }
             let requested = share.len();
-            match lane.queue(share) {
-                Ok(()) => admission.admitted += requested,
-                Err(error) => {
-                    admission.rejected.push(lane.platform());
-                    last_error = Some(error);
-                }
+            if lane.queue(share) {
+                admission.admitted += requested;
+            } else {
+                admission.rejected.push(lane.platform());
             }
         }
-        match last_error {
-            Some(error) if admission.admitted == 0 => Err(error),
-            _ => Ok(admission),
-        }
+        admission
     }
 
     /// Whether `platform`'s provider is configured.
@@ -269,7 +261,7 @@ mod tests {
 
     impl PushDispatcher {
         /// Hand over decrypted tokens as the event processor does.
-        fn dispatch_tokens(&self, tokens: &[TokenPayload]) -> Result<DispatchAdmission> {
+        fn dispatch_tokens(&self, tokens: &[TokenPayload]) -> DispatchAdmission {
             self.dispatch(tokens.iter().filter_map(|t| self.prepare(t)).collect())
         }
     }
@@ -354,7 +346,7 @@ mod tests {
             apns(&[0xbb]),
             fcm(b"fcm-3"),
         ];
-        assert_eq!(dispatcher.dispatch_tokens(&tokens).unwrap().admitted, 5);
+        assert_eq!(dispatcher.dispatch_tokens(&tokens).admitted, 5);
         dispatcher.wait_for_completion().await;
 
         let devices = devices_asked_for(&apns_server).await;
@@ -403,7 +395,7 @@ mod tests {
             tokens.push(apns(&hex::decode(&token).unwrap()));
             tokens.push(fcm(token.to_uppercase().as_bytes()));
         }
-        dispatcher.dispatch_tokens(&tokens).unwrap();
+        dispatcher.dispatch_tokens(&tokens);
         dispatcher.wait_for_completion().await;
 
         assert_eq!(
@@ -444,18 +436,29 @@ mod tests {
 
         let admission = dispatcher.dispatch_tokens(&[fcm(b"1"), apns(&[1]), fcm(b"2")]);
         assert_eq!(
-            admission.unwrap(),
+            admission,
             DispatchAdmission {
                 admitted: 1,
                 rejected: vec![Platform::Fcm],
             }
         );
-        assert!(
-            dispatcher.dispatch_tokens(&[fcm(b"1")]).is_err(),
-            "a batch no lane can admit is an error"
+    }
+
+    #[tokio::test]
+    async fn a_closed_queue_rejects_every_push() {
+        let dispatcher = PushDispatcher::new(Some(mock_apns()), Some(mock_fcm()));
+        dispatcher.wait_for_completion().await;
+
+        let admission = dispatcher.dispatch_tokens(&[apns(&[1])]);
+
+        let rejected = vec![Platform::Apns];
+        assert_eq!(
+            admission,
+            DispatchAdmission {
+                admitted: 0,
+                rejected
+            }
         );
-        let nothing = dispatcher.dispatch_tokens(&[]).unwrap();
-        assert_eq!(nothing, DispatchAdmission::default());
     }
 
     #[tokio::test]
@@ -473,11 +476,11 @@ mod tests {
         let apns_delivers = async {
             // Every request that FCM may have in progress waits for an answer.
             let stuck = [b"fcm-1"; lane::MAX_CONCURRENT_PUSHES].map(|token| fcm(token));
-            dispatcher.dispatch_tokens(&stuck).unwrap();
+            dispatcher.dispatch_tokens(&stuck);
             while !fcm_is_stuck() {
                 sleep(Duration::from_millis(5)).await;
             }
-            dispatcher.dispatch_tokens(&[apns(&[0xaa])]).unwrap();
+            dispatcher.dispatch_tokens(&[apns(&[0xaa])]);
             while apns_server.received_requests().await.unwrap().is_empty() {
                 sleep(Duration::from_millis(5)).await;
             }

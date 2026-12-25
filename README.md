@@ -516,7 +516,8 @@ Transponder exposes Prometheus metrics at `/metrics` on the health server port (
 | `transponder_events_processed_total` | Counter | - | Total events successfully processed |
 | `transponder_events_deduplicated_total` | Counter | - | Total events skipped (already processed) |
 | `transponder_events_failed_total` | Counter | - | Total events that failed processing, such as events that cannot be decrypted |
-| `transponder_events_rate_limited_total` | Counter | - | Total events whose tokens were all rate limited |
+| `transponder_events_rate_limited_total` | Counter | - | Total events that sent nothing and had a rate limited token |
+| `transponder_event_processing_panicked_total` | Counter | - | Total events whose processing panicked. Each panic is also reported to GlitchTip, if a DSN is set |
 | `transponder_events_in_flight` | Gauge | - | Current number of events actively being processed |
 | `transponder_event_processing_duration_seconds` | Histogram | `outcome` | End-to-end duration of event processing |
 | `transponder_gift_wrap_unwrap_duration_seconds` | Histogram | `outcome` | Duration of NIP-59 gift-wrap unwraps |

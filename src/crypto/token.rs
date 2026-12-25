@@ -269,6 +269,23 @@ mod tests {
         );
     }
 
+    /// The other tests encrypt tokens with code from this repository. If it had
+    /// the same mistake as the decryptor, they would not notice.
+    #[test]
+    fn a_token_that_openssl_encrypted_is_decrypted() {
+        let fixture = include_str!("fixtures/openssl_push_v1_token.json");
+        let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let field = |name: &str| fixture[name].as_str().unwrap();
+        let server_keys = Keys::parse(field("server_nostr_secret_hex")).unwrap();
+        let encrypted = hex::decode(field("encrypted_token_hex")).unwrap();
+
+        let decrypted = TokenDecryptor::new(&server_keys).decrypt_bytes(&encrypted);
+
+        let token = decrypted.unwrap();
+        assert_eq!(token.platform, Platform::Apns);
+        assert_eq!(hex::encode(&token.device_token), field("apns_token_hex"));
+    }
+
     fn build_plaintext(platform: u8, token_length: u16, token_bytes: &[u8]) -> Vec<u8> {
         let mut plaintext = vec![0u8; TOKEN_PLAINTEXT_SIZE];
         plaintext[0] = platform;

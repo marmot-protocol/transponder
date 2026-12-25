@@ -23,7 +23,6 @@ use zeroize::Zeroizing;
 use super::health::DELIVERY_FAILURE_STREAK_THRESHOLD;
 use super::health::DeliveryHealth;
 use crate::crypto::Platform;
-use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::push::Provider;
 use crate::push::retry::{Backoff, SendAttemptResult};
@@ -143,46 +142,46 @@ impl Lane {
     }
 
     /// Queue a push to each of `tokens`, or none if there is no room for all.
-    pub(super) fn queue(&self, tokens: Vec<Zeroizing<String>>) -> Result<()> {
+    ///
+    /// Returns whether it queued them.
+    #[must_use]
+    pub(super) fn queue(&self, tokens: Vec<Zeroizing<String>>) -> bool {
         // Shutdown waits for this as for a push, so it cannot end before the
         // pushes that this accepts have started.
         let _accepting = self.tasks.token();
+        let platform = self.platform().label();
         let metrics = &self.state.metrics;
-        let mut places = self
-            .reserve(tokens.len())
-            .inspect_err(|_| metrics.record_push_queue_rejected(tokens.len() as u64))?;
+        let Some(mut places) = self.reserve(tokens.len()) else {
+            debug!(platform, "Push queue full or closed, dropping pushes");
+            metrics.record_push_queue_rejected(tokens.len() as u64);
+            return false;
+        };
         for token in tokens {
             let place = places.split(1).expect("there is a place for each token");
             (self.start)(token, place);
-            metrics.record_push_dispatched(self.platform().label());
+            metrics.record_push_dispatched(platform);
         }
-        Ok(())
+        true
     }
 
-    /// Take places for `count` pushes, or none if there are not enough.
-    fn reserve(&self, count: usize) -> Result<OwnedSemaphorePermit> {
-        let platform = self.platform().label();
+    /// Take places for `count` pushes, or none if there are not enough or the
+    /// server is shutting down.
+    fn reserve(&self, count: usize) -> Option<OwnedSemaphorePermit> {
         if self.tasks.is_closed() {
-            return Err(Error::Dispatch(format!(
-                "{platform} push queue closed by shutdown"
-            )));
+            return None;
         }
         if self.waiting() == 0 {
             self.warned_full.store(false, Ordering::Relaxed);
         }
         let permits = u32::try_from(count).unwrap_or(u32::MAX);
         let places = self.state.places.clone().try_acquire_many_owned(permits);
-        places.map_err(|_| {
-            if !self.warned_full.swap(true, Ordering::Relaxed) {
-                warn!(
-                    platform,
-                    "Push queue full, dropping pushes until there is room"
-                );
-            }
-            Error::Dispatch(format!(
-                "Push queue full: unable to queue {count} {platform} notifications"
-            ))
-        })
+        if places.is_err() && !self.warned_full.swap(true, Ordering::Relaxed) {
+            warn!(
+                platform = self.platform().label(),
+                "Push queue full, dropping pushes until there is room"
+            );
+        }
+        places.ok()
     }
 
     /// The size of the queue: how many pushes wait for their turn or for another
@@ -242,7 +241,7 @@ impl LaneState {
         token: &str,
         accepted: Instant,
         shutdown: &CancellationToken,
-    ) -> std::result::Result<(), &'static str> {
+    ) -> Result<(), &'static str> {
         let platform = self.platform.label();
         let deadline = accepted + MAX_AGE;
         let expires_at = accepted + LIFETIME;
@@ -378,6 +377,7 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
+    use crate::error::Error;
     use crate::push::retry::TemporaryFailure;
     use crate::test_metrics::{
         counter_value, gauge_value, histogram_sample_count, histogram_sample_sum,
@@ -478,7 +478,11 @@ mod tests {
             }
         }
 
-        fn queue(&self, pushes: usize) -> Result<()> {
+        fn queue(&self, pushes: usize) {
+            assert!(self.try_queue(pushes), "the queue has no room");
+        }
+
+        fn try_queue(&self, pushes: usize) -> bool {
             let token = || self.lane.encode_token(b"device").unwrap();
             let tokens = std::iter::repeat_with(token).take(pushes);
             self.lane.queue(tokens.collect())
@@ -543,7 +547,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn only_so_many_requests_run_at_once() {
         let mut lane = TestLane::open();
-        lane.queue(MAX_CONCURRENT_PUSHES + 3).unwrap();
+        lane.queue(MAX_CONCURRENT_PUSHES + 3);
 
         assert_eq!(lane.answer(sent).await, MAX_CONCURRENT_PUSHES);
         assert_eq!(lane.answer(sent).await, 3);
@@ -552,13 +556,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn pushes_that_wait_do_not_hold_up_new_ones() {
         let mut lane = TestLane::open();
-        lane.queue(10 * MAX_CONCURRENT_PUSHES).unwrap();
+        lane.queue(10 * MAX_CONCURRENT_PUSHES);
         for _ in 0..10 {
             let failed = lane.answer(try_again_in_a_minute).await;
             assert_eq!(failed, MAX_CONCURRENT_PUSHES);
         }
 
-        lane.queue(1).unwrap();
+        lane.queue(1);
         assert_eq!(lane.answer(sent).await, 1);
     }
 
@@ -567,24 +571,24 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn pushes_that_wait_count_against_the_limit() {
         let mut lane = TestLane::open();
-        lane.queue(MAX_PUSHES).unwrap();
+        lane.queue(MAX_PUSHES);
 
         lane.answer(try_again_in_a_minute).await;
-        assert!(lane.queue(1).is_err());
+        assert!(!lane.try_queue(1));
         lane.answer(sent).await;
-        lane.queue(MAX_CONCURRENT_PUSHES).unwrap();
+        lane.queue(MAX_CONCURRENT_PUSHES);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_push_that_waited_is_one_of_so_many_requests() {
         let mut lane = TestLane::open();
-        lane.queue(1).unwrap();
+        lane.queue(1);
         lane.answer(try_again_in_a_minute).await;
         sleep(Duration::from_secs(120)).await;
         let second_try = lane.requests().await;
         assert_eq!(second_try.len(), 1);
 
-        lane.queue(MAX_CONCURRENT_PUSHES).unwrap();
+        lane.queue(MAX_CONCURRENT_PUSHES);
         assert_eq!(lane.requests().await.len(), MAX_CONCURRENT_PUSHES - 1);
     }
 
@@ -592,11 +596,11 @@ mod tests {
     async fn a_batch_is_queued_whole_or_not_at_all() {
         let mut lane = TestLane::open();
 
-        assert!(lane.queue(MAX_PUSHES + 1).is_err());
+        assert!(!lane.try_queue(MAX_PUSHES + 1));
         assert!(lane.requests().await.is_empty());
         assert_eq!(lane.rejected(), MAX_PUSHES + 1);
 
-        lane.queue(MAX_PUSHES).unwrap();
+        lane.queue(MAX_PUSHES);
     }
 
     #[tokio::test(start_paused = true)]
@@ -604,7 +608,7 @@ mod tests {
         let mut lane = TestLane::open();
         let log = LogCapture::start(tracing::Level::INFO);
         // A request in progress does not wait, so the queue is empty with one.
-        lane.queue(1).unwrap();
+        lane.queue(1);
         let mut in_progress = lane.requests().await;
 
         for times_full in 1..=2 {
@@ -613,12 +617,12 @@ mod tests {
             let most = places.available_permits() - 1;
             let taken = places.try_acquire_many_owned(most as u32).unwrap();
             for _ in 0..3 {
-                assert!(lane.queue(2).is_err());
+                assert!(!lane.try_queue(2));
             }
             assert_eq!(log.text().matches("Push queue full").count(), times_full);
 
             drop(taken);
-            lane.queue(1).unwrap();
+            lane.queue(1);
             in_progress.append(&mut lane.requests().await);
         }
     }
@@ -634,7 +638,7 @@ mod tests {
             try_again_in_an_hour,
             wrong_credentials,
         ] {
-            lane.queue(1).unwrap();
+            lane.queue(1);
             assert_eq!(lane.answer(answer).await, 1);
         }
 
@@ -655,7 +659,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_push_gets_through_after_failures_that_pass() {
         let mut lane = TestLane::open();
-        lane.queue(1).unwrap();
+        lane.queue(1);
 
         assert_eq!(lane.answer(no_connection).await, 1);
         sleep(Duration::from_secs(2)).await;
@@ -675,7 +679,7 @@ mod tests {
         let mut lane = TestLane::open();
         let start = Instant::now();
         let a_day_later = start + Duration::from_secs(86_400);
-        lane.queue(1).unwrap();
+        lane.queue(1);
         lane.tasks.close();
 
         let mut tries = Vec::new();
@@ -712,10 +716,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_push_that_is_too_old_gives_up_its_place_in_line() {
         let mut lane = TestLane::open();
-        lane.queue(1).unwrap();
+        lane.queue(1);
         lane.answer(expired_credentials).await;
         lane.answer(try_again_in_a_minute).await;
-        lane.queue(MAX_CONCURRENT_PUSHES).unwrap();
+        lane.queue(MAX_CONCURRENT_PUSHES);
         let in_progress = lane.requests().await;
 
         sleep(MAX_AGE).await;
@@ -734,7 +738,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_push_gets_older_from_when_it_is_accepted() {
         let mut lane = TestLane::open();
-        lane.queue(1).unwrap();
+        lane.queue(1);
         // The push has not run yet when this returns.
         tokio::time::advance(MAX_AGE - Duration::from_secs(10)).await;
 
@@ -749,7 +753,7 @@ mod tests {
         let mut lane = TestLane::open();
 
         for second_answer in [sent, expired_credentials] {
-            lane.queue(1).unwrap();
+            lane.queue(1);
             assert_eq!(lane.answer(expired_credentials).await, 1);
             assert_eq!(lane.answer(second_answer).await, 1);
         }
@@ -777,7 +781,7 @@ mod tests {
         ];
         for (step, (answer, is_delivering)) in outcomes.into_iter().enumerate() {
             let pushes = DELIVERY_FAILURE_STREAK_THRESHOLD as usize + 1;
-            lane.queue(pushes).unwrap();
+            lane.queue(pushes);
             assert_eq!(lane.answer(answer).await, pushes);
             assert_eq!(lane.lane.is_delivering(), is_delivering, "step {step}");
         }
@@ -791,7 +795,7 @@ mod tests {
 
         for warnings in 1..=2 {
             for _ in 0..3 {
-                lane.queue(1).unwrap();
+                lane.queue(1);
                 lane.answer(try_again_in_an_hour).await;
             }
             let log = log.text();
@@ -814,7 +818,7 @@ mod tests {
         let mut lane = TestLane::open();
         let log = LogCapture::start(tracing::Level::TRACE);
 
-        lane.queue(1).unwrap();
+        lane.queue(1);
         let request = lane.requests().await.remove(0);
         request
             .answer
@@ -830,7 +834,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_panic_is_counted_and_gives_back_its_place() {
         let mut lane = TestLane::open();
-        lane.queue(1).unwrap();
+        lane.queue(1);
 
         drop(lane.requests().await);
 
@@ -845,7 +849,7 @@ mod tests {
         let mut lane = TestLane::open();
         assert_eq!(lane.gauges(), IDLE);
 
-        lane.queue(MAX_CONCURRENT_PUSHES + 3).unwrap();
+        lane.queue(MAX_CONCURRENT_PUSHES + 3);
         let requests = lane.requests().await;
         assert_eq!(lane.gauges(), [3, 0]);
 
@@ -878,7 +882,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_sends_what_is_queued_and_gives_up_on_what_waits() {
         let mut lane = TestLane::open();
-        lane.queue(2 * MAX_CONCURRENT_PUSHES + 3).unwrap();
+        lane.queue(2 * MAX_CONCURRENT_PUSHES + 3);
         lane.answer(try_again_in_a_minute).await;
 
         lane.shut_down();
@@ -889,7 +893,7 @@ mod tests {
         assert!(lane.tasks.is_empty(), "every push should have ended");
         let given_up = lane.failed("retries_exhausted");
         assert_eq!(given_up, (2 * MAX_CONCURRENT_PUSHES) as f64);
-        assert!(lane.queue(1).is_err(), "the queue should be closed");
+        assert!(!lane.try_queue(1), "the queue should be closed");
         assert_eq!(lane.rejected(), 1);
     }
 
@@ -897,7 +901,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_gives_up_on_a_push_that_is_due_at_the_same_moment() {
         let mut lane = TestLane::open();
-        lane.queue(1).unwrap();
+        lane.queue(1);
         lane.answer(try_again_in_a_minute).await;
 
         // The push has not run yet when both have happened.
@@ -912,9 +916,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_sends_a_push_that_is_in_line_for_another_try() {
         let mut lane = TestLane::open();
-        lane.queue(1).unwrap();
+        lane.queue(1);
         lane.answer(try_again_in_a_minute).await;
-        lane.queue(MAX_CONCURRENT_PUSHES).unwrap();
+        lane.queue(MAX_CONCURRENT_PUSHES);
         let in_progress = lane.requests().await;
         sleep(Duration::from_secs(120)).await;
 
@@ -939,7 +943,7 @@ mod tests {
             start(token, place);
         });
 
-        lane.queue(1).unwrap();
+        lane.queue(1);
         assert_eq!(lane.answer(sent).await, 1);
     }
 }
