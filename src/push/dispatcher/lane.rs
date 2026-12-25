@@ -67,8 +67,8 @@ impl Lane {
     /// Start sending what is queued for `provider`.
     ///
     /// The queue loop and the send tasks run on `tasks`. When `shutdown` is
-    /// cancelled the queue closes. What it holds is still sent, but no push is
-    /// tried again.
+    /// cancelled the queue closes. What it holds is still sent, but a push that
+    /// waits before its next try gives up.
     pub(super) fn open<P: Provider>(
         provider: P,
         tasks: &TaskTracker,

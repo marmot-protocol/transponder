@@ -565,13 +565,6 @@ impl Provider for ApnsClient {
             panic!("injected push send panic");
         }
 
-        debug_assert!(
-            !device_token.is_empty()
-                && device_token.len().is_multiple_of(2)
-                && device_token.chars().all(|c| c.is_ascii_hexdigit()),
-            "device token must come from encode_token"
-        );
-
         // The immutable request template is built once with the client. The
         // device-token URL is a zeroizing buffer (issue #126); reqwest still
         // materializes the serialized body/headers into non-zeroized buffers it

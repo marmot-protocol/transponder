@@ -376,9 +376,9 @@ async fn publish_inbox_relays_with_retry(
 ///    spawned after the tracker is closed.
 /// 2. Close and drain the task tracker. In-flight gift-wrap unwraps run to
 ///    completion and their `dispatch()` calls are still accepted, because the
-///    push dispatcher has not flipped `shutting_down` yet.
-/// 3. Drain the push dispatcher. `wait_for_completion` rejects new dispatches
-///    from its first instant, so it must run only after every producer above
+///    push queues are still open.
+/// 3. Drain the push dispatcher. `wait_for_completion` closes the queues, after
+///    which they reject pushes, so it must run only after every producer above
 ///    is quiesced.
 /// 4. Disconnect relays. Nothing has read their events since step 1.
 /// 5. Join the remaining supervised tasks (health server, cleanup, relay

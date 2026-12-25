@@ -40,9 +40,9 @@ impl BackoffPermit {
     ///
     /// Provider backoff can last minutes (FCM asks for at least 60 seconds
     /// after a `429`), far longer than the graceful-shutdown timeout. The
-    /// dispatcher cancels this token when it closes the active-HTTP semaphore,
-    /// so a parked retry is shed immediately instead of holding the drain open
-    /// until its sleep ends.
+    /// dispatcher cancels this token when it starts to shut down, so a parked
+    /// retry is shed immediately instead of holding the drain open until its
+    /// sleep ends.
     #[must_use]
     pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
         self.shutdown = Some(shutdown);

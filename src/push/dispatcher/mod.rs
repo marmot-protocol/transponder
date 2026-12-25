@@ -335,18 +335,37 @@ mod tests {
         )
     }
 
-    /// A dispatcher with mock clients for both providers.
-    fn dispatcher_with_both_providers(metrics: Metrics) -> PushDispatcher {
-        let fcm_config = crate::config::FcmConfig {
+    fn mock_fcm_config() -> crate::config::FcmConfig {
+        crate::config::FcmConfig {
             enabled: true,
             service_account_path: String::new(),
             project_id: "test-project".to_string(),
-        };
+        }
+    }
+
+    /// A dispatcher with mock clients for both providers.
+    fn dispatcher_with_both_providers(metrics: Metrics) -> PushDispatcher {
         PushDispatcher::with_metrics(
             Some(ApnsClient::mock(mock_apns_config(), true)),
-            Some(FcmClient::mock(fcm_config, true)),
+            Some(FcmClient::mock(mock_fcm_config(), true)),
             metrics,
         )
+    }
+
+    /// A dispatcher whose clients send to these servers.
+    async fn dispatcher_sending_to(
+        apns: &wiremock::MockServer,
+        fcm: &wiremock::MockServer,
+        metrics: Metrics,
+    ) -> PushDispatcher {
+        let expires_at = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let mut apns_client = ApnsClient::mock(mock_apns_config(), true);
+        apns_client.test_base_url = Some(apns.uri());
+        apns_client.seed_token("cached", expires_at).await;
+        let mut fcm_client = FcmClient::mock(mock_fcm_config(), true);
+        fcm_client.test_fcm_api_base_url = Some(fcm.uri());
+        fcm_client.seed_token("cached", expires_at).await;
+        PushDispatcher::with_metrics(Some(apns_client), Some(fcm_client), metrics)
     }
 
     async fn metrics_after_mock_send(panic_on_send: bool) -> Metrics {
@@ -814,21 +833,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_push_goes_to_its_own_provider() {
+    async fn each_push_reaches_the_device_it_is_for() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (apns, fcm) = (MockServer::start().await, MockServer::start().await);
+        for server in [&apns, &fcm] {
+            let accept = Mock::given(any()).respond_with(ResponseTemplate::new(200));
+            accept.mount(server).await;
+        }
         let metrics = Metrics::new().unwrap();
-        let dispatcher = dispatcher_with_both_providers(metrics.clone());
+        let dispatcher = dispatcher_sending_to(&apns, &fcm, metrics.clone()).await;
 
-        let mut tokens = fcm_test_payloads(2);
-        tokens.push(apns_test_payload());
-        assert_eq!(dispatcher.dispatch_tokens(tokens).unwrap().admitted, 3);
+        let to = |platform, device_token: &[u8]| TokenPayload {
+            platform,
+            device_token: device_token.to_vec().into(),
+        };
+        let tokens = vec![
+            to(Platform::Fcm, b"fcm-1"),
+            to(Platform::Apns, &[0xaa]),
+            to(Platform::Fcm, b"fcm-2"),
+            to(Platform::Apns, &[0xbb]),
+            to(Platform::Fcm, b"fcm-3"),
+        ];
+        assert_eq!(dispatcher.dispatch_tokens(tokens).unwrap().admitted, 5);
+        dispatcher.wait_for_completion().await;
 
-        for (platform, pushes) in [("apns", 1.0), ("fcm", 2.0)] {
-            let dispatched = metric_counter_value(
-                &metrics,
-                "transponder_push_dispatched_total",
-                &[("platform", platform)],
-            );
-            assert_eq!(dispatched, pushes, "{platform}");
+        let mut devices = Vec::new();
+        for request in apns.received_requests().await.unwrap() {
+            devices.push(request.url.path().to_string());
+        }
+        for request in fcm.received_requests().await.unwrap() {
+            let body: serde_json::Value = request.body_json().unwrap();
+            devices.push(body["message"]["token"].as_str().unwrap().to_string());
+        }
+        devices.sort();
+        assert_eq!(
+            devices,
+            ["/3/device/aa", "/3/device/bb", "fcm-1", "fcm-2", "fcm-3"]
+        );
+        for (platform, pushes) in [("apns", 2), ("fcm", 3)] {
+            assert_eq!(push_success_metric_value(&metrics, platform), pushes);
         }
     }
 
@@ -1435,7 +1480,6 @@ mod tests {
     /// answers `200`. Returns the dispatcher and the APNs and FCM mock servers.
     async fn dispatcher_with_saturated_fcm_lane()
     -> (PushDispatcher, wiremock::MockServer, wiremock::MockServer) {
-        use crate::config::FcmConfig;
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1456,21 +1500,8 @@ mod tests {
             .mount(&apns_server)
             .await;
 
-        let expires_at = std::time::SystemTime::now() + Duration::from_secs(3600);
-        let mut fcm = FcmClient::mock(
-            FcmConfig {
-                enabled: true,
-                service_account_path: String::new(),
-                project_id: "test-project".to_string(),
-            },
-            true,
-        );
-        fcm.test_fcm_api_base_url = Some(fcm_server.uri());
-        fcm.seed_token("cached", expires_at).await;
-        let mut apns = ApnsClient::mock(mock_apns_config(), true);
-        apns.test_base_url = Some(apns_server.uri());
-        apns.seed_token("cached", expires_at).await;
-        let dispatcher = PushDispatcher::new(Some(apns), Some(fcm));
+        let dispatcher =
+            dispatcher_sending_to(&apns_server, &fcm_server, Metrics::disabled()).await;
 
         let fcm_batch = MAX_LIVE_SEND_TASKS + 50;
         assert_eq!(
