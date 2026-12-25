@@ -4,18 +4,16 @@
 //!
 //! # Provider Lanes
 //!
-//! Each configured provider gets its own lane: a bounded queue, a queue loop,
-//! an active-HTTP semaphore and a live-task semaphore. A provider that is
+//! Each configured provider gets its own lane, with its own limits on the
+//! requests in progress and on the pushes it holds. A provider that is
 //! throttling, slow or down fills only its own lane, so the other provider
-//! keeps delivering. FCM can ask for minutes of backoff after a `429`, and a
-//! shared pool would let those sleeping retries stall every APNs send.
+//! keeps delivering.
 //!
-//! # Bounded Queue Pattern
+//! A push that waits for another try, which can take minutes, has no request in
+//! progress. So it does not hold up new pushes to the same provider either.
 //!
-//! To prevent unbounded task spawning (a potential DoS vector), each lane uses
-//! a bounded channel. When a lane's queue is full, that lane's share of a new
-//! batch is rejected before admission. This provides backpressure and protects
-//! against OOM conditions during traffic spikes.
+//! When a lane is full, that lane's share of a new batch is rejected. Without
+//! that limit, senders could use up the server's memory.
 //!
 //! # Security
 //!
@@ -51,7 +49,7 @@ pub struct Push {
 pub struct PushDispatcher {
     /// One lane per configured provider client.
     lanes: Vec<Lane>,
-    /// The queue loops and send tasks of all lanes.
+    /// The pushes of all lanes.
     tasks: TaskTracker,
     /// Tells the lanes to finish.
     shutdown: CancellationToken,
@@ -70,16 +68,12 @@ pub struct DispatchAdmission {
 
 impl PushDispatcher {
     /// Create a new push dispatcher.
-    ///
-    /// This spawns one queue loop per configured provider.
     #[allow(dead_code)]
     pub fn new(apns_client: Option<ApnsClient>, fcm_client: Option<FcmClient>) -> Self {
         Self::with_metrics(apns_client, fcm_client, Metrics::disabled())
     }
 
     /// Create a new push dispatcher with metrics.
-    ///
-    /// This spawns one queue loop per configured provider.
     pub fn with_metrics(
         apns_client: Option<ApnsClient>,
         fcm_client: Option<FcmClient>,
@@ -135,6 +129,10 @@ impl PushDispatcher {
     /// notification could be queued (shutdown, or every lane with work
     /// rejected); otherwise [`DispatchAdmission::rejected`] names the providers
     /// whose share was dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside of a Tokio runtime, on which the pushes run.
     pub fn dispatch(&self, mut pushes: Vec<Push>) -> Result<DispatchAdmission> {
         let mut admission = DispatchAdmission::default();
         let mut last_error = None;
@@ -199,8 +197,6 @@ impl PushDispatcher {
     /// the shutdown timeout.
     pub async fn wait_for_completion(&self) {
         self.shutdown.cancel();
-        // This waits for the tasks and not for their permits, since a task that
-        // sleeps before its next try holds none for a request.
         self.tasks.close();
         self.tasks.wait().await;
         debug!("All queued push notifications drained");
@@ -423,31 +419,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_provider_that_does_not_answer_holds_up_only_its_own_pushes() {
-        const HALF: usize = lane::MAX_CONCURRENT_PUSHES;
         let apns_server = provider_server(Duration::ZERO).await;
-        // Half of the pushes have to wait for another try, and the others for an
-        // answer. This is all that one provider may have in progress.
         let fcm_server = provider_server(Duration::from_secs(60)).await;
-        Mock::given(any())
-            .respond_with(ResponseTemplate::new(429))
-            .up_to_n_times(HALF as u64)
-            .with_priority(1)
-            .mount(&fcm_server)
-            .await;
         let metrics = Metrics::new().unwrap();
         let dispatcher = dispatcher_sending_to(&apns_server, &fcm_server, metrics.clone()).await;
         let fcm_is_stuck = || {
             dispatcher.publish_gauges();
-            [
-                "transponder_push_semaphore_available",
-                "transponder_push_live_tasks_available",
-            ]
-            .iter()
-            .all(|name| gauge_value(&metrics, name, &[("platform", "fcm")]) == 0.0)
+            let name = "transponder_push_semaphore_available";
+            gauge_value(&metrics, name, &[("platform", "fcm")]) == 0.0
         };
 
         let apns_delivers = async {
-            let stuck = [b"fcm-1"; 2 * HALF].map(|token| fcm(token));
+            // Every request that FCM may have in progress waits for an answer.
+            let stuck = [b"fcm-1"; lane::MAX_CONCURRENT_PUSHES].map(|token| fcm(token));
             dispatcher.dispatch_tokens(&stuck).unwrap();
             while !fcm_is_stuck() {
                 sleep(Duration::from_millis(5)).await;

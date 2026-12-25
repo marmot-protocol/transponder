@@ -1,15 +1,14 @@
-//! One provider's queue, limits and delivery health.
+//! One provider's pushes, their limits and the provider's delivery health.
 //!
-//! A queue loop takes pushes from the queue and starts a send task for each.
-//! Two limits hold it back, so that a provider that cannot keep up fills its
-//! queue instead of the server's memory: one on the requests in progress, and
-//! one on the send tasks, which also counts those that wait to try again.
+//! Every push is a task of its own until it ends. Two limits make sure that a
+//! provider that cannot keep up does not use up the server's memory: one on the
+//! requests in progress, and one on all pushes, which also counts those that
+//! wait for their turn or for another try.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, trace, warn};
@@ -27,50 +26,42 @@ use crate::push::retry::{BackoffPermit, PushSendOutcome};
 /// Maximum concurrent outbound push requests per provider.
 pub(super) const MAX_CONCURRENT_PUSHES: usize = 100;
 
-/// Maximum number of simultaneously live send tasks per provider.
+/// Maximum number of pushes that the server holds for each provider.
 ///
-/// A task that waits to try again gives its request permit to another one, but
-/// it still holds a decrypted device token. If a provider fails every request,
-/// all of them wait, and without this limit the whole queue would turn into
-/// waiting tasks (#160). Twice the requests leaves room for a normal number of
-/// retries.
-const MAX_LIVE_SEND_TASKS: usize = MAX_CONCURRENT_PUSHES * 2;
-
-/// Maximum number of pending notifications in each provider's queue.
-///
-/// This bounds the memory that waiting pushes use. What does not fit is
-/// rejected.
-const MAX_PENDING_QUEUE_SIZE: usize = 10_000;
+/// Each of them takes up memory and holds a decrypted device token, also while
+/// it waits for another try (#160). What does not fit is rejected.
+const MAX_PUSHES: usize = 10_000;
 
 /// One provider's part of the dispatcher.
-///
-/// Dropping it ends its queue loop once the queue is empty.
 pub(super) struct Lane {
     state: Arc<LaneState>,
-    sender: mpsc::Sender<Zeroizing<String>>,
     encode_token: fn(&[u8]) -> Option<Zeroizing<String>>,
+    /// Starts the task of a push.
+    start: Box<dyn Fn(Zeroizing<String>, OwnedSemaphorePermit) + Send + Sync>,
+    /// The tasks of all lanes, closed by shutdown.
+    tasks: TaskTracker,
     /// Whether a warning about the full queue was logged since the queue was
     /// last empty. Anyone can fill it, and would decide how much is logged.
     warned_full: AtomicBool,
 }
 
-/// What a lane shares with its queue loop and its send tasks.
+/// What a lane shares with its pushes.
 struct LaneState {
     platform: Platform,
     health: DeliveryHealth,
+    /// Limits the pushes, each of which holds a permit until it ends.
+    places: Arc<Semaphore>,
     /// Limits the requests in progress.
-    semaphore: Arc<Semaphore>,
-    /// Limits the send tasks, each of which holds a permit until it ends.
-    live_task_semaphore: Arc<Semaphore>,
+    requests: Arc<Semaphore>,
     metrics: Metrics,
 }
 
 impl Lane {
-    /// Start sending what is queued for `provider`.
+    /// Create the lane of `provider`, whose pushes run on `tasks`.
     ///
-    /// The queue loop and the send tasks run on `tasks`. When `shutdown` is
-    /// cancelled the queue closes. What it holds is still sent, but a push that
-    /// waits before its next try gives up.
+    /// Once `tasks` is closed, the lane takes no more pushes. It still sends
+    /// those it has, but once `shutdown` is cancelled, a push that waits before
+    /// its next try gives up.
     #[must_use]
     pub(super) fn open<P: Provider>(
         provider: P,
@@ -79,31 +70,32 @@ impl Lane {
         metrics: &Metrics,
     ) -> Self {
         let label = P::PLATFORM.label();
-        metrics.set_push_queue_capacity(label, MAX_PENDING_QUEUE_SIZE);
+        metrics.set_push_queue_capacity(label, MAX_PUSHES);
         metrics.set_push_concurrency_limit(label, MAX_CONCURRENT_PUSHES);
-        metrics.set_push_live_tasks_limit(label, MAX_LIVE_SEND_TASKS);
 
-        let (sender, receiver) = mpsc::channel(MAX_PENDING_QUEUE_SIZE);
-        let lane = Self {
-            state: Arc::new(LaneState {
-                platform: P::PLATFORM,
-                health: DeliveryHealth::default(),
-                semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PUSHES)),
-                live_task_semaphore: Arc::new(Semaphore::new(MAX_LIVE_SEND_TASKS)),
-                metrics: metrics.clone(),
-            }),
-            sender,
-            encode_token: P::encode_token,
-            warned_full: AtomicBool::new(false),
+        let state = Arc::new(LaneState {
+            platform: P::PLATFORM,
+            health: DeliveryHealth::default(),
+            places: Arc::new(Semaphore::new(MAX_PUSHES)),
+            requests: Arc::new(Semaphore::new(MAX_CONCURRENT_PUSHES)),
+            metrics: metrics.clone(),
+        });
+        let start = {
+            let (provider, tasks) = (Arc::new(provider), tasks.clone());
+            let (state, shutdown) = (state.clone(), shutdown.clone());
+            move |token, place| {
+                let (provider, state, shutdown) =
+                    (provider.clone(), state.clone(), shutdown.clone());
+                tasks.spawn(send(provider, state, token, place, shutdown));
+            }
         };
-        tasks.spawn(send_queued(
-            Arc::new(provider),
-            lane.state.clone(),
-            receiver,
-            tasks.clone(),
-            shutdown.clone(),
-        ));
-        lane
+        Self {
+            state,
+            encode_token: P::encode_token,
+            start: Box::new(start),
+            tasks: tasks.clone(),
+            warned_full: AtomicBool::new(false),
+        }
     }
 
     #[must_use]
@@ -125,87 +117,80 @@ impl Lane {
 
     /// Queue a push to each of `tokens`, or none if there is no room for all.
     pub(super) fn queue(&self, tokens: Vec<Zeroizing<String>>) -> Result<()> {
-        let platform = self.platform().label();
+        // Shutdown waits for this as for a push, so it cannot end before the
+        // pushes that this accepts have started.
+        let _accepting = self.tasks.token();
         let metrics = &self.state.metrics;
-        if self.sender.capacity() == self.sender.max_capacity() {
-            self.warned_full.store(false, Ordering::Relaxed);
-        }
-
-        let requested = tokens.len();
-        let permits = self.sender.try_reserve_many(requested).map_err(|error| {
-            metrics.record_push_queue_rejected(requested as u64);
-            Error::Dispatch(match error {
-                TrySendError::Full(()) => {
-                    if !self.warned_full.swap(true, Ordering::Relaxed) {
-                        warn!(
-                            platform,
-                            "Push queue full, dropping pushes until there is room"
-                        );
-                    }
-                    format!("Push queue full: unable to queue {requested} {platform} notifications")
-                }
-                TrySendError::Closed(()) => format!("{platform} push queue closed by shutdown"),
-            })
-        })?;
-        for (permit, token) in permits.zip(tokens) {
-            permit.send(token);
-            metrics.record_push_dispatched(platform);
+        let mut places = self
+            .reserve(tokens.len())
+            .inspect_err(|_| metrics.record_push_queue_rejected(tokens.len() as u64))?;
+        for token in tokens {
+            let place = places.split(1).expect("there is a place for each token");
+            (self.start)(token, place);
+            metrics.record_push_dispatched(self.platform().label());
         }
         Ok(())
+    }
+
+    /// Take places for `count` pushes, or none if there are not enough.
+    fn reserve(&self, count: usize) -> Result<OwnedSemaphorePermit> {
+        let platform = self.platform().label();
+        if self.tasks.is_closed() {
+            return Err(Error::Dispatch(format!(
+                "{platform} push queue closed by shutdown"
+            )));
+        }
+        if self.waiting() == 0 {
+            self.warned_full.store(false, Ordering::Relaxed);
+        }
+        let permits = u32::try_from(count).unwrap_or(u32::MAX);
+        let places = self.state.places.clone().try_acquire_many_owned(permits);
+        places.map_err(|_| {
+            if !self.warned_full.swap(true, Ordering::Relaxed) {
+                warn!(
+                    platform,
+                    "Push queue full, dropping pushes until there is room"
+                );
+            }
+            Error::Dispatch(format!(
+                "Push queue full: unable to queue {count} {platform} notifications"
+            ))
+        })
+    }
+
+    /// The size of the queue: how many pushes wait for their turn or for another
+    /// try.
+    fn waiting(&self) -> usize {
+        let pushes = MAX_PUSHES - self.state.places.available_permits();
+        let requests = MAX_CONCURRENT_PUSHES - self.state.requests.available_permits();
+        pushes.saturating_sub(requests)
     }
 
     /// Set the gauges for the queue and the permits to their current values.
     pub(super) fn publish_gauges(&self) {
         let platform = self.platform().label();
         let metrics = &self.state.metrics;
-        let queued = self.sender.max_capacity() - self.sender.capacity();
-        metrics.set_push_queue_size(platform, queued);
-        let free_requests = self.state.semaphore.available_permits();
+        metrics.set_push_queue_size(platform, self.waiting());
+        let free_requests = self.state.requests.available_permits();
         metrics.set_push_semaphore_available(platform, free_requests);
-        let free_tasks = self.state.live_task_semaphore.available_permits();
-        metrics.set_push_live_tasks_available(platform, free_tasks);
     }
 }
 
-/// Start a send task for each queued push, until the queue is closed and empty.
-async fn send_queued<P: Provider>(
+/// Send a push when its turn comes, and record how it ended.
+///
+/// It gives back its `_place` when it ends, also after a panic.
+async fn send<P: Provider>(
     provider: Arc<P>,
     lane: Arc<LaneState>,
-    mut queue: mpsc::Receiver<Zeroizing<String>>,
-    tasks: TaskTracker,
+    token: Zeroizing<String>,
+    _place: OwnedSemaphorePermit,
     shutdown: CancellationToken,
 ) {
-    loop {
-        let next = match shutdown.run_until_cancelled(queue.recv()).await {
-            Some(next) => next,
-            None => {
-                queue.close(); // It still gives out what it holds.
-                queue.recv().await
-            }
-        };
-        let Some(token) = next else { break };
-
-        // The task holds one permit until it ends, and the other one only while
-        // it has a request in progress.
-        let live_task_permit = acquire(&lane.live_task_semaphore).await;
-        let permit = acquire(&lane.semaphore).await;
-        let mut permit = BackoffPermit::new(lane.semaphore.clone(), permit, shutdown.clone());
-        let (provider, lane) = (provider.clone(), lane.clone());
-        tasks.spawn(async move {
-            let _live_task_permit = live_task_permit;
-            let _panics = CountPanic(&lane.metrics);
-            let result = provider.send(token, Some(&mut permit)).await;
-            lane.record(result);
-        });
-    }
-    // Every queued push was tried. Those that wait for another try give up.
-    lane.semaphore.close();
-    debug!(platform = lane.platform.label(), "Push queue drained");
-}
-
-async fn acquire(semaphore: &Arc<Semaphore>) -> OwnedSemaphorePermit {
-    let permit = semaphore.clone().acquire_owned().await;
-    permit.expect("only the queue loop closes a semaphore, when it ends")
+    let _panics = CountPanic(&lane.metrics);
+    let mut permit = BackoffPermit::acquire(lane.requests.clone(), shutdown).await;
+    // Boxed, because thousands of pushes may wait for their turn.
+    let result = Box::pin(provider.send(token, Some(&mut permit))).await;
+    lane.record(result);
 }
 
 impl LaneState {
@@ -244,7 +229,7 @@ impl LaneState {
     }
 }
 
-/// Counts a panic of the send task that holds it.
+/// Counts a panic of the push that holds it.
 struct CountPanic<'a>(&'a Metrics);
 
 impl Drop for CountPanic<'_> {
@@ -261,8 +246,9 @@ impl Drop for CountPanic<'_> {
 impl Lane {
     /// Leave no room in the queue until the result is dropped.
     pub(super) fn fill_queue_for_test(&self) -> impl Sized + '_ {
-        let sender = &self.sender;
-        sender.try_reserve_many(sender.capacity()).unwrap()
+        let places = &self.state.places;
+        let free = places.available_permits().try_into().unwrap();
+        places.try_acquire_many(free).unwrap()
     }
 
     /// Make it look as if the provider had failed for a while.
@@ -277,7 +263,7 @@ impl Lane {
 mod tests {
     use std::time::Duration;
 
-    use tokio::sync::oneshot;
+    use tokio::sync::{mpsc, oneshot};
     use tokio::time::sleep;
 
     use super::*;
@@ -391,13 +377,18 @@ mod tests {
             count
         }
 
-        /// The queue size, the free requests and the free live tasks.
-        fn gauges(&self) -> [usize; 3] {
+        /// Start to shut down, as the dispatcher does.
+        fn shut_down(&self) {
+            self.shutdown.cancel();
+            self.tasks.close();
+        }
+
+        /// How many pushes wait, and how many more requests could run.
+        fn gauges(&self) -> [usize; 2] {
             self.lane.publish_gauges();
             [
                 "transponder_push_queue_size",
                 "transponder_push_semaphore_available",
-                "transponder_push_live_tasks_available",
             ]
             .map(|name| gauge_value(&self.metrics, name, &[("platform", "apns")]) as usize)
         }
@@ -415,7 +406,7 @@ mod tests {
     }
 
     /// The gauges of a lane without pushes.
-    const IDLE: [usize; 3] = [0, MAX_CONCURRENT_PUSHES, MAX_LIVE_SEND_TASKS];
+    const IDLE: [usize; 2] = [0, MAX_CONCURRENT_PUSHES];
 
     #[tokio::test(start_paused = true)]
     async fn only_so_many_requests_run_at_once() {
@@ -426,21 +417,34 @@ mod tests {
         assert_eq!(lane.answer(sent).await, 3);
     }
 
-    /// Without the second limit, a provider that fails every request would turn
-    /// the whole queue into waiting tasks (#160).
     #[tokio::test(start_paused = true)]
-    async fn pushes_that_wait_make_room_for_others_up_to_a_limit() {
+    async fn pushes_that_wait_do_not_hold_up_new_ones() {
         let mut lane = TestLane::open();
-        lane.queue(MAX_LIVE_SEND_TASKS + 3).unwrap();
+        lane.queue(10 * MAX_CONCURRENT_PUSHES).unwrap();
+        for _ in 0..10 {
+            let failed = lane.answer(try_again_in_a_minute).await;
+            assert_eq!(failed, MAX_CONCURRENT_PUSHES);
+        }
 
-        let first = lane.answer(try_again_in_a_minute).await;
-        let second = lane.answer(try_again_in_a_minute).await;
-        assert_eq!(first + second, MAX_LIVE_SEND_TASKS);
-        assert_eq!(lane.answer(try_again_in_a_minute).await, 0);
+        lane.queue(1).unwrap();
+        assert_eq!(lane.answer(sent).await, 1);
+    }
+
+    /// Otherwise a provider that fails every request would use up the memory
+    /// (#160).
+    #[tokio::test(start_paused = true)]
+    async fn pushes_that_wait_count_against_the_limit() {
+        let mut lane = TestLane::open();
+        lane.queue(MAX_PUSHES).unwrap();
+
+        lane.answer(try_again_in_a_minute).await;
+        assert!(lane.queue(1).is_err());
+        lane.answer(sent).await;
+        lane.queue(MAX_CONCURRENT_PUSHES).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_push_that_waited_takes_a_place_again() {
+    async fn a_push_that_waited_is_one_of_so_many_requests() {
         let mut lane = TestLane::open();
         lane.queue(1).unwrap();
         lane.answer(try_again_in_a_minute).await;
@@ -456,29 +460,34 @@ mod tests {
     async fn a_batch_is_queued_whole_or_not_at_all() {
         let mut lane = TestLane::open();
 
-        assert!(lane.queue(MAX_PENDING_QUEUE_SIZE + 1).is_err());
+        assert!(lane.queue(MAX_PUSHES + 1).is_err());
         assert!(lane.requests().await.is_empty());
-        assert_eq!(lane.rejected(), MAX_PENDING_QUEUE_SIZE + 1);
+        assert_eq!(lane.rejected(), MAX_PUSHES + 1);
 
-        lane.queue(MAX_PENDING_QUEUE_SIZE).unwrap();
+        lane.queue(MAX_PUSHES).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_full_queue_is_logged_once_until_it_has_been_empty() {
-        let lane = TestLane::open();
+        let mut lane = TestLane::open();
         let log = LogCapture::start(tracing::Level::INFO);
+        // A request in progress does not wait, so the queue is empty with one.
+        lane.queue(1).unwrap();
+        let mut in_progress = lane.requests().await;
 
         for times_full in 1..=2 {
             // One place stays free, which is too little for two pushes.
-            let places = lane.lane.sender.reserve_many(MAX_PENDING_QUEUE_SIZE - 1);
-            let places = places.await.unwrap();
+            let places = lane.lane.state.places.clone();
+            let most = places.available_permits() - 1;
+            let taken = places.try_acquire_many_owned(most as u32).unwrap();
             for _ in 0..3 {
                 assert!(lane.queue(2).is_err());
             }
             assert_eq!(log.text().matches("Push queue full").count(), times_full);
 
-            drop(places);
+            drop(taken);
             lane.queue(1).unwrap();
+            in_progress.append(&mut lane.requests().await);
         }
     }
 
@@ -575,26 +584,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_gauges_show_what_is_queued_and_free_now() {
+    async fn the_gauges_show_what_waits_and_what_is_free_now() {
         let mut lane = TestLane::open();
         assert_eq!(lane.gauges(), IDLE);
 
-        // The loop waits for a place with one push in hand.
         lane.queue(MAX_CONCURRENT_PUSHES + 3).unwrap();
         let requests = lane.requests().await;
-        let free_tasks = MAX_LIVE_SEND_TASKS - MAX_CONCURRENT_PUSHES - 1;
-        assert_eq!(lane.gauges(), [2, 0, free_tasks]);
+        assert_eq!(lane.gauges(), [3, 0]);
+
+        // These wait for another try, and make room for the last three.
+        for request in requests {
+            request.send(try_again_in_a_minute()).unwrap();
+        }
+        let requests = lane.requests().await;
+        assert_eq!(
+            lane.gauges(),
+            [MAX_CONCURRENT_PUSHES, MAX_CONCURRENT_PUSHES - 3]
+        );
 
         for request in requests {
             request.send(sent()).unwrap();
         }
-        lane.answer(sent).await;
+        sleep(Duration::from_secs(120)).await;
+        assert_eq!(lane.answer(sent).await, MAX_CONCURRENT_PUSHES);
         assert_eq!(lane.gauges(), IDLE);
 
         for (name, limit) in [
-            ("transponder_push_queue_capacity", MAX_PENDING_QUEUE_SIZE),
+            ("transponder_push_queue_capacity", MAX_PUSHES),
             ("transponder_push_concurrency_limit", MAX_CONCURRENT_PUSHES),
-            ("transponder_push_live_tasks_limit", MAX_LIVE_SEND_TASKS),
         ] {
             let value = gauge_value(&lane.metrics, name, &[("platform", "apns")]);
             assert_eq!(value, limit as f64, "{name}");
@@ -604,16 +621,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_sends_what_is_queued_and_gives_up_on_what_waits() {
         let mut lane = TestLane::open();
-        lane.queue(MAX_LIVE_SEND_TASKS + 3).unwrap();
-        lane.answer(try_again_in_a_minute).await;
+        lane.queue(2 * MAX_CONCURRENT_PUSHES + 3).unwrap();
         lane.answer(try_again_in_a_minute).await;
 
-        lane.shutdown.cancel();
+        lane.shut_down();
 
-        assert_eq!(lane.answer(try_again_in_a_minute).await, 3);
+        let first_tries = lane.answer(try_again_in_a_minute).await;
+        assert_eq!(first_tries, MAX_CONCURRENT_PUSHES);
+        assert_eq!(lane.answer(sent).await, 3);
         assert!(lane.tasks.is_empty(), "every push should have ended");
         let given_up = lane.failed("retries_exhausted");
-        assert_eq!(given_up, (MAX_LIVE_SEND_TASKS + 3) as f64);
+        assert_eq!(given_up, (2 * MAX_CONCURRENT_PUSHES) as f64);
         assert!(lane.queue(1).is_err(), "the queue should be closed");
         assert_eq!(lane.rejected(), 1);
     }
@@ -627,31 +645,44 @@ mod tests {
 
         // The push has not run yet when both have happened.
         tokio::time::advance(Duration::from_secs(120)).await;
-        lane.shutdown.cancel();
+        lane.shut_down();
 
         assert!(lane.requests().await.is_empty(), "it should not be sent");
         assert!(lane.tasks.is_empty(), "the push should have ended");
     }
 
+    /// It waits only for its turn, like a push that was not sent yet.
     #[tokio::test(start_paused = true)]
-    async fn shutdown_gives_up_on_a_push_that_waits_for_a_place() {
+    async fn shutdown_sends_a_push_that_is_in_line_for_another_try() {
         let mut lane = TestLane::open();
-        lane.queue(MAX_CONCURRENT_PUSHES + 1).unwrap();
-        // Another push takes the place of the first one, which wants it back.
-        let mut requests = lane.requests().await;
-        let first = requests.swap_remove(0);
-        first.send(try_again_in_a_minute()).unwrap();
+        lane.queue(1).unwrap();
+        lane.answer(try_again_in_a_minute).await;
+        lane.queue(MAX_CONCURRENT_PUSHES).unwrap();
+        let in_progress = lane.requests().await;
         sleep(Duration::from_secs(120)).await;
-        requests.append(&mut lane.requests().await);
-        assert_eq!(requests.len(), MAX_CONCURRENT_PUSHES);
 
-        lane.shutdown.cancel();
-        assert!(lane.requests().await.is_empty());
-        for request in requests {
+        lane.shut_down();
+        assert!(lane.requests().await.is_empty(), "it is not its turn");
+        for request in in_progress {
             request.send(sent()).unwrap();
         }
 
-        assert!(lane.requests().await.is_empty(), "it should not be sent");
+        assert_eq!(lane.answer(sent).await, 1);
         assert!(lane.tasks.is_empty(), "every push should have ended");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_a_push_that_is_about_to_start() {
+        let mut lane = TestLane::open();
+        let tasks = lane.tasks.clone();
+        let start = std::mem::replace(&mut lane.lane.start, Box::new(|_, _| ()));
+        lane.lane.start = Box::new(move |token, place| {
+            tasks.close();
+            assert!(!tasks.is_empty(), "shutdown would end here");
+            start(token, place);
+        });
+
+        lane.queue(1).unwrap();
+        assert_eq!(lane.answer(sent).await, 1);
     }
 }

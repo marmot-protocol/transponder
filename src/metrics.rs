@@ -113,10 +113,10 @@ pub struct Metrics {
     /// Total number of push send tasks that panicked.
     pub push_send_task_panicked_total: IntCounter,
 
-    /// Current number of items in each provider's push queue.
+    /// Pushes that wait for their turn or for another try, for each provider.
     pub push_queue_size: IntGaugeVec,
 
-    /// Maximum number of items the push queue can hold.
+    /// Maximum number of pushes the server holds for each provider.
     pub push_queue_capacity: IntGaugeVec,
 
     /// Number of available semaphore permits for concurrent pushes.
@@ -125,14 +125,8 @@ pub struct Metrics {
     /// Maximum number of concurrent outbound push requests.
     pub push_concurrency_limit: IntGaugeVec,
 
-    /// Number of available live send-task permits.
-    pub push_live_tasks_available: IntGaugeVec,
-
-    /// Maximum number of simultaneously live send tasks.
-    pub push_live_tasks_limit: IntGaugeVec,
-
-    /// Total number of notifications rejected because the push queue was full,
-    /// the dispatcher was shutting down, or the queue channel was closed.
+    /// Total number of notifications rejected because the push queue was full or
+    /// the dispatcher was shutting down.
     pub push_queue_rejected_total: IntCounter,
 
     /// Duration of push dispatcher admission by outcome.
@@ -470,7 +464,7 @@ impl Metrics {
         let push_queue_size = IntGaugeVec::new(
             Opts::new(
                 "transponder_push_queue_size",
-                "Current number of notifications waiting in the push queue",
+                "Number of pushes that wait for their turn or for another try",
             ),
             &["platform"],
         )?;
@@ -479,7 +473,7 @@ impl Metrics {
         let push_queue_capacity = IntGaugeVec::new(
             Opts::new(
                 "transponder_push_queue_capacity",
-                "Maximum number of notifications the push queue can hold",
+                "Maximum number of pushes the server holds, whether they wait or are being sent",
             ),
             &["platform"],
         )?;
@@ -503,27 +497,9 @@ impl Metrics {
         )?;
         registry.register(Box::new(push_concurrency_limit.clone()))?;
 
-        let push_live_tasks_available = IntGaugeVec::new(
-            Opts::new(
-                "transponder_push_live_tasks_available",
-                "Number of available permits for live push send tasks, including tasks sleeping in retry backoff",
-            ),
-            &["platform"],
-        )?;
-        registry.register(Box::new(push_live_tasks_available.clone()))?;
-
-        let push_live_tasks_limit = IntGaugeVec::new(
-            Opts::new(
-                "transponder_push_live_tasks_limit",
-                "Maximum number of simultaneously live push send tasks",
-            ),
-            &["platform"],
-        )?;
-        registry.register(Box::new(push_live_tasks_limit.clone()))?;
-
         let push_queue_rejected_total = IntCounter::with_opts(Opts::new(
             "transponder_push_queue_rejected_total",
-            "Total number of notifications rejected because the push queue was full, the dispatcher was shutting down, or the queue channel was closed",
+            "Total number of notifications rejected because the push queue was full or the dispatcher was shutting down",
         ))?;
         registry.register(Box::new(push_queue_rejected_total.clone()))?;
 
@@ -672,8 +648,6 @@ impl Metrics {
             push_queue_capacity,
             push_semaphore_available,
             push_concurrency_limit,
-            push_live_tasks_available,
-            push_live_tasks_limit,
             push_queue_rejected_total,
             push_dispatch_admission_duration_seconds,
             push_retries_total,
@@ -1040,27 +1014,6 @@ impl Metrics {
         );
     }
 
-    /// Set the available live-task permits, which `/metrics` is about to show.
-    pub fn set_push_live_tasks_available(&self, platform: &str, available: usize) {
-        set_usize_gauge(
-            &self
-                .push_live_tasks_available
-                .with_label_values(&[platform]),
-            available,
-        );
-    }
-
-    /// Update the live-task limit.
-    pub fn set_push_live_tasks_limit(&self, platform: &str, limit: usize) {
-        if !self.enabled {
-            return;
-        }
-        set_usize_gauge(
-            &self.push_live_tasks_limit.with_label_values(&[platform]),
-            limit,
-        );
-    }
-
     /// Record a push queue rejection.
     pub fn record_push_queue_rejected(&self, count: u64) {
         if !self.enabled {
@@ -1177,12 +1130,6 @@ impl Metrics {
     }
 }
 
-impl Default for Metrics {
-    fn default() -> Self {
-        Self::new().expect("Failed to create default metrics")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1231,6 +1178,7 @@ mod tests {
         metrics.record_event_deduplicated();
         metrics.record_event_failed();
         metrics.record_event_rate_limited();
+        metrics.record_event_processing_panic();
         metrics.inc_events_in_flight();
         metrics.observe_event_processing_duration(EventOutcome::Processed, 0.01);
         metrics.observe_gift_wrap_unwrap_duration(OperationOutcome::Success, 0.005);
@@ -1259,6 +1207,8 @@ mod tests {
             counter_value(&metrics, "transponder_events_rate_limited_total", &[]),
             1.0
         );
+        let panicked = "transponder_event_processing_panicked_total";
+        assert_eq!(counter_value(&metrics, panicked, &[]), 1.0);
         assert_eq!(
             gauge_value(&metrics, "transponder_events_in_flight", &[]),
             0.0
@@ -1317,8 +1267,6 @@ mod tests {
         metrics.set_push_queue_capacity("apns", 10_000);
         metrics.set_push_semaphore_available("apns", 95);
         metrics.set_push_concurrency_limit("apns", 100);
-        metrics.set_push_live_tasks_available("apns", 180);
-        metrics.set_push_live_tasks_limit("apns", 200);
         metrics.record_push_queue_rejected(2);
         metrics.observe_push_dispatch_admission_duration(OperationOutcome::Success, 0.001);
         metrics.observe_notifications_admitted_per_event(2);
@@ -1386,22 +1334,6 @@ mod tests {
                 &[("platform", "apns")]
             ),
             100.0
-        );
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_push_live_tasks_available",
-                &[("platform", "apns")]
-            ),
-            180.0
-        );
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_push_live_tasks_limit",
-                &[("platform", "apns")]
-            ),
-            200.0
         );
         assert_eq!(
             counter_value(&metrics, "transponder_push_queue_rejected_total", &[]),
