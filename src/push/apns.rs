@@ -521,7 +521,7 @@ q9UU8I5mEovUf86QZ7kOBIjJwqnzD1omageEHWwHdBO6B+dFabmdT9POxg==
 
     #[tokio::test]
     async fn pushes_are_signed_with_the_key_from_the_file() {
-        let apple = MockServer::start().await;
+        let apple = MockServer::builder().start().await;
         let accept = Mock::given(method("POST")).respond_with(ResponseTemplate::new(200));
         accept.mount(&apple).await;
         let key_file = file_with(APNS_KEY);

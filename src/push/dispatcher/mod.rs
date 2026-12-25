@@ -368,7 +368,7 @@ mod tests {
     #[tokio::test]
     async fn answers_are_counted_and_logged_without_the_device_token() {
         let secret = "deadbeefdeadbeef";
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         // Every token says with which status its push is answered. FCM could
         // repeat the token wherever it sends text.
         let answer = move |request: &wiremock::Request| {

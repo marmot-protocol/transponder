@@ -127,7 +127,7 @@ async fn the_server_passes_on_triggers_until_it_is_stopped() {
     let relay = MockRelay::run().await.unwrap();
     // This Google does not let the server sign in, so the push never goes out to
     // the real FCM. It takes its time to say so.
-    let google = MockServer::start().await;
+    let google = MockServer::builder().start().await;
     let google_takes = Duration::from_secs(1);
     let reject = ResponseTemplate::new(400).set_delay(google_takes);
     Mock::given(any()).respond_with(reject).mount(&google).await;
