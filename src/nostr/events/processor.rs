@@ -3033,8 +3033,8 @@ mod tests {
         #[tokio::test]
         async fn mixed_trigger_dispatches_only_valid_tokens() {
             let server_keys = Keys::generate();
-            let active = ServerKemKeypair::generate().unwrap();
-            let stranger = ServerKemKeypair::generate().unwrap();
+            let active = ServerKemKeypair::generate();
+            let stranger = ServerKemKeypair::generate();
             let encryptor = TokenEncryptorV2::new(&server_keys, &active);
 
             let valid_a = encryptor.encrypt(&TestToken::apns(APNS_A));
@@ -3083,7 +3083,7 @@ mod tests {
         #[tokio::test]
         async fn rewrapped_v2_trigger_is_deduplicated() {
             let server_keys = Keys::generate();
-            let active = ServerKemKeypair::generate().unwrap();
+            let active = ServerKemKeypair::generate();
             let token =
                 TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
             let content = trigger_content(&[token, random_v2_padding_chunk()]);
@@ -3122,8 +3122,8 @@ mod tests {
         #[tokio::test]
         async fn grace_retained_key_still_dispatches() {
             let server_keys = Keys::generate();
-            let old = ServerKemKeypair::generate().unwrap();
-            let new = ServerKemKeypair::generate().unwrap();
+            let old = ServerKemKeypair::generate();
+            let new = ServerKemKeypair::generate();
             let cached =
                 TokenEncryptorV2::new(&server_keys, &old).encrypt(&TestToken::apns(APNS_A));
             let fresh = TokenEncryptorV2::new(&server_keys, &new).encrypt(&TestToken::apns(APNS_B));
@@ -3145,7 +3145,7 @@ mod tests {
         #[tokio::test]
         async fn bad_lengths_are_rejected_before_any_hpke_work() {
             let server_keys = Keys::generate();
-            let active = ServerKemKeypair::generate().unwrap();
+            let active = ServerKemKeypair::generate();
             let token =
                 TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
             let (processor, metrics) =
@@ -3187,7 +3187,7 @@ mod tests {
         #[tokio::test]
         async fn v2_trigger_is_rejected_when_v2_is_disabled() {
             let server_keys = Keys::generate();
-            let active = ServerKemKeypair::generate().unwrap();
+            let active = ServerKemKeypair::generate();
             let token =
                 TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
 
@@ -3204,7 +3204,7 @@ mod tests {
         #[tokio::test]
         async fn unknown_versions_are_rejected() {
             let server_keys = Keys::generate();
-            let active = ServerKemKeypair::generate().unwrap();
+            let active = ServerKemKeypair::generate();
             let token =
                 TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
             let (processor, metrics) =
@@ -3226,7 +3226,7 @@ mod tests {
         async fn v1_triggers_still_dispatch_with_v2_enabled() {
             let server_keys = Keys::generate();
             let sender_keys = Keys::generate();
-            let active = ServerKemKeypair::generate().unwrap();
+            let active = ServerKemKeypair::generate();
             let (processor, metrics) =
                 processor(&server_keys, Some(keyring(&server_keys, vec![active])));
 

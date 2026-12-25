@@ -239,8 +239,7 @@ impl TokenDecryptor {
         let encryption_key = derive_encryption_key(&shared_x);
 
         // Decrypt using ChaCha20-Poly1305
-        let cipher = ChaCha20Poly1305::new_from_slice(encryption_key.as_ref())
-            .map_err(|e| Error::Crypto(format!("Failed to create cipher: {e}")))?;
+        let cipher = ChaCha20Poly1305::new((&*encryption_key).into());
         let nonce = Nonce::from_slice(nonce);
 
         // Wrap plaintext for zeroization

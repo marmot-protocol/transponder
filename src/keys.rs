@@ -122,7 +122,7 @@ pub fn generate_keys(output: Option<&Path>, show_private_key: bool) -> Result<()
 
 /// Generate a new `marmot-push-v2` server KEM keypair (`MLKEM768-X25519`).
 pub fn generate_push_v2_key(output: Option<&Path>, show_private_key: bool) -> Result<()> {
-    let keypair = ServerKemKeypair::generate().context("Failed to generate KEM keypair")?;
+    let keypair = ServerKemKeypair::generate();
     let seed_hex = keypair.seed_hex();
 
     if let Some(path) = output {
