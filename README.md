@@ -500,7 +500,7 @@ The default bind address is `127.0.0.1:8080` so these unauthenticated endpoints 
 }
 ```
 
-Readiness probes are side-effect-free: they read a cached relay-status snapshot maintained by a background refresher instead of enumerating the relay pool per request. `relays_subscribed` is true only when at least one relay's live gift-wrap subscription has reached EOSE: a relay can stay connected after closing the subscription (for example `rate-limited`), and it delivers no triggers until Transponder re-subscribes. The `*_delivering` fields expose a passive per-provider signal derived from real send outcomes - a provider is reported as not delivering (and `/ready` returns 503) once its bounded failure score crosses the threshold. Every failed try increases the score, also when the push [is tried again](#failed-pushes) and gets through later; successful sends and definitive invalid-token responses decay it. A provider that only throttles the server (`429`), or asks it to sign in again, leaves it as it is. Senders choose the device tokens, so an error about a token never increases the score. A server set up for the wrong app or Firebase project therefore stays ready; it shows as `invalid_token` push failures and as warnings in the log. Bounding the score keeps recovery time independent of outage duration. The signal never probes the providers, so with zero push traffic it retains its last observed state.
+The answer shows the state at the moment of the request, and asking for it changes nothing. `relays_subscribed` is true only when at least one relay's live gift-wrap subscription has reached EOSE: a relay can stay connected after closing the subscription (for example `rate-limited`), and it delivers no triggers until Transponder re-subscribes. The `*_delivering` fields expose a passive per-provider signal derived from real send outcomes - a provider is reported as not delivering (and `/ready` returns 503) once its bounded failure score crosses the threshold. Every failed try increases the score, also when the push [is tried again](#failed-pushes) and gets through later; successful sends and definitive invalid-token responses decay it. A provider that only throttles the server (`429`), or asks it to sign in again, leaves it as it is. Senders choose the device tokens, so an error about a token never increases the score. A server set up for the wrong app or Firebase project therefore stays ready; it shows as `invalid_token` push failures and as warnings in the log. Bounding the score keeps recovery time independent of outage duration. The signal never probes the providers, so with zero push traffic it retains its last observed state.
 
 ## Metrics
 
@@ -620,7 +620,7 @@ To preserve the server's privacy guarantees, only `ERROR`-level events emitted b
 
 ## How It Works
 
-1. **Subscribe**: Transponder connects to configured Nostr relays and opens a live-only `kind:1059` subscription addressed to its public key. Each relay gets a fresh subscription ID with `limit:0`; events are admitted only after that relay's matching EOSE.
+1. **Subscribe**: Transponder connects to configured Nostr relays and, as soon as a relay is connected, opens a live-only `kind:1059` subscription addressed to its public key. Each relay gets a fresh subscription ID with `limit:0`; events are admitted only after that relay's matching EOSE.
 
 2. **Unwrap**: When an event arrives, it unwraps the NIP-59 gift wrap to extract the inner `kind:446` notification trigger.
 

@@ -15,6 +15,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_wsocket::Message;
+use futures::{FutureExt, stream};
 use lru::LruCache;
 use nostr_sdk::error::Error;
 use nostr_sdk::prelude::*;
@@ -22,7 +23,8 @@ use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketT
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use super::client::{BoxedFuture, LiveGiftWrapSubscriptions, MAX_RELAY_MESSAGE_LEN};
+use super::client::{BoxedFuture, MAX_RELAY_MESSAGE_LEN};
+use super::relays::{Connection, Relays};
 use crate::metrics::Metrics;
 
 /// Gift wraps waiting for the event loop. When the queue is full, relays are
@@ -50,7 +52,7 @@ const SEEN_EVENT_IDS: NonZeroUsize = NonZeroUsize::new(35_000).unwrap();
 pub(super) struct RelayIntake {
     transport: Arc<dyn WebSocketTransport>,
     server_pubkey: PublicKey,
-    subscriptions: LiveGiftWrapSubscriptions,
+    relays: Relays,
     seen: Arc<Mutex<LruCache<EventId, ()>>>,
     events: mpsc::Sender<Event>,
     metrics: Metrics,
@@ -61,14 +63,14 @@ impl RelayIntake {
     pub(super) fn new(
         transport: Arc<dyn WebSocketTransport>,
         server_pubkey: PublicKey,
-        subscriptions: LiveGiftWrapSubscriptions,
+        relays: Relays,
         metrics: Metrics,
     ) -> (Self, mpsc::Receiver<Event>) {
         let (events, queue) = mpsc::channel(EVENT_QUEUE_SIZE);
         let intake = Self {
             transport,
             server_pubkey,
-            subscriptions,
+            relays,
             seen: Arc::new(Mutex::new(LruCache::new(SEEN_EVENT_IDS))),
             events,
             metrics,
@@ -78,20 +80,27 @@ impl RelayIntake {
 
     /// Handle each message of one relay connection as it is read, and pass on
     /// those nostr-sdk should see.
+    ///
+    /// The relay counts as connected while nostr-sdk reads from it. Before that,
+    /// nostr-sdk could still refuse to send a request to the relay.
     fn intercept(&self, relay_url: RelayUrl, stream: WebSocketStream) -> WebSocketStream {
-        let connection = Arc::new((self.clone(), relay_url));
-        Box::pin(stream.filter_map(move |message| {
-            let connection = Arc::clone(&connection);
-            async move {
-                let (intake, relay_url) = &*connection;
-                if let Ok(Message::Text(text)) = &message
-                    && !intake.receive(relay_url, text).await
-                {
-                    return None;
-                }
-                Some(message)
-            }
-        }))
+        let intake = self.clone();
+        let messages = async move {
+            let connection = intake.relays.connected(relay_url);
+            stream::unfold(
+                (intake, connection, stream),
+                async |(intake, connection, mut stream)| loop {
+                    let message = stream.next().await?;
+                    if let Ok(Message::Text(text)) = &message
+                        && !intake.receive(&connection, text).await
+                    {
+                        continue;
+                    }
+                    return Some((message, (intake, connection, stream)));
+                },
+            )
+        };
+        Box::pin(messages.flatten_stream())
     }
 
     fn seen(&self) -> MutexGuard<'_, LruCache<EventId, ()>> {
@@ -101,7 +110,8 @@ impl RelayIntake {
     }
 
     /// Handle one relay message. Returns whether nostr-sdk should see it too.
-    async fn receive(&self, relay_url: &RelayUrl, text: &str) -> bool {
+    async fn receive(&self, connection: &Connection, text: &str) -> bool {
+        let relay_url = connection.relay_url();
         // Log sizes only: a relay controls the text.
         if text.len() > MAX_RELAY_MESSAGE_LEN {
             debug!(relay = %relay_url, size = text.len(), "Dropped oversized relay message");
@@ -117,7 +127,7 @@ impl RelayIntake {
                 subscription_id,
                 event,
             } if event.kind == Kind::GiftWrap => {
-                self.receive_gift_wrap(relay_url, &subscription_id, event.into_owned())
+                self.receive_gift_wrap(connection, &subscription_id, event.into_owned())
                     .await;
                 return false;
             }
@@ -135,17 +145,13 @@ impl RelayIntake {
                 return false;
             }
             RelayMessage::EndOfStoredEvents(subscription_id) => {
-                self.subscriptions
-                    .mark_eose(relay_url, &subscription_id)
-                    .await;
+                connection.eose(&subscription_id);
             }
             RelayMessage::Closed {
                 subscription_id,
                 message,
             } => {
-                self.subscriptions
-                    .closed(relay_url, &subscription_id, &message)
-                    .await;
+                connection.closed(&subscription_id, &message);
             }
             _ => {}
         }
@@ -154,12 +160,12 @@ impl RelayIntake {
 
     async fn receive_gift_wrap(
         &self,
-        relay_url: &RelayUrl,
+        connection: &Connection,
         subscription_id: &SubscriptionId,
         event: Event,
     ) {
         // Before EOSE an event may be an old one whose pushes were already sent.
-        if !self.subscriptions.is_live(relay_url, subscription_id).await {
+        if !connection.is_live(subscription_id) {
             self.metrics.record_relay_backlog_event_ignored();
             return;
         }
@@ -167,7 +173,7 @@ impl RelayIntake {
             return;
         }
         if !is_valid(&event) {
-            debug!(relay = %relay_url, "Dropped invalid or expired gift wrap");
+            debug!(relay = %connection.relay_url(), "Dropped invalid or expired gift wrap");
             return;
         }
 
@@ -200,6 +206,7 @@ impl WebSocketTransport for RelayIntake {
     ) -> BoxedFuture<'a, Result<(WebSocketSink, WebSocketStream), Error>> {
         Box::pin(async move {
             let relay_url = RelayUrl::parse(url.as_str()).map_err(Error::transport)?;
+            self.relays.connecting(&relay_url);
             let (sink, stream) = self.transport.connect(url, proxy).await?;
             Ok((sink, self.intercept(relay_url, stream)))
         })
@@ -211,7 +218,6 @@ mod tests {
     use std::time::Duration;
 
     use nostr_sdk::transport::websocket::DefaultWebsocketTransport;
-    use tokio_test::stream_mock::StreamMockBuilder;
     use tokio_test::{assert_pending, assert_ready, task};
 
     use super::*;
@@ -226,7 +232,7 @@ mod tests {
         RelayIntake::new(
             Arc::new(DefaultWebsocketTransport),
             server.public_key(),
-            LiveGiftWrapSubscriptions::default(),
+            Relays::new([], 0),
             Metrics::new(),
         )
     }
@@ -235,24 +241,17 @@ mod tests {
         RelayUrl::parse(&format!("wss://{name}.example.com")).unwrap()
     }
 
-    /// Make `id` the current subscription of `relay_url`, still before EOSE.
-    async fn subscribe(intake: &RelayIntake, relay_url: &RelayUrl, id: &str) -> SubscriptionId {
-        let id = SubscriptionId::new(id);
-        intake
-            .subscriptions
-            .replace_pending(relay_url.clone(), id.clone())
-            .await;
-        id
+    /// Connect a relay, and ask it for gift wraps. It has not sent its EOSE yet.
+    async fn subscribe(intake: &RelayIntake, name: &str) -> (Connection, SubscriptionId) {
+        let connection = intake.relays.connected(relay(name));
+        let (_, id) = intake.relays.next_request().await;
+        (connection, id)
     }
 
-    async fn subscribe_live(
-        intake: &RelayIntake,
-        relay_url: &RelayUrl,
-        id: &str,
-    ) -> SubscriptionId {
-        let id = subscribe(intake, relay_url, id).await;
-        assert!(intake.receive(relay_url, &eose(&id)).await);
-        id
+    async fn subscribe_live(intake: &RelayIntake, name: &str) -> (Connection, SubscriptionId) {
+        let (connection, id) = subscribe(intake, name).await;
+        assert!(intake.receive(&connection, &eose(&id)).await);
+        (connection, id)
     }
 
     fn eose(id: &SubscriptionId) -> String {
@@ -276,14 +275,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_log_says_if_a_relay_cannot_be_reached() {
+        let (mut intake, _events) = test_intake();
+        let url: Url = "ws://127.0.0.1:0".parse().unwrap();
+        intake.relays = Relays::new([RelayUrl::parse(url.as_str()).unwrap()], 1);
+        let log = LogCapture::start(tracing::Level::WARN);
+
+        // The first attempt, one more, and the one that is reported.
+        for _ in 0..3 {
+            assert_eq!(log.text(), "");
+            assert!(intake.connect(&url, None).await.is_err());
+        }
+
+        assert!(log.text().contains("remains unavailable"), "{}", log.text());
+    }
+
+    #[tokio::test]
     async fn a_relay_that_is_not_live_yet_does_not_hide_the_live_copy() {
         // Clients publish a trigger to several relays. Before EOSE a copy may be
         // an old event, so it is ignored, but the copy a live relay delivers
         // afterwards must still count as new or the push is lost.
         let (intake, mut events) = test_intake();
-        let (starting, live) = (relay("starting"), relay("live"));
-        let starting_id = subscribe(&intake, &starting, "starting").await;
-        let live_id = subscribe_live(&intake, &live, "live").await;
+        let (starting, starting_id) = subscribe(&intake, "starting").await;
+        let (live, live_id) = subscribe_live(&intake, "live").await;
         let trigger = gift_wrap("trigger");
 
         intake
@@ -303,46 +317,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_events_after_eose_on_the_current_subscription_are_new() {
+    async fn only_events_between_eose_and_closed_are_new() {
         let (intake, mut events) = test_intake();
-        let relay_url = relay("relay");
-        let first = subscribe(&intake, &relay_url, "first").await;
+        let (connection, id) = subscribe(&intake, "relay").await;
         let live = gift_wrap("live");
 
         for message in [
-            event_message(&first, &gift_wrap("stored")),
-            eose(&first),
-            event_message(&first, &live),
+            event_message(&id, &gift_wrap("stored")),
+            eose(&id),
+            event_message(&id, &live),
+            RelayMessage::closed(id.clone(), "error: restarting").as_json(),
+            event_message(&id, &gift_wrap("late")),
         ] {
-            intake.receive(&relay_url, &message).await;
+            intake.receive(&connection, &message).await;
         }
-        assert_eq!(queued(&mut events), [live.id]);
 
-        // A replacement makes the first subscription stale at once, and its own
-        // stored events end at its own EOSE.
-        let second = subscribe(&intake, &relay_url, "second").await;
-        for message in [
-            event_message(&first, &gift_wrap("stale")),
-            eose(&first),
-            event_message(&second, &gift_wrap("stored again")),
-        ] {
-            intake.receive(&relay_url, &message).await;
-        }
-        assert_eq!(queued(&mut events), []);
+        assert_eq!(queued(&mut events), [live.id]);
         let ignored = "transponder_relay_backlog_events_ignored_total";
-        assert_eq!(counter_value(&intake.metrics, ignored, &[]), 3.0);
+        assert_eq!(counter_value(&intake.metrics, ignored, &[]), 2.0);
     }
 
     #[tokio::test]
     async fn a_full_queue_slows_the_relay_down_and_loses_nothing() {
         let (intake, mut events) = test_intake();
-        let relay_url = relay("relay");
-        let id = subscribe_live(&intake, &relay_url, "live").await;
+        let (connection, id) = subscribe_live(&intake, "relay").await;
         let mut sent = Vec::new();
         for index in 0..EVENT_QUEUE_SIZE {
             let event = gift_wrap(&index.to_string());
             intake
-                .receive(&relay_url, &event_message(&id, &event))
+                .receive(&connection, &event_message(&id, &event))
                 .await;
             sent.push(event.id);
         }
@@ -350,7 +353,7 @@ mod tests {
         let event = gift_wrap("one more");
         let message = event_message(&id, &event);
         sent.push(event.id);
-        let mut receiving = task::spawn(intake.receive(&relay_url, &message));
+        let mut receiving = task::spawn(intake.receive(&connection, &message));
         assert_pending!(receiving.poll(), "the relay must wait for a free slot");
 
         let mut taken = vec![events.recv().await.unwrap().id];
@@ -362,9 +365,8 @@ mod tests {
     #[tokio::test]
     async fn a_relay_lost_while_waiting_for_a_slot_does_not_hide_the_event() {
         let (intake, mut events) = test_intake();
-        let (lost, healthy) = (relay("lost"), relay("healthy"));
-        let lost_id = subscribe_live(&intake, &lost, "lost").await;
-        let healthy_id = subscribe_live(&intake, &healthy, "healthy").await;
+        let (lost, lost_id) = subscribe_live(&intake, "lost").await;
+        let (healthy, healthy_id) = subscribe_live(&intake, "healthy").await;
         for index in 0..EVENT_QUEUE_SIZE {
             let event = gift_wrap(&index.to_string());
             intake
@@ -390,20 +392,18 @@ mod tests {
     async fn relays_are_still_read_after_the_event_loop_stops() {
         // Shutdown stops the event loop first and disconnects relays last.
         let (intake, events) = test_intake();
-        let relay_url = relay("relay");
-        let id = subscribe_live(&intake, &relay_url, "live").await;
+        let (connection, id) = subscribe_live(&intake, "relay").await;
         drop(events);
 
         let message = event_message(&id, &gift_wrap("late"));
-        let mut receiving = task::spawn(intake.receive(&relay_url, &message));
+        let mut receiving = task::spawn(intake.receive(&connection, &message));
         assert!(!assert_ready!(receiving.poll()));
     }
 
     #[tokio::test]
     async fn invalid_gift_wraps_are_dropped_and_do_not_hide_the_real_one() {
         let (intake, mut events) = test_intake();
-        let relay_url = relay("relay");
-        let id = subscribe_live(&intake, &relay_url, "live").await;
+        let (connection, id) = subscribe_live(&intake, "relay").await;
         let trigger = gift_wrap("trigger");
         // Reuses the real event's ID, which must not mark that ID as seen.
         let mut forged = trigger.clone();
@@ -417,7 +417,9 @@ mod tests {
         let log = LogCapture::start(tracing::Level::INFO);
 
         for event in [&forged, &expired, &oversized, &trigger] {
-            let passed_on = intake.receive(&relay_url, &event_message(&id, event)).await;
+            let passed_on = intake
+                .receive(&connection, &event_message(&id, event))
+                .await;
             assert!(!passed_on, "nostr-sdk must not see gift wraps");
         }
         let taken = events.try_recv().unwrap();
@@ -429,8 +431,7 @@ mod tests {
     #[tokio::test]
     async fn gift_wraps_with_too_many_tag_values_are_dropped() {
         let (intake, mut events) = test_intake();
-        let relay_url = relay("relay");
-        let id = subscribe_live(&intake, &relay_url, "live").await;
+        let (connection, id) = subscribe_live(&intake, "relay").await;
         let with_tags = |tags: usize, values: usize| {
             EventBuilder::new(Kind::GiftWrap, "")
                 .tags(vec![Tag::parse(vec!["a"; values]).unwrap(); tags])
@@ -445,7 +446,9 @@ mod tests {
             &with_tags(MAX_TAG_VALUES, 2),
             &largest,
         ] {
-            intake.receive(&relay_url, &event_message(&id, event)).await;
+            intake
+                .receive(&connection, &event_message(&id, event))
+                .await;
         }
         assert_eq!(queued(&mut events), [largest.id]);
     }
@@ -454,8 +457,13 @@ mod tests {
     async fn nostr_sdk_sees_only_the_messages_it_needs() {
         let server = Keys::generate();
         let (intake, mut events) = test_intake_for(&server);
-        let relay_url = relay("relay");
-        let id = subscribe(&intake, &relay_url, "live").await;
+        let (relay_sends, stream) = futures::channel::mpsc::unbounded();
+        let stream = intake.intercept(relay("relay"), Box::pin(stream.map(Ok)));
+        let mut stream = task::spawn(stream);
+        assert_eq!(intake.relays.counts().connected(), 0);
+        assert_pending!(stream.poll_next());
+        assert_eq!(intake.relays.counts().connected(), 1);
+        let (_, id) = intake.relays.next_request().await;
         let list = EventBuilder::new(Kind::InboxRelays, "");
         let inbox_list = list.clone().finalize(&server).unwrap();
         // It fetches the server's kind 10050 list, answers NIP-42 challenges,
@@ -502,25 +510,14 @@ mod tests {
 
         // The gift wrap is new between EOSE and CLOSED.
         let (until_eose, after_eose) = passed_on.split_at(2);
-        let stream = until_eose
-            .iter()
-            .chain(&withheld)
-            .chain(after_eose)
-            .fold(StreamMockBuilder::new(), |stream, message| {
-                stream.next(Ok(message.clone()))
-            })
-            .build();
-        let seen: Vec<Message> = intake
-            .intercept(relay_url.clone(), Box::pin(stream))
-            .map(Result::unwrap)
-            .collect()
-            .await;
+        for message in until_eose.iter().chain(&withheld).chain(after_eose) {
+            relay_sends.unbounded_send(message.clone()).unwrap();
+        }
+        drop(relay_sends);
+        let seen: Vec<Message> = stream.into_inner().map(Result::unwrap).collect().await;
 
         assert_eq!(seen, passed_on);
         assert_eq!(queued(&mut events), [trigger.id]);
-        assert!(
-            !intake.subscriptions.is_live(&relay_url, &id).await,
-            "CLOSED must end the live subscription"
-        );
+        assert_eq!(intake.relays.counts().connected(), 0);
     }
 }

@@ -83,7 +83,7 @@ src/
 ├── config.rs         # Configuration loading (TOML + env vars)
 ├── keys.rs           # The server's own keys: loading, creating and showing them
 ├── error.rs          # Error types using thiserror
-├── shutdown.rs       # Graceful shutdown handling (SIGTERM/SIGINT)
+├── shutdown.rs       # The signals that stop the server (SIGTERM/SIGINT)
 ├── telemetry.rs      # Logging and error reports to GlitchTip
 ├── crypto/
 │   ├── mod.rs        # Module exports
@@ -94,6 +94,7 @@ src/
 │   ├── mod.rs        # Module exports
 │   ├── client.rs     # Relay connections (ClearNet + Tor via nostr-sdk)
 │   ├── intake.rs     # Takes new gift wraps from relay messages, before nostr-sdk
+│   ├── relays.rs     # Which relays are connected, and which send new gift wraps
 │   └── events.rs     # Notification-trigger processing, replay protection, and admission
 ├── push/
 │   ├── mod.rs        # Module exports and the `Provider` trait
@@ -127,6 +128,11 @@ src/
 - Wraps the WebSocket transport and handles every message in its relay's own read loop, in the order sent, so EOSE separates stored events from new ones
 - Takes gift wraps before nostr-sdk sees them: live-subscription check, dedup by event ID across relays, signature and expiry checks, then a bounded queue that slows relays down instead of dropping events
 - Passes other readable messages on to nostr-sdk, but of events only the server's own kind 10050 list, checked like a gift wrap: nostr-sdk logs a message it rejects in full
+
+### Relay State (nostr/relays.rs)
+- Connections report every change themselves: the intake when a relay is connected, sends EOSE or CLOSED, and is lost. There is no second source, such as the status nostr-sdk keeps, and nothing is polled
+- A single loop (`RelayClient::stay_subscribed`) sends the subscription requests that are due: at once for a new connection, later after a CLOSED or if it could not be sent
+- `/ready` and the relay gauges read this state when they are asked
 
 ### Event Processing (nostr/events.rs)
 - Replay protection retains `(v, SHA-256(decoded kind 446 content))` keys in memory for minutes; it never keys on outer gift-wrap IDs or persists trigger state

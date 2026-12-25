@@ -15,7 +15,7 @@ pub mod push;
 pub mod rate_limiter;
 pub mod redaction;
 pub mod server;
-pub mod shutdown;
+mod shutdown;
 pub mod telemetry;
 
 #[cfg(test)]

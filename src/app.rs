@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use nostr_sdk::prelude::*;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, error, info, warn};
 
@@ -19,19 +19,7 @@ use crate::nostr::client::RelayClient;
 use crate::nostr::events::EventProcessor;
 use crate::push::PushDispatcher;
 use crate::server::HealthServer;
-use crate::shutdown::{
-    ShutdownHandler, ShutdownReason, force_quit_on_next_signal, graceful_shutdown,
-};
-
-/// Cadence of the background relay-status refresh.
-///
-/// The refresher recomputes the cached relay connection status (and the
-/// `relays_connected` gauges) on this fixed interval, so readiness probes can
-/// be pure reads of the snapshot and gauge updates track connection state
-/// rather than probe traffic. Five seconds keeps `/ready` at most one refresh
-/// interval behind real connection changes for typical orchestrator probe
-/// periods (10s+) while enumerating the relay pool rarely.
-const RELAY_STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+use crate::shutdown::{force_quit_on_next_signal, stop_signal};
 
 /// How often [`clean_up`] does its work.
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
@@ -76,17 +64,12 @@ async fn clean_up(event_processor: Arc<EventProcessor>) -> Result<Infallible> {
     }
 }
 
-/// Connect to the relays and subscribe to the triggers for `public_key`. Then
-/// keep the cached relay status current.
-async fn run_relays(relay_client: Arc<RelayClient>, public_key: PublicKey) -> Result<Infallible> {
+/// Connect to the relays, and stay subscribed to the triggers for this server.
+async fn run_relays(relay_client: Arc<RelayClient>) -> Result<Infallible> {
     relay_client
         .connect()
         .await
         .context("Failed to connect to relays")?;
-    relay_client
-        .subscribe(public_key)
-        .await
-        .context("Failed to subscribe to events")?;
     info!("Transponder running");
 
     // This reads what relays answer. If it panics, that must not stop the server,
@@ -95,10 +78,7 @@ async fn run_relays(relay_client: Arc<RelayClient>, public_key: PublicKey) -> Re
         publish_inbox_relays_with_retry(relay_client.clone(), INBOX_RELAY_PUBLISH_RETRY_DELAY);
     let _publication = AbortOnDropHandle::new(tokio::spawn(publication));
 
-    loop {
-        relay_client.refresh_status().await;
-        sleep(RELAY_STATUS_REFRESH_INTERVAL).await;
-    }
+    relay_client.stay_subscribed().await
 }
 
 /// Advertise the kind 10050 inbox relay list, retrying with capped backoff
@@ -108,6 +88,9 @@ async fn run_relays(relay_client: Arc<RelayClient>, public_key: PublicKey) -> Re
 /// no relay accepted at startup must not wait for the next restart. Only the
 /// first failure is reported at `ERROR` (and so to GlitchTip).
 async fn publish_inbox_relays_with_retry(relay_client: Arc<RelayClient>, initial_delay: Duration) {
+    // One relay is enough for a success, so give the others a chance to get it too.
+    relay_client.wait_for_slow_relays().await;
+
     let mut delay = initial_delay;
     for attempt in 1u32.. {
         match relay_client.publish_inbox_relays().await {
@@ -133,26 +116,21 @@ async fn publish_inbox_relays_with_retry(relay_client: Arc<RelayClient>, initial
 /// it again.
 async fn wait_for_stop(
     tasks: &mut JoinSet<Result<Infallible>>,
-    shutdown: &ShutdownHandler,
+    stop_signal: impl Future<Output = &'static str>,
 ) -> Result<()> {
     tokio::select! {
         // A failure counts even if a signal comes at the same moment.
         biased;
 
-        Some(ended) = tasks.join_next() => {
-            force_quit_on_next_signal();
-            Err(match ended {
-                Ok(Err(error)) => error,
-                // The panic itself was reported when it happened.
-                Err(_) => anyhow!("A critical task panicked"),
-            })
+        Some(ended) = tasks.join_next() => Err(match ended {
+            Ok(Err(error)) => error,
+            // The panic itself was reported when it happened.
+            Err(_) => anyhow!("A critical task panicked"),
+        }),
+        signal = stop_signal => {
+            info!(signal, "Received shutdown signal");
+            Ok(())
         }
-        reason = shutdown.wait_for_signal_or_trigger() => match reason {
-            ShutdownReason::Signal => Ok(()),
-            ShutdownReason::InternalTrigger => {
-                Err(anyhow!("shutting down after a critical task failure"))
-            }
-        },
     }
 }
 
@@ -168,8 +146,7 @@ async fn wait_for_stop(
 ///    is quiesced.
 /// 4. Disconnect relays. Nothing has read their events since step 1.
 ///
-/// The caller bounds the whole sequence with the configured shutdown timeout
-/// via [`graceful_shutdown`].
+/// The caller limits the time for the whole sequence.
 async fn tear_down(
     mut tasks: JoinSet<Result<Infallible>>,
     event_tasks: TaskTracker,
@@ -183,9 +160,7 @@ async fn tear_down(
 
     push_dispatcher.wait_for_completion().await;
 
-    if let Err(e) = relay_client.disconnect().await {
-        warn!(error = %e, "Error disconnecting from relays");
-    }
+    relay_client.disconnect().await;
 }
 
 /// Bring the server up and run until shutdown.
@@ -197,11 +172,8 @@ async fn tear_down(
 /// `crate::telemetry::init`, `init_logging`) occur before the subscriber and client
 /// exist, so they surface only on stderr, not in GlitchTip.
 pub async fn run(mut config: AppConfig) -> Result<()> {
-    // Poll signal streams before any fallible or networked initialization so
-    // SIGTERM/SIGINT cannot take the default, ungraceful action during startup.
-    let shutdown = ShutdownHandler::new();
-    let _signal_handler = shutdown.install_signal_handlers();
-
+    // First of all, so that a signal during startup also stops the server in order.
+    let stop_signal = stop_signal().context("Failed to listen for signals")?;
     let metrics = Metrics::new();
     let keys = load_server_keys(&mut config.server)?;
     if config.relays.clearnet.is_empty() && config.relays.onion.is_empty() {
@@ -242,14 +214,9 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
     ));
 
     // Initialize relay client
-    let (relay_client, events) = RelayClient::with_metrics_and_shutdown_trigger(
-        keys.clone(),
-        config.relays.clone(),
-        metrics.clone(),
-        shutdown.trigger_handle(),
-    )
-    .await
-    .context("Failed to create relay client")?;
+    let (relay_client, events) = RelayClient::new(keys, config.relays, metrics.clone())
+        .await
+        .context("Failed to create relay client")?;
     let relay_client = Arc::new(relay_client);
 
     // Bind the health server before any relay work so a bind failure — almost
@@ -279,20 +246,22 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         config.server.max_concurrent_event_processing,
     ));
     tasks.spawn(clean_up(event_processor));
-    tasks.spawn(run_relays(relay_client.clone(), keys.public_key()));
+    tasks.spawn(run_relays(relay_client.clone()));
 
-    let result = wait_for_stop(&mut tasks, &shutdown).await;
+    let result = wait_for_stop(&mut tasks, stop_signal).await;
 
+    force_quit_on_next_signal();
     info!("Initiating graceful shutdown");
 
-    // Wait for the full shutdown sequence under one deadline. If an early step
-    // consumes the budget, `graceful_shutdown` drops the future and later cleanup
-    // steps are skipped rather than extending the configured shutdown bound.
-    graceful_shutdown(
-        || tear_down(tasks, event_tasks, push_dispatcher, relay_client),
-        config.server.shutdown_timeout_secs,
-    )
-    .await;
+    // One deadline for all steps. After it, those that are left are skipped.
+    let timeout_secs = config.server.shutdown_timeout_secs;
+    let steps = tear_down(tasks, event_tasks, push_dispatcher, relay_client);
+    if timeout(Duration::from_secs(timeout_secs), steps)
+        .await
+        .is_err()
+    {
+        warn!(timeout_secs, "Graceful shutdown timed out");
+    }
 
     info!("Transponder stopped");
     result
@@ -303,6 +272,7 @@ mod tests {
     use super::*;
     use crate::crypto::{Platform, TokenPayload};
     use crate::defaults::DEFAULT_DEDUP_RETENTION_SECS;
+    use crate::test_metrics::counter_value;
     use crate::test_support::{default_server_config, mock_apns, test_relay_config};
     use crate::test_vectors::apns_trigger;
     use nostr_sdk::local_relay::{LocalRelay, MockRelay};
@@ -310,7 +280,6 @@ mod tests {
     use tempfile::NamedTempFile;
     use tokio::net::TcpListener;
     use tokio::task::yield_now;
-    use tokio::time::timeout;
     use tokio_test::assert_pending;
 
     fn startup_test_config(private_key: &str, health_bind_address: &str) -> AppConfig {
@@ -429,7 +398,7 @@ mod tests {
         let mut tasks = JoinSet::new();
         tasks.spawn(std::future::pending());
         tasks.spawn(task);
-        let result = wait_for_stop(&mut tasks, &ShutdownHandler::new()).await;
+        let result = wait_for_stop(&mut tasks, std::future::pending()).await;
         result.unwrap_err().to_string()
     }
 
@@ -446,13 +415,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_server_stops_with_an_error_if_the_relay_client_asks_for_it() {
-        let shutdown = ShutdownHandler::new();
-        shutdown.trigger_handle().trigger();
+    async fn a_signal_stops_the_server_without_an_error_unless_a_task_failed_too() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(std::future::pending());
+        let signal = || std::future::ready("SIGTERM");
+        wait_for_stop(&mut tasks, signal()).await.unwrap();
 
-        let result = wait_for_stop(&mut JoinSet::new(), &shutdown).await;
-
-        assert!(result.is_err());
+        tasks.spawn(async { Err(anyhow!("queue closed")) });
+        yield_now().await;
+        let error = wait_for_stop(&mut tasks, signal()).await.unwrap_err();
+        assert_eq!(error.to_string(), "queue closed");
     }
 
     fn test_event_processor_with_keys() -> (Arc<EventProcessor>, Keys) {
@@ -522,16 +494,15 @@ mod tests {
     #[tokio::test]
     async fn inbox_relay_publication_is_retried() {
         // A kind 10050 list that no relay accepted at startup must be retried,
-        // or clients that route by it keep using a stale inbox until restart.
-        use crate::test_metrics::counter_value;
-
-        // It refuses every event.
+        // or clients that route by it keep using a stale inbox until restart. This
+        // relay refuses every event.
         let relay = LocalRelay::builder().max_event_size(0).build();
         relay.run().await.unwrap();
         let config = test_relay_config(vec![relay.url().await.to_string()]);
         let metrics = Metrics::new();
-        let relay_client = RelayClient::with_metrics(Keys::generate(), config, metrics.clone());
-        let relay_client = Arc::new(relay_client.await.unwrap());
+        let relay_client = RelayClient::new(Keys::generate(), config, metrics.clone());
+        let (relay_client, _events) = relay_client.await.unwrap();
+        let relay_client = Arc::new(relay_client);
         relay_client.connect().await.unwrap();
 
         let failures = "transponder_inbox_relay_publish_failed_total";
@@ -550,15 +521,64 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_inbox_relay_list_waits_for_relays_that_connect_slowly() {
+        let config = test_relay_config(vec!["wss://relay.example.com".to_string()]);
+        let metrics = Metrics::new();
+        let relay_client = RelayClient::new(Keys::generate(), config, metrics.clone());
+        let (relay_client, _events) = relay_client.await.unwrap();
+        // Each try fails, because no relay ever connects.
+        let tries = || {
+            let failures = "transponder_inbox_relay_publish_failed_total";
+            counter_value(&metrics, failures, &[])
+        };
+        let publication = publish_inbox_relays_with_retry(
+            Arc::new(relay_client),
+            INBOX_RELAY_PUBLISH_RETRY_DELAY,
+        );
+        let mut publication = tokio_test::task::spawn(publication);
+
+        for (seconds, expected) in [(9, 0.0), (20, 1.0)] {
+            let _ = timeout(Duration::from_secs(seconds), &mut publication).await;
+            assert_eq!(tries(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_does_not_answer_holds_up_no_other() {
+        let relay = MockRelay::run().await.unwrap();
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_url = format!("ws://{}", silent.local_addr().unwrap());
+        let mut config = test_relay_config(vec![silent_url, relay.url().await.to_string()]);
+        config.connection_timeout_secs = 3600;
+        let relay_client = RelayClient::new(Keys::generate(), config, Metrics::new());
+        let (relay_client, _events) = relay_client.await.unwrap();
+        let relay_client = Arc::new(relay_client);
+
+        let receiving = async {
+            while !relay_client.is_receiving() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // Only the list of inbox relays waits for the other relay, for 10 seconds.
+        tokio::select! {
+            Err(error) = run_relays(relay_client.clone()) => panic!("{error}"),
+            in_time = timeout(Duration::from_secs(8), receiving) => {
+                in_time.expect("the server should have subscribed to this relay at once");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_inbox_relay_list_is_published_at_startup() {
         let relay = MockRelay::run().await.unwrap();
         let url = relay.url().await;
         let keys = Keys::generate();
         let config = test_relay_config(vec![url.to_string()]);
-        let relay_client = RelayClient::new(keys.clone(), config).await.unwrap();
+        let relay_client = RelayClient::new(keys.clone(), config, Metrics::new());
+        let (relay_client, _events) = relay_client.await.unwrap();
         let relay_client = Arc::new(relay_client);
-        let relays = run_relays(relay_client.clone(), keys.public_key());
+        let relays = run_relays(relay_client.clone());
         let _relays = AbortOnDropHandle::new(tokio::spawn(relays));
 
         let observer = Client::default();
@@ -603,8 +623,10 @@ mod tests {
             sleep(Duration::from_millis(50)).await;
             event_loop.is_finished() && dispatcher.dispatch(vec![push]).admitted == 1
         });
-        let relay_client = RelayClient::new(Keys::generate(), test_relay_config(vec![]));
-        let relay_client = Arc::new(relay_client.await.unwrap());
+        let config = test_relay_config(vec![]);
+        let relay_client = RelayClient::new(Keys::generate(), config, Metrics::new());
+        let (relay_client, _events) = relay_client.await.unwrap();
+        let relay_client = Arc::new(relay_client);
 
         tear_down(tasks, event_tasks, push_dispatcher.clone(), relay_client).await;
 

@@ -3,15 +3,14 @@
 use std::env;
 use std::net::TcpListener;
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nostr_sdk::local_relay::MockRelay;
 use nostr_sdk::prelude::*;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Child;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::TcpStream;
+use tokio::process::{Child, ChildStdout};
 use tokio::time::{sleep, timeout};
-use wiremock::matchers::any;
-use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The program with the default configuration.
 fn transponder() -> Command {
@@ -95,27 +94,49 @@ async fn wait_until(what: &str, is_so: impl AsyncFn() -> bool) {
     result.unwrap_or_else(|_| panic!("not so after 30 seconds: {what}"));
 }
 
-/// Start the server. What it logs is only shown if the test fails.
-fn start(mut server: Command) -> Child {
-    server.stdout(Stdio::piped());
-    let mut server = tokio::process::Command::from(server);
-    let mut server = server.kill_on_drop(true).spawn().unwrap();
-    let mut log = BufReader::new(server.stdout.take().unwrap()).lines();
-    tokio::spawn(async move {
-        while let Ok(Some(line)) = log.next_line().await {
-            println!("{line}");
-        }
-    });
-    server
+/// The program while it runs. It ends with the test.
+struct Server {
+    process: Child,
+    log: Lines<BufReader<ChildStdout>>,
 }
 
-/// Stop the server as Docker and systemd do.
-async fn stop(mut server: Child) -> ExitStatus {
-    let pid = server.id().unwrap().to_string();
-    assert!(Command::new("kill").arg(pid).status().unwrap().success());
-    // It gives up after 10 seconds if something does not end.
-    let stopped = timeout(Duration::from_secs(8), server.wait()).await;
-    stopped.expect("the server should stop").unwrap()
+impl Server {
+    fn start(mut command: Command) -> Self {
+        command.stdout(Stdio::piped());
+        let mut command = tokio::process::Command::from(command);
+        let mut process = command.kill_on_drop(true).spawn().unwrap();
+        let log = BufReader::new(process.stdout.take().unwrap()).lines();
+        Self { process, log }
+    }
+
+    /// The next line of the log. It is only shown if the test fails.
+    async fn log_line(&mut self) -> Option<String> {
+        let line = self.log.next_line().await.unwrap()?;
+        println!("{line}");
+        Some(line)
+    }
+
+    async fn wait_until_logged(&mut self, text: &str) {
+        let logged = async { while !self.log_line().await.expect(text).contains(text) {} };
+        let logged = timeout(Duration::from_secs(30), logged).await;
+        logged.unwrap_or_else(|_| panic!("not in the log after 30 seconds: {text}"));
+    }
+
+    fn signal(&self, signal: &str) {
+        let pid = self.process.id().unwrap().to_string();
+        let kill = Command::new("kill").args([signal, &pid]).status();
+        assert!(kill.unwrap().success());
+    }
+
+    async fn wait_until_stopped(mut self) -> ExitStatus {
+        let stopped = async {
+            while self.log_line().await.is_some() {}
+            self.process.wait().await.unwrap()
+        };
+        // Unless configured otherwise, it gives up waiting after 10 seconds.
+        let stopped = timeout(Duration::from_secs(8), stopped).await;
+        stopped.expect("the server should stop")
+    }
 }
 
 /// The same trigger in a new gift wrap. The server only asks relays for those of
@@ -130,33 +151,31 @@ fn wrap_again(gift_wrap: &Event, server: &Keys) -> Event {
     gift_wrap.finalize(&sender).unwrap()
 }
 
-/// From a trigger on a relay to the answer of a provider, for which the server
-/// waits even if it has to stop.
-#[cfg(unix)]
-#[tokio::test]
-async fn the_server_passes_on_triggers_until_it_is_stopped() {
+/// A server that has got a trigger from a relay and is sending the push.
+struct SendingServer {
+    server: Server,
+    health_url: String,
+    /// Google was asked to let the server sign in, and has not answered yet.
+    google: TcpStream,
+    _relay: MockRelay,
+}
+
+async fn start_sending_a_push(mut command: Command) -> SendingServer {
     let mdk = include_str!("../src/crypto/fixtures/mdk_push_v2_interop.json");
     let mdk: serde_json::Value = serde_json::from_str(mdk).unwrap();
     let server_key = mdk["server_nostr_secret_hex"].as_str().unwrap();
     let relay = run_relay().await;
-    // This Google does not let the server sign in, so the push never goes out to
-    // the real FCM. It takes its time to say so.
-    let google = MockServer::builder().start().await;
-    let google_takes = Duration::from_secs(1);
-    let reject = ResponseTemplate::new(400).set_delay(google_takes);
-    Mock::given(any()).respond_with(reject).mount(&google).await;
+    let google = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let account = tempfile::NamedTempFile::new().unwrap();
     let account_json = serde_json::json!({
         "project_id": "test-project",
         "private_key": include_str!("../src/push/fixtures/service_account_key.txt"),
         "client_email": "test@example.com",
-        "token_uri": google.uri(),
+        "token_uri": format!("http://{}", google.local_addr().unwrap()),
     });
     std::fs::write(account.path(), account_json.to_string()).unwrap();
     let health_address = format!("127.0.0.1:{}", free_port());
-
-    let mut server = transponder();
-    server.envs([
+    command.envs([
         ("TRANSPONDER_SERVER_PRIVATE_KEY", server_key),
         (
             "TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS",
@@ -174,23 +193,32 @@ async fn the_server_passes_on_triggers_until_it_is_stopped() {
         ),
         ("TRANSPONDER_HEALTH_BIND_ADDRESS", &health_address),
     ]);
-    let server = start(server);
+    let server = Server::start(command);
 
-    let ready = format!("http://{health_address}/ready");
+    let health_url = format!("http://{health_address}");
     wait_until("the server is ready", async || {
-        let answer = reqwest::get(&ready).await;
+        let answer = reqwest::get(format!("{health_url}/ready")).await;
         answer.is_ok_and(|answer| answer.status().is_success())
     })
     .await;
     let gift_wrap = Event::from_json(mdk["gift_wrap"].to_string()).unwrap();
     let gift_wrap = wrap_again(&gift_wrap, &Keys::parse(server_key).unwrap());
-    let begin = Instant::now();
     assert!(relay.notify_event(gift_wrap));
-    wait_until("the server signs in to send a push", async || {
-        !google.received_requests().await.unwrap().is_empty()
-    })
-    .await;
-    let metrics = format!("http://{health_address}/metrics");
+    let sign_in = timeout(Duration::from_secs(30), google.accept()).await;
+    let (google, _) = sign_in.expect("the server should sign in").unwrap();
+    SendingServer {
+        server,
+        health_url,
+        google,
+        _relay: relay,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_server_sends_the_push_for_a_trigger_even_if_it_has_to_stop() {
+    let mut sending = start_sending_a_push(transponder()).await;
+    let metrics = format!("{}/metrics", sending.health_url);
     wait_until("the metrics show what each part does", async || {
         let answer = reqwest::get(&metrics).await.unwrap();
         let metrics = answer.text().await.unwrap();
@@ -203,13 +231,52 @@ async fn the_server_passes_on_triggers_until_it_is_stopped() {
     })
     .await;
 
-    let status = stop(server).await;
+    let mut server = sending.server;
+    server.signal("-TERM");
+    server
+        .wait_until_logged("Initiating graceful shutdown")
+        .await;
+    // This Google does not let the server sign in. Otherwise the push would go out
+    // to the real FCM.
+    let answer = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n";
+    sending.google.write_all(answer).await.unwrap();
+    server.wait_until_logged("400 Bad Request").await;
+
+    let status = server.wait_until_stopped().await;
     assert!(status.success(), "{status}");
-    let stopped_after = begin.elapsed();
-    assert!(
-        stopped_after >= google_takes,
-        "the push was still in progress after {stopped_after:?}"
-    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_server_does_not_wait_forever_for_a_push() {
+    let mut command = transponder();
+    command.env("TRANSPONDER_SERVER_SHUTDOWN_TIMEOUT_SECS", "1");
+    let mut sending = start_sending_a_push(command).await;
+
+    sending.server.signal("-TERM");
+
+    let timed_out = sending
+        .server
+        .wait_until_logged("Graceful shutdown timed out");
+    // Unless configured otherwise, it would wait for 10 seconds.
+    let timed_out = timeout(Duration::from_secs(8), timed_out).await;
+    timed_out.expect("the server should give up after a second");
+    let status = sending.server.wait_until_stopped().await;
+    assert!(status.success(), "{status}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_second_signal_stops_the_server_at_once() {
+    let mut sending = start_sending_a_push(transponder()).await;
+
+    sending.server.signal("-INT");
+    let shutdown = "Initiating graceful shutdown";
+    sending.server.wait_until_logged(shutdown).await;
+    sending.server.signal("-INT");
+
+    let status = sending.server.wait_until_stopped().await;
+    assert_eq!(status.code(), Some(1));
 }
 
 #[cfg(unix)]
@@ -218,22 +285,31 @@ async fn a_signal_stops_the_server_while_it_connects() {
     // This relay never answers. The server would wait for 30 seconds and fail.
     let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_url = format!("ws://{}", relay.local_addr().unwrap());
-    let mut server = transponder();
-    server.envs([
-        ("TRANSPONDER_SERVER_PRIVATE_KEY", "7f".repeat(32).as_str()),
-        ("TRANSPONDER_RELAYS_CLEARNET", &relay_url),
-        (
-            "TRANSPONDER_RELAYS_ALLOW_UNENCRYPTED_CLEARNET_RELAYS",
-            "true",
-        ),
-        ("TRANSPONDER_HEALTH_ENABLED", "false"),
-        ("TRANSPONDER_METRICS_ENABLED", "false"),
-    ]);
-    let server = start(server);
-    let connection = timeout(Duration::from_secs(30), relay.accept()).await;
-    let _connection = connection.expect("the server should connect").unwrap();
+    for signal in ["-INT", "-TERM"] {
+        let health_address = format!("127.0.0.1:{}", free_port());
+        let mut command = transponder();
+        command.envs([
+            ("TRANSPONDER_SERVER_PRIVATE_KEY", "7f".repeat(32).as_str()),
+            ("TRANSPONDER_RELAYS_CLEARNET", &relay_url),
+            (
+                "TRANSPONDER_RELAYS_ALLOW_UNENCRYPTED_CLEARNET_RELAYS",
+                "true",
+            ),
+            ("TRANSPONDER_HEALTH_BIND_ADDRESS", &health_address),
+            ("TRANSPONDER_METRICS_ENABLED", "false"),
+        ]);
+        let server = Server::start(command);
+        let connection = timeout(Duration::from_secs(30), relay.accept()).await;
+        let _connection = connection.expect("the server should connect").unwrap();
+        // The health server runs already, but was told not to serve metrics.
+        for (path, status) in [("health", 200), ("metrics", 404)] {
+            let answer = reqwest::get(format!("http://{health_address}/{path}")).await;
+            assert_eq!(answer.unwrap().status(), status, "{path}");
+        }
 
-    let status = stop(server).await;
+        server.signal(signal);
 
-    assert!(status.success(), "{status}");
+        let status = server.wait_until_stopped().await;
+        assert!(status.success(), "{signal}: {status}");
+    }
 }

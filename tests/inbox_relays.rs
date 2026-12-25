@@ -5,6 +5,7 @@ use std::time::Duration;
 use nostr_sdk::local_relay::MockRelay;
 use nostr_sdk::prelude::*;
 use transponder::config::RelayConfig;
+use transponder::metrics::Metrics;
 use transponder::nostr::client::RelayClient;
 
 #[tokio::test]
@@ -17,11 +18,14 @@ async fn inbox_relay_publication_uses_nip17_wire_tags() {
     }))
     .unwrap();
     let keys = Keys::generate();
-    let client = RelayClient::new(keys.clone(), config).await.unwrap();
+    let client = RelayClient::new(keys.clone(), config, Metrics::new()).await;
+    let (client, _events) = client.unwrap();
     client.connect().await.unwrap();
     client.publish_inbox_relays().await.unwrap();
-    let events = client
-        .inner()
+    let observer = Client::default();
+    observer.add_relay(&url).await.unwrap();
+    observer.connect().await;
+    let events = observer
         .fetch_events(
             Filter::new()
                 .kind(Kind::Custom(10050))
@@ -39,6 +43,6 @@ async fn inbox_relay_publication_uses_nip17_wire_tags() {
         event.tags.as_slice()[0].as_slice(),
         &["relay".to_owned(), url.to_string()]
     );
-    client.disconnect().await.unwrap();
+    client.disconnect().await;
     mock.shutdown();
 }
