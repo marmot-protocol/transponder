@@ -42,6 +42,25 @@ fn a_variable_without_an_effect_is_reported_in_the_log() {
     assert!(!output.status.success(), "{log}");
 }
 
+#[test]
+fn the_log_says_why_the_server_stops_but_does_not_show_its_key() {
+    let key = "7f".repeat(32);
+    let output = transponder()
+        // By mistake the key itself, and not the path of its file.
+        .env("TRANSPONDER_SERVER_PRIVATE_KEY_FILE", &key)
+        .output()
+        .expect("transponder should run");
+
+    let log = String::from_utf8(output.stdout).expect("stdout should be utf-8");
+    for reason in ["server.private_key_file", "No such file or directory"] {
+        assert!(log.contains(reason), "{reason} is not in:\n{log}");
+    }
+    let stderr = String::from_utf8(output.stderr).expect("stderr should be utf-8");
+    for text in [log, stderr] {
+        assert!(!text.contains(&key), "{text}");
+    }
+}
+
 /// A free port that the system does not give to another test in the meantime.
 /// It only hands out higher ones.
 fn free_port() -> u16 {

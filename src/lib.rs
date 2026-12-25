@@ -8,6 +8,7 @@ pub mod config;
 pub mod crypto;
 pub mod defaults;
 pub mod error;
+pub mod keys;
 pub mod metrics;
 pub mod nostr;
 pub mod push;

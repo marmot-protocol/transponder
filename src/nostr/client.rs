@@ -1277,30 +1277,15 @@ fn degraded_relay_class(configured: usize, connected: usize) -> bool {
 }
 
 fn validate_relay_config(config: &RelayConfig) -> Result<()> {
-    for url in &config.clearnet {
-        validate_clearnet_relay_url(url)?;
+    // The address can identify a private relay, and errors at startup also go to
+    // GlitchTip. So they say which entry is wrong, but not what it says.
+    let wrong = |setting: &str, index: usize, problem: String| {
+        Error::Nostr(format!("Entry {} of {setting} {problem}", index + 1))
+    };
 
-        if clearnet_relay_uses_tls(url) {
-            continue;
-        }
-
-        if clearnet_relay_uses_plaintext_ws(url) {
-            if config.allow_unencrypted_clearnet_relays {
-                warn!(
-                    relay = %url,
-                    "Unencrypted ClearNet relay URL explicitly allowed; use only for local development"
-                );
-                continue;
-            }
-
-            return Err(Error::Nostr(format!(
-                "ClearNet relay '{url}' must use wss://; set relays.allow_unencrypted_clearnet_relays=true only for local development"
-            )));
-        }
-
-        return Err(Error::Nostr(format!(
-            "ClearNet relay '{url}' must use wss://"
-        )));
+    for (index, url) in config.clearnet.iter().enumerate() {
+        validate_clearnet_relay_url(url, config.allow_unencrypted_clearnet_relays)
+            .map_err(|problem| wrong("relays.clearnet", index, problem))?;
     }
 
     if !TOR_FEATURE_ENABLED && !config.onion.is_empty() {
@@ -1313,32 +1298,47 @@ fn validate_relay_config(config: &RelayConfig) -> Result<()> {
     // plaintext `ws://` or a misspelled `.onion` entry passed config validation
     // and was added blindly, defeating the wss-only TLS enforcement and
     // silently routing traffic over clearnet at connect time (only a `warn!`).
-    for url in &config.onion {
-        validate_onion_relay_url(url)?;
+    for (index, url) in config.onion.iter().enumerate() {
+        validate_onion_relay_url(url).map_err(|problem| wrong("relays.onion", index, problem))?;
     }
 
     Ok(())
 }
 
-/// Reject malformed or onion-hosted entries in the clearnet relay list.
+/// Reject malformed, onion-hosted or unencrypted entries in the clearnet relay
+/// list. The error says what is wrong with the entry, but not its address.
 ///
 /// Provenance selects the transport, so accepting a `.onion` host here would
 /// deliberately dial it outside Tor and expose the hidden-service address to
 /// clearnet DNS. Parsing at startup also prevents a malformed `wss://` entry
 /// from being silently dropped later while the live relay set shrinks.
-fn validate_clearnet_relay_url(url: &str) -> Result<()> {
-    let parsed = RelayUrl::parse(url).map_err(|e| {
-        Error::Nostr(format!(
-            "ClearNet relay '{url}' is not a valid ws:// or wss:// URL: {e}"
-        ))
-    })?;
+fn validate_clearnet_relay_url(
+    url: &str,
+    allow_unencrypted: bool,
+) -> std::result::Result<(), String> {
+    let parsed =
+        RelayUrl::parse(url).map_err(|e| format!("is not a valid ws:// or wss:// URL: {e}"))?;
 
     if parsed.is_onion() {
-        return Err(Error::Nostr(format!(
-            "ClearNet relay '{url}' must not have a .onion host; configure it under relays.onion"
-        )));
+        return Err("must not have a .onion host; configure it under relays.onion".into());
     }
 
+    if clearnet_relay_uses_tls(url) {
+        return Ok(());
+    }
+
+    if !clearnet_relay_uses_plaintext_ws(url) {
+        return Err("must use wss://".into());
+    }
+
+    if !allow_unencrypted {
+        return Err("must use wss://; set relays.allow_unencrypted_clearnet_relays=true only for local development".into());
+    }
+
+    warn!(
+        relay = %url,
+        "Unencrypted ClearNet relay URL explicitly allowed; use only for local development"
+    );
     Ok(())
 }
 
@@ -1350,17 +1350,12 @@ fn validate_clearnet_relay_url(url: &str) -> Result<()> {
 /// time — either way the deployment degrades to clearnet without a hard
 /// failure. Parsing through nostr-sdk's [`RelayUrl`] (the same type the pool
 /// uses) rejects both fast at startup with a named error.
-fn validate_onion_relay_url(url: &str) -> Result<()> {
-    let parsed = RelayUrl::parse(url).map_err(|e| {
-        Error::Nostr(format!(
-            "Onion relay '{url}' is not a valid ws:// or wss:// URL: {e}"
-        ))
-    })?;
+fn validate_onion_relay_url(url: &str) -> std::result::Result<(), String> {
+    let parsed =
+        RelayUrl::parse(url).map_err(|e| format!("is not a valid ws:// or wss:// URL: {e}"))?;
 
     if !parsed.is_onion() {
-        return Err(Error::Nostr(format!(
-            "Onion relay '{url}' must have a .onion host"
-        )));
+        return Err("must have a .onion host".into());
     }
 
     Ok(())
@@ -3170,6 +3165,35 @@ mod tests {
                 .to_string()
                 .contains("Failed to connect to any relay within 2 seconds")
         );
+    }
+
+    #[test]
+    fn a_wrong_relay_is_named_by_its_place_and_not_its_address() {
+        let relays_with = |url: &str| {
+            let good = "wss://relay.example.com".to_string();
+            RelayConfig {
+                allow_unencrypted_clearnet_relays: false,
+                ..test_relay_config(vec![good, url.to_string()])
+            }
+        };
+
+        for (url, problem) in [
+            ("https://private.example.com", "is not a valid ws://"),
+            ("private.example.com", "is not a valid ws://"),
+            ("wss:private.example.com", "must use wss://"),
+            ("ws://private.example.com", "must use wss://; set relays."),
+            ("wss://private.onion", "must not have a .onion host"),
+        ] {
+            let error = validate_relay_config(&relays_with(url)).unwrap_err();
+            let error = error.to_string();
+            let expected = format!("Nostr error: Entry 2 of relays.clearnet {problem}");
+            assert!(error.starts_with(&expected), "{error}");
+            assert!(!error.contains("private"), "{error}");
+        }
+        for url in ["https://private.onion", "wss://private.example.com"] {
+            let problem = validate_onion_relay_url(url).unwrap_err();
+            assert!(!problem.contains("private"), "{problem}");
+        }
     }
 
     // ---- #122: onion relay URL validation (feature-independent parser) ----

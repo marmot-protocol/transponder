@@ -6,11 +6,10 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use tracing::{error, info, warn};
 
-use transponder::app::{
-    generate_keys, generate_push_v2_key, init_logging, run, run_healthcheck,
-    show_push_v2_public_key,
-};
+use transponder::app::run;
 use transponder::config::{AppConfig, unused_env_vars};
+use transponder::keys::{generate_keys, generate_push_v2_key, show_push_v2_public_key};
+use transponder::server::health::run_healthcheck;
 use transponder::telemetry;
 
 /// Transponder - Marmot Push v1 and v2 notification server.
@@ -91,7 +90,7 @@ async fn main() -> Result<()> {
     // The guard must stay in `main` so it outlives `run` and flushes GlitchTip events.
     let _glitchtip_guard = telemetry::init(&config.glitchtip)?;
 
-    init_logging(&config.logging)?;
+    telemetry::init_logging(&config.logging)?;
 
     for name in unused_env_vars(env::vars_os()) {
         warn!(
@@ -111,7 +110,8 @@ async fn main() -> Result<()> {
 
     let result = run(config).await;
     if let Err(error) = &result {
-        error!(error = %error, "Fatal error, shutting down");
+        // `{:#}` includes the causes.
+        error!(error = %format!("{error:#}"), "Fatal error, shutting down");
     }
     result
 }

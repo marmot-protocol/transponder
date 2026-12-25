@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use prometheus::{Encoder, TextEncoder};
 use serde::Serialize;
@@ -115,7 +116,7 @@ impl HealthServer {
     /// independent of `health.enabled`, so disabling the health endpoints
     /// cannot silently strand a running collector without a scrape endpoint.
     /// Only when both are disabled is nothing bound.
-    pub async fn bind(&self) -> Result<Option<TcpListener>> {
+    pub async fn bind(&self) -> std::io::Result<Option<TcpListener>> {
         let serve_health = self.config.enabled;
         let serve_metrics = self.metrics.is_enabled();
 
@@ -312,6 +313,26 @@ async fn metrics_handler(State(state): State<Arc<HealthState>>) -> impl IntoResp
         [("content-type", "text/plain; version=0.0.4")],
         buffer,
     )
+}
+
+/// Probe a Transponder health endpoint and return a non-zero exit on failure.
+pub async fn run_healthcheck(url: &str) -> anyhow::Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .context("Failed to create healthcheck client")?;
+
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("Failed to reach health endpoint at {url}"))?;
+
+    if response.status().is_success() {
+        return Ok(());
+    }
+
+    anyhow::bail!("Healthcheck failed with status {}", response.status())
 }
 
 #[cfg(test)]
@@ -1156,5 +1177,52 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    }
+
+    #[tokio::test]
+    async fn healthcheck_command_accepts_success_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/health", get(|| async { StatusCode::OK }));
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let result = run_healthcheck(&format!("http://{addr}/health")).await;
+
+        server.abort();
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn healthcheck_command_rejects_error_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/health",
+            get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "not ready") }),
+        );
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let result = run_healthcheck(&format!("http://{addr}/health")).await;
+
+        server.abort();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn healthcheck_command_reports_unreachable_endpoint() {
+        let result = run_healthcheck("http://127.0.0.1:1/health").await;
+
+        let error = result.expect_err("healthcheck should fail for unreachable endpoints");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to reach health endpoint at http://127.0.0.1:1/health")
+        );
     }
 }

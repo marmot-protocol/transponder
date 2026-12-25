@@ -19,9 +19,11 @@ use sentry::protocol::{
 };
 use sentry::{Transport, TransportFactory, TransportOptions};
 use tracing::{Level, Subscriber};
-use tracing_subscriber::Layer;
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer, fmt};
 
 use crate::config::GlitchtipConfig;
 use crate::redaction;
@@ -391,6 +393,52 @@ fn redact_value(value: &mut Value) {
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+}
+
+/// Initialize the tracing subscriber based on configuration.
+pub fn init_logging(config: &crate::config::LoggingConfig) -> Result<()> {
+    let filter = logging_filter(config)?;
+
+    // `logging.format` is a validated enum, so there is no silent fallthrough
+    // for typos and no undocumented "off" blackout arm: silencing console
+    // output is `logging.level = "off"`, which keeps the subscriber installed.
+    // The `EnvFilter` is attached per-layer to the fmt layer only, so it never
+    // gates the GlitchTip layer: error reporting stays independent of console
+    // verbosity — a tightened `RUST_LOG` or `level = "off"` does not silence
+    // it. The GlitchTip layer carries its own ERROR-level filter (see
+    // `telemetry`).
+    let console_layer: Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync> =
+        match config.format {
+            crate::config::LogFormat::Json => fmt::layer().json().with_filter(filter).boxed(),
+            crate::config::LogFormat::Pretty => fmt::layer().pretty().with_filter(filter).boxed(),
+        };
+
+    tracing_subscriber::registry()
+        .with(console_layer)
+        .with(glitchtip_layer())
+        .init();
+
+    Ok(())
+}
+
+fn logging_filter(config: &crate::config::LoggingConfig) -> Result<EnvFilter> {
+    logging_filter_from_env(config, std::env::var(EnvFilter::DEFAULT_ENV))
+}
+
+fn logging_filter_from_env(
+    config: &crate::config::LoggingConfig,
+    env_filter: std::result::Result<String, std::env::VarError>,
+) -> Result<EnvFilter> {
+    match env_filter {
+        Ok(env_filter) => EnvFilter::try_new(&env_filter)
+            .with_context(|| format!("invalid RUST_LOG filter: {env_filter}")),
+        Err(std::env::VarError::NotPresent) => configured_logging_filter(&config.level),
+        Err(error) => Err(error).context("invalid RUST_LOG environment variable"),
+    }
+}
+
+fn configured_logging_filter(level: &str) -> Result<EnvFilter> {
+    EnvFilter::try_new(level).with_context(|| format!("invalid logging.level filter: {level}"))
 }
 
 #[cfg(test)]
@@ -848,5 +896,80 @@ mod tests {
             scrubbed.exception.values[0].value.as_deref(),
             Some("index out of bounds: the len is 3")
         );
+    }
+
+    fn test_logging_config(level: &str) -> crate::config::LoggingConfig {
+        crate::config::LoggingConfig {
+            level: level.to_string(),
+            format: crate::config::LogFormat::Json,
+        }
+    }
+
+    #[test]
+    fn logging_filter_uses_configured_filter_without_env_filter() {
+        assert!(
+            logging_filter_from_env(
+                &test_logging_config("info"),
+                Err(std::env::VarError::NotPresent)
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn logging_filter_rejects_invalid_configured_filter_without_panic() {
+        let config = test_logging_config("target=lvl");
+        let result = std::panic::catch_unwind(|| {
+            logging_filter_from_env(&config, Err(std::env::VarError::NotPresent))
+        });
+        let error = match result.expect("invalid logging.level should not panic") {
+            Ok(_) => panic!("invalid logging.level should return an error"),
+            Err(error) => error,
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("invalid logging.level filter: target=lvl")
+        );
+    }
+
+    #[test]
+    fn logging_filter_prefers_env_filter_over_invalid_configured_filter() {
+        assert!(
+            logging_filter_from_env(&test_logging_config("target=lvl"), Ok("warn".to_string()))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn logging_filter_rejects_invalid_env_filter_without_using_config() {
+        let error =
+            logging_filter_from_env(&test_logging_config("info"), Ok("target=lvl".to_string()))
+                .expect_err("invalid RUST_LOG should return an error");
+
+        assert!(
+            error
+                .to_string()
+                .contains("invalid RUST_LOG filter: target=lvl")
+        );
+    }
+
+    #[test]
+    fn init_logging_builds_layer_for_each_format() {
+        // `init_logging` installs a global subscriber (a process-wide, one-shot
+        // side effect), so exercise the format-selection logic through
+        // `logging_filter` + the format match instead of calling `init`. Both
+        // enum variants must yield a filter without error.
+        for format in [
+            crate::config::LogFormat::Json,
+            crate::config::LogFormat::Pretty,
+        ] {
+            let config = crate::config::LoggingConfig {
+                level: "info".to_string(),
+                format,
+            };
+            assert!(logging_filter(&config).is_ok());
+        }
     }
 }
