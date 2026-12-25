@@ -26,9 +26,6 @@ const FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 /// Type URL used by FCM v1 to carry provider-specific error codes.
 const FCM_ERROR_DETAIL_TYPE: &str = "type.googleapis.com/google.firebase.fcm.v1.FcmError";
 
-/// FCM provider-specific error code for an unregistered/dead device token.
-const FCM_ERROR_UNREGISTERED: &str = "UNREGISTERED";
-
 /// Fallback access token lifetime (50 minutes) used when the provider omits expiry.
 const TOKEN_LIFETIME: Duration = Duration::from_secs(50 * 60);
 
@@ -164,47 +161,8 @@ struct FcmErrorDetail {
     error_code: Option<String>,
 }
 
-/// Classification of an FCM error response.
-///
-/// FCM returns `400 INVALID_ARGUMENT` both for a genuinely malformed/expired
-/// token and for malformed payloads or other request-construction errors, and
-/// returns `404 NOT_FOUND` both for an unregistered token *and* for a
-/// wrong/typoed `project_id` in the `/v1/projects/{project_id}/messages:send`
-/// path. Collapsing those into "token dead" would silently drop every
-/// notification on a single config mistake *and* unregister healthy device
-/// tokens, so token death must be signalled explicitly. See issue #111.
-#[derive(Debug, PartialEq, Eq)]
-enum FcmClassification {
-    /// The provider explicitly reported the token as unregistered; the token
-    /// should be treated as dead.
-    TokenDead,
-    /// A configuration, payload, or path error that is permanent for this
-    /// provider but unrelated to the device token; must surface as an error
-    /// rather than evicting the token.
-    Permanent,
-}
-
-/// Classify an FCM error response as either an unregistered (dead) token or a
-/// permanent provider/configuration error.
-///
-/// The provider-specific `google.firebase.fcm.v1.FcmError.errorCode` detail is
-/// the discriminator for token death. The generic top-level status can be
-/// `NOT_FOUND` for both unregistered tokens and wrong-project misconfiguration,
-/// so it is not enough by itself.
-#[must_use]
-fn classify_fcm_error(error: &FcmError) -> FcmClassification {
-    let token_unregistered = error.details.iter().any(|detail| {
-        detail.type_url.as_deref() == Some(FCM_ERROR_DETAIL_TYPE)
-            && detail.error_code.as_deref() == Some(FCM_ERROR_UNREGISTERED)
-    });
-
-    if token_unregistered {
-        FcmClassification::TokenDead
-    } else {
-        FcmClassification::Permanent
-    }
-}
-
+/// FCM's own error code, which says more than the HTTP status or the generic
+/// `status`: both are the same for an unregistered token and a wrong project ID.
 fn fcm_provider_error_code(error: &FcmError) -> Option<&str> {
     error.details.iter().find_map(|detail| {
         if detail.type_url.as_deref() == Some(FCM_ERROR_DETAIL_TYPE) {
@@ -646,46 +604,79 @@ impl FcmClient {
             })
     }
 
-    /// Parse an FCM error response and classify it as a dead token or a
-    /// permanent error.
+    /// Handle a rejected request.
     ///
-    /// `default_status` is used when the body cannot be parsed (e.g. an empty
-    /// or non-JSON body, or a body exceeding the bounded read limit), preserving
-    /// the provider's HTTP-status-implied default classification. Only a
-    /// provider-specific FCM detail with
-    /// `errorCode: "UNREGISTERED"` is treated as a dead device token; every
-    /// other response — including `INVALID_ARGUMENT` and `NOT_FOUND` (which can
-    /// mean a misconfigured project ID) — is surfaced as a permanent error so a
-    /// healthy token is not evicted. See issue #111.
-    async fn classify_error_response(
+    /// A sender picks the device token, so an error about the token says nothing
+    /// about this server and must not count against readiness. Only FCM's own
+    /// error code tells the two apart: a token of another Firebase project gets
+    /// the same `403` as a service account without permission.
+    async fn handle_rejection(
         &self,
         response: reqwest::Response,
-        default_code: u32,
-        default_status: &str,
+        access_token: &str,
     ) -> SendAttemptResult {
-        let error = Self::parse_error_response(response, default_code, default_status).await;
+        let http_status = response.status().as_u16();
+        let default_status = match http_status {
+            400 => "INVALID_ARGUMENT",
+            401 => "UNAUTHENTICATED",
+            403 => "PERMISSION_DENIED",
+            _ => "NOT_FOUND",
+        };
+        let error = Self::parse_error_response(response, http_status.into(), default_status).await;
+        let error = &error.error;
 
-        match classify_fcm_error(&error.error) {
-            FcmClassification::TokenDead => {
-                debug!(status = %error.error.status, "FCM token unregistered");
+        match (fcm_provider_error_code(error), http_status) {
+            (Some("UNREGISTERED"), _) => {
+                debug!(status = %error.status, "FCM token unregistered");
                 SendAttemptResult::Success(false)
             }
-            FcmClassification::Permanent if error.error.status == "INVALID_ARGUMENT" => {
-                // A 400 INVALID_ARGUMENT is scoped to this token/request. It
-                // must not become a provider-wide readiness failure that an
-                // anonymous sender can trigger.
-                debug!(status = %error.error.status, "FCM rejected invalid token/request");
-                SendAttemptResult::Success(false)
-            }
-            FcmClassification::Permanent => {
+            (Some("SENDER_ID_MISMATCH"), _) => {
                 warn!(
-                    status = %error.error.status,
-                    message = %error.error.message,
+                    "FCM rejected a device token of another Firebase project; if this happens for every push, check the service account and fcm.project_id"
+                );
+                SendAttemptResult::Success(false)
+            }
+            (Some("THIRD_PARTY_AUTH_ERROR"), _) => {
+                warn!(
+                    "FCM rejected an iOS or web device token; to push to those through FCM, add APNs or web push credentials to the Firebase project"
+                );
+                SendAttemptResult::Success(false)
+            }
+            _ if error.status == "INVALID_ARGUMENT" => {
+                debug!(status = %error.status, "FCM rejected invalid token/request");
+                SendAttemptResult::Success(false)
+            }
+            (_, 401) => {
+                // Evict the rejected credential and ask the retry engine to
+                // retry once with a freshly minted one (issue #85).
+                self.token_cache
+                    .invalidate_if_matches(access_token, Duration::ZERO)
+                    .await;
+                debug!("FCM authentication error; will retry once with a fresh token");
+                SendAttemptResult::AuthRejected(Error::Fcm("Authentication error".to_string()))
+            }
+            (error_code, 403) => {
+                // Project or service-account authorization failure: a
+                // provider-wide configuration outage.
+                warn!(
+                    status = %error.status,
+                    fcm_error_code = error_code.unwrap_or("unknown"),
+                    "FCM permission denied"
+                );
+                SendAttemptResult::Permanent(Error::Fcm(format!(
+                    "FCM permission denied: {} (check Cloud Messaging API enablement / service-account IAM)",
+                    fcm_error_summary(error)
+                )))
+            }
+            _ => {
+                warn!(
+                    status = %error.status,
+                    message = %error.message,
                     "FCM rejected request (configuration or request error)"
                 );
                 SendAttemptResult::Permanent(Error::Fcm(format!(
                     "Bad request: {}",
-                    fcm_error_summary(&error.error)
+                    fcm_error_summary(error)
                 )))
             }
         }
@@ -706,37 +697,7 @@ impl FcmClient {
                 debug!(status = status.as_u16(), "FCM notification accepted");
                 SendAttemptResult::Success(true)
             }
-            400 => {
-                self.classify_error_response(response, 400, "INVALID_ARGUMENT")
-                    .await
-            }
-            401 => {
-                // Auth error. FCM 401 is unambiguously an auth failure (unlike
-                // APNs 403, which overloads auth and config), so evict the
-                // cached token unconditionally and ask the retry engine to
-                // retry once with a freshly minted token (issue #85).
-                self.token_cache.invalidate_if_matches(access_token).await;
-                debug!("FCM authentication error; will retry once with a fresh token");
-                SendAttemptResult::AuthRejected(Error::Fcm("Authentication error".to_string()))
-            }
-            403 => {
-                // Project or service-account authorization failure. This is a
-                // provider-wide configuration outage, not a dead device token.
-                let error = Self::parse_error_response(response, 403, "PERMISSION_DENIED").await;
-                warn!(
-                    status = %error.error.status,
-                    fcm_error_code = fcm_provider_error_code(&error.error).unwrap_or("unknown"),
-                    "FCM permission denied"
-                );
-                SendAttemptResult::Permanent(Error::Fcm(format!(
-                    "FCM permission denied: {} (check Cloud Messaging API enablement / service-account IAM)",
-                    fcm_error_summary(&error.error)
-                )))
-            }
-            404 => {
-                self.classify_error_response(response, 404, "NOT_FOUND")
-                    .await
-            }
+            400 | 401 | 403 | 404 => self.handle_rejection(response, access_token).await,
             408 => {
                 // Request timeout - retriable. Honor Retry-After if present.
                 let retry_after = retry::retry_after_from_headers(response.headers());
@@ -1320,77 +1281,6 @@ mod tests {
         assert_eq!(response.status(), 404);
     }
 
-    #[test]
-    fn test_classify_fcm_error_unregistered_detail_is_token_dead() {
-        let error = FcmError {
-            code: 404,
-            message: "Requested entity was not found.".to_string(),
-            status: "NOT_FOUND".to_string(),
-            details: vec![FcmErrorDetail {
-                type_url: Some(FCM_ERROR_DETAIL_TYPE.to_string()),
-                error_code: Some(FCM_ERROR_UNREGISTERED.to_string()),
-            }],
-        };
-
-        assert_eq!(classify_fcm_error(&error), FcmClassification::TokenDead);
-    }
-
-    #[test]
-    fn test_classify_fcm_error_other_statuses_are_permanent() {
-        // INVALID_ARGUMENT, NOT_FOUND (wrong project), and unknown statuses must
-        // NOT evict the token unless FCM supplies the provider-specific
-        // UNREGISTERED detail.
-        for status in [
-            "INVALID_ARGUMENT",
-            "NOT_FOUND",
-            "PERMISSION_DENIED",
-            "SENDER_ID_MISMATCH",
-            "Unknown",
-            "SOME_FUTURE_STATUS",
-        ] {
-            let error = FcmError {
-                code: 400,
-                message: "test error message".to_string(),
-                status: status.to_string(),
-                details: Vec::new(),
-            };
-
-            assert_eq!(
-                classify_fcm_error(&error),
-                FcmClassification::Permanent,
-                "status {status} should be classified as a permanent error"
-            );
-        }
-
-        let wrong_detail_type = FcmError {
-            code: 404,
-            message: "Requested entity was not found.".to_string(),
-            status: "NOT_FOUND".to_string(),
-            details: vec![FcmErrorDetail {
-                type_url: Some("type.googleapis.com/google.rpc.BadRequest".to_string()),
-                error_code: Some(FCM_ERROR_UNREGISTERED.to_string()),
-            }],
-        };
-        assert_eq!(
-            classify_fcm_error(&wrong_detail_type),
-            FcmClassification::Permanent
-        );
-
-        let different_fcm_error_code = FcmError {
-            code: 403,
-            message: "Sender ID mismatch".to_string(),
-            status: "PERMISSION_DENIED".to_string(),
-            details: vec![FcmErrorDetail {
-                type_url: Some(FCM_ERROR_DETAIL_TYPE.to_string()),
-                error_code: Some("SENDER_ID_MISMATCH".to_string()),
-            }],
-        };
-        assert_eq!(
-            classify_fcm_error(&different_fcm_error_code),
-            FcmClassification::Permanent
-        );
-    }
-
     #[tokio::test]
     async fn test_handle_response_records_per_attempt_status_not_duration() {
         // Metric layering (issue #168): handle_response records only the
@@ -1641,17 +1531,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_handle_response_404_unregistered_detail_is_token_dead() {
+    async fn errors_about_the_device_token_are_not_provider_failures() {
+        let config = serde_json::from_str("{}").unwrap();
+        let client = FcmClient::mock(config, false);
+        client
+            .seed_token("access-token", SystemTime::now() + TOKEN_LIFETIME)
+            .await;
+        for (status, error_code) in [
+            (404, "UNREGISTERED"),
+            (403, "SENDER_ID_MISMATCH"),
+            (401, "THIRD_PARTY_AUTH_ERROR"),
+        ] {
+            let body = serde_json::json!({ "error": {
+                "code": status, "message": "", "status": "",
+                "details": [{ "@type": FCM_ERROR_DETAIL_TYPE, "errorCode": error_code }],
+            }});
+            let response = axum::http::Response::builder().status(status);
+            let response = response.body(body.to_string()).unwrap().into();
+
+            let result = client.handle_response(response, "access-token").await;
+
+            assert!(
+                matches!(result, SendAttemptResult::Success(false)),
+                "{error_code}: {result:?}"
+            );
+        }
+        assert_eq!(
+            client.cached_token_value().await.as_deref(),
+            Some("access-token"),
+            "the server's own credential is fine"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_fcm_error_code_is_a_provider_failure() {
+        let body = serde_json::json!({ "error": {
+            "code": 403, "message": "", "status": "PERMISSION_DENIED",
+            "details": [{ "@type": FCM_ERROR_DETAIL_TYPE, "errorCode": "NEW_ERROR" }],
+        }});
+
+        let result = fcm_error_result_with_body(403, body).await;
+
+        assert!(matches!(
+            result,
+            SendAttemptResult::Permanent(Error::Fcm(ref message)) if message.contains("NEW_ERROR")
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_handle_response_404_unregistered_without_fcm_detail_is_permanent_error() {
+        // Only FCM's own detail says that the token is dead. The generic status
+        // and details of other types do not.
         let result = fcm_error_result_with_body(
             404,
             serde_json::json!({
                 "error": {
                     "code": 404,
                     "message": "Requested entity was not found.",
-                    "status": "NOT_FOUND",
+                    "status": "UNREGISTERED",
                     "details": [
                         {
-                            "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+                            "@type": "type.googleapis.com/google.rpc.BadRequest",
                             "errorCode": "UNREGISTERED"
                         }
                     ]
@@ -1659,14 +1599,6 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(result, SendAttemptResult::Success(false)));
-    }
-
-    #[tokio::test]
-    async fn test_handle_response_404_unregistered_status_without_detail_is_permanent_error() {
-        // The generic top-level status is not the FCM provider-specific token
-        // death discriminator; a 404 needs the FcmError detail to evict.
-        let result = fcm_error_result(404, "UNREGISTERED").await;
         assert!(matches!(
             result,
             SendAttemptResult::Permanent(Error::Fcm(ref message))
@@ -1740,18 +1672,18 @@ mod tests {
     async fn test_handle_response_403_permission_denied_is_permanent_error() {
         // PERMISSION_DENIED is a project/service-account configuration outage,
         // not a dead device token. Preserve the provider status/message/code so
-        // operators can distinguish IAM, API-disabled, and sender-mismatch cases.
+        // operators can distinguish IAM and API-disabled cases.
         let result = fcm_error_result_with_body(
             403,
             serde_json::json!({
                 "error": {
                     "code": 403,
-                    "message": "Sender ID mismatch.",
+                    "message": "Permission denied on resource project.",
                     "status": "PERMISSION_DENIED",
                     "details": [
                         {
-                            "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
-                            "errorCode": "SENDER_ID_MISMATCH"
+                            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                            "reason": "IAM_PERMISSION_DENIED"
                         }
                     ]
                 }
@@ -1763,8 +1695,7 @@ mod tests {
             SendAttemptResult::Permanent(Error::Fcm(ref message))
                 if message.contains("permission denied")
                     && message.contains("PERMISSION_DENIED")
-                    && message.contains("Sender ID mismatch")
-                    && message.contains("SENDER_ID_MISMATCH")
+                    && message.contains("Permission denied on resource project")
                     && message.contains("Cloud Messaging API")
         ));
     }

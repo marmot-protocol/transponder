@@ -23,6 +23,13 @@ const TOKEN_LIFETIME: Duration = Duration::from_secs(50 * 60);
 /// APNs JWT expiration time (1 hour, Apple's maximum).
 const TOKEN_EXPIRATION_SECS: u64 = 3600;
 
+/// Youngest JWT that may be replaced when APNs rejects it.
+///
+/// Apple: "Update the authentication token no more than once every 20 minutes."
+/// A younger one is not stale: the key, key ID or team ID is wrong, and APNs
+/// would reject a new JWT too.
+const MIN_REPLACEABLE_JWT_AGE: Duration = Duration::from_secs(20 * 60);
+
 /// JWT claims for APNs authentication.
 #[derive(Debug, Serialize)]
 struct ApnsClaims {
@@ -122,41 +129,6 @@ impl ApnsRequestParts {
 #[derive(Debug, Deserialize)]
 struct ApnsErrorResponse {
     reason: String,
-}
-
-/// Classification of an APNs `400 Bad Request` `reason`.
-///
-/// APNs returns `400` both for a genuinely dead device token and for
-/// server-side misconfiguration (bad topic, bad priority, malformed payload,
-/// etc.). Collapsing every `400` into "token dead" would silently drop every
-/// notification on a single config mistake *and* unregister healthy device
-/// tokens, so the two cases must be distinguished. See issue #111.
-#[derive(Debug, PartialEq, Eq)]
-enum Apns400Classification {
-    /// The provider explicitly identified the device token as invalid for this
-    /// app; the token should be treated as dead.
-    TokenDead,
-    /// A configuration or request-construction error that is permanent for this
-    /// provider but unrelated to the device token; must surface as an error
-    /// rather than evicting the token.
-    Permanent,
-}
-
-/// Classify an APNs `400` `reason` as either a dead device token or a
-/// permanent provider/configuration error.
-///
-/// Only `BadDeviceToken` and `Unregistered` unambiguously indicate that the
-/// device token itself is invalid. `DeviceTokenNotForTopic` can also mean this
-/// server is sending every request with the wrong `apns-topic`/bundle ID, so it
-/// is treated as a permanent provider/configuration error rather than evicting
-/// otherwise-healthy tokens. Every other reason (and any unrecognised reason)
-/// is also a permanent error.
-#[must_use]
-fn classify_apns_400(reason: &str) -> Apns400Classification {
-    match reason {
-        "BadDeviceToken" | "Unregistered" => Apns400Classification::TokenDead,
-        _ => Apns400Classification::Permanent,
-    }
 }
 
 /// Whether an APNs `403` `reason` indicates the provider *token* (JWT) is the
@@ -437,33 +409,39 @@ impl ApnsClient {
                     .unwrap_or(ApnsErrorResponse {
                         reason: "Unknown".to_string(),
                     });
-                match classify_apns_400(&error.reason) {
-                    Apns400Classification::TokenDead => {
+                match error.reason.as_str() {
+                    // A sender picks the device token, so an error about it says
+                    // nothing about this server and must not count against
+                    // readiness.
+                    reason @ ("BadDeviceToken" | "Unregistered") => {
                         debug!(
                             payload_mode = %self.config.payload_mode,
-                            reason = %error.reason,
+                            reason,
                             "APNs bad device token"
                         );
                         SendAttemptResult::Success(false)
                     }
-                    Apns400Classification::Permanent => {
+                    "DeviceTokenNotForTopic" => {
+                        warn!(
+                            topic = %self.config.bundle_id,
+                            "APNs rejected a device token of another app; if this happens for every push, check apns.bundle_id"
+                        );
+                        SendAttemptResult::Success(false)
+                    }
+                    reason => {
                         // Configuration/request error (e.g. BadTopic, MissingTopic,
                         // BadPriority): surface as a permanent error instead of
-                        // silently dropping the notification and evicting the token.
+                        // silently dropping the notification.
                         warn!(
                             payload_mode = %self.config.payload_mode,
-                            reason = %error.reason,
+                            reason,
                             "APNs rejected request (configuration or request error)"
                         );
-                        SendAttemptResult::Permanent(Error::Apns(format!(
-                            "Bad request: {}",
-                            error.reason
-                        )))
+                        SendAttemptResult::Permanent(Error::Apns(format!("Bad request: {reason}")))
                     }
                 }
             }
             403 => {
-                let retry_after = retry::retry_after_from_headers(response.headers());
                 // Parse the reason BEFORE deciding whether to evict. Only a
                 // genuine provider-token reason (ExpiredProviderToken /
                 // InvalidProviderToken) means the JWT is the problem; every
@@ -477,22 +455,14 @@ impl ApnsClient {
                         reason: "Unknown".to_string(),
                     });
                 let apns_error = Error::Apns(format!("Authentication error: {}", error.reason));
-                if error.reason == "TooManyProviderTokenUpdates" {
-                    // This is provider backpressure, not a bad key. Reuse the
-                    // cached JWT and retry with bounded backoff.
-                    debug!(
-                        payload_mode = %self.config.payload_mode,
-                        "APNs throttled provider-token updates"
-                    );
-                    SendAttemptResult::Retriable {
-                        status_code: 403,
-                        retry_after,
-                    }
-                } else if is_apns_jwt_reason(&error.reason) {
-                    // The cached JWT is stale/invalid: evict it (gated on it
-                    // still being the failing token) and ask the retry engine
-                    // to retry once with a freshly minted JWT (issue #85).
-                    self.token_cache.invalidate_if_matches(auth_token).await;
+                if is_apns_jwt_reason(&error.reason)
+                    && self
+                        .token_cache
+                        .invalidate_if_matches(auth_token, MIN_REPLACEABLE_JWT_AGE)
+                        .await
+                {
+                    // The JWT may be stale: ask the retry engine to retry once
+                    // with a freshly minted one (issue #85).
                     debug!(
                         payload_mode = %self.config.payload_mode,
                         reason = %error.reason,
@@ -500,13 +470,12 @@ impl ApnsClient {
                     );
                     SendAttemptResult::AuthRejected(apns_error)
                 } else {
-                    // Non-JWT 403: do not touch the cache, and surface as a
-                    // permanent error so a config fault is not mistaken for a
-                    // recoverable auth rejection.
+                    // Another JWT cannot help: surface as a permanent error so a
+                    // config fault is not mistaken for a recoverable rejection.
                     warn!(
                         payload_mode = %self.config.payload_mode,
                         reason = %error.reason,
-                        "APNs rejected request (non-token 403: configuration/environment error)"
+                        "APNs rejected request (key, configuration or environment error)"
                     );
                     SendAttemptResult::Permanent(apns_error)
                 }
@@ -1094,42 +1063,6 @@ mod tests {
         assert_eq!(body.reason, "BadDeviceToken");
     }
 
-    #[test]
-    fn test_classify_apns_400_token_dead_reasons() {
-        // Only genuine device-token rejections should evict the token.
-        assert_eq!(
-            classify_apns_400("BadDeviceToken"),
-            Apns400Classification::TokenDead
-        );
-        assert_eq!(
-            classify_apns_400("Unregistered"),
-            Apns400Classification::TokenDead
-        );
-    }
-
-    #[test]
-    fn test_classify_apns_400_configuration_reasons_are_permanent() {
-        // Configuration / request-construction errors must NOT evict the token.
-        for reason in [
-            "BadTopic",
-            "MissingTopic",
-            "DeviceTokenNotForTopic",
-            "TopicDisallowed",
-            "BadPriority",
-            "BadExpirationDate",
-            "PayloadEmpty",
-            "BadMessageId",
-            "Unknown",
-            "SomeFutureReason",
-        ] {
-            assert_eq!(
-                classify_apns_400(reason),
-                Apns400Classification::Permanent,
-                "reason {reason} should be classified as a permanent error"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn test_handle_response_records_per_attempt_status_not_duration() {
         // Metric layering (issue #168): handle_response runs once per HTTP
@@ -1258,21 +1191,43 @@ mod tests {
         client.handle_response(response, "test-token").await
     }
 
-    #[tokio::test]
-    async fn test_handle_response_400_bad_device_token_is_token_dead() {
-        // BadDeviceToken must continue to signal token death.
-        let result = apns_400_result("BadDeviceToken").await;
-        assert!(matches!(result, SendAttemptResult::Success(false)));
+    /// An APNs error response.
+    fn rejection(status: u16, reason: &str) -> reqwest::Response {
+        let body = serde_json::json!({ "reason": reason }).to_string();
+        let response = axum::http::Response::builder().status(status);
+        response.body(body).unwrap().into()
     }
 
     #[tokio::test]
-    async fn test_handle_response_400_device_token_not_for_topic_is_permanent_error() {
-        let result = apns_400_result("DeviceTokenNotForTopic").await;
-        assert!(matches!(
-            result,
-            SendAttemptResult::Permanent(Error::Apns(ref message))
-                if message.contains("DeviceTokenNotForTopic")
-        ));
+    async fn errors_about_the_device_token_are_not_provider_failures() {
+        let client = ApnsClient::mock(test_config(), false);
+        for reason in ["BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"] {
+            let result = client.handle_response(rejection(400, reason), "jwt").await;
+            assert!(
+                matches!(result, SendAttemptResult::Success(false)),
+                "{reason}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_jwt_is_replaced_once_it_is_20_minutes_old() {
+        for reason in ["InvalidProviderToken", "ExpiredProviderToken"] {
+            let client = ApnsClient::mock(test_config(), false);
+            for jwt in ["first", "replacement"] {
+                let expires_at = SystemTime::now() + TOKEN_LIFETIME;
+                client.seed_token(jwt, expires_at).await;
+                for (minutes_later, replaced) in [(0, false), (19, false), (1, true)] {
+                    tokio::time::advance(Duration::from_secs(minutes_later * 60)).await;
+
+                    let result = client.handle_response(rejection(403, reason), jwt).await;
+
+                    let retried = matches!(result, SendAttemptResult::AuthRejected(_));
+                    assert_eq!(retried, replaced, "{reason}: {result:?}");
+                    assert_eq!(client.cached_token_value().await.is_none(), replaced);
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -1554,43 +1509,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_jwt_reason_403_evicts_and_asks_for_a_fresh_token_retry() {
-        // A provider-token 403 (ExpiredProviderToken) means the cached JWT is
-        // the problem: evict it (issue #145) and return AuthRejected so the
-        // retry engine retries once with a fresh JWT (issue #85).
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
-                "reason": "ExpiredProviderToken"
-            })))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let client = ApnsClient::mock(test_config(), false);
-        client
-            .seed_token("poisoned-jwt", SystemTime::now() + TOKEN_LIFETIME)
-            .await;
-
-        let response = Client::new()
-            .post(format!("{}/3/device/{}", mock_server.uri(), "deadbeef1234"))
-            .send()
-            .await
-            .unwrap();
-
-        let result = client.handle_response(response, "poisoned-jwt").await;
-
-        assert!(matches!(
-            result,
-            SendAttemptResult::AuthRejected(Error::Apns(ref message))
-                if message.contains("ExpiredProviderToken")
-        ));
-        assert_eq!(client.cached_token_value().await, None);
-    }
-
-    #[tokio::test]
     async fn test_non_jwt_403_does_not_evict_and_is_permanent() {
         // A non-token 403 (BadCertificateEnvironment) is a static
         // misconfiguration: the cached JWT must survive (no re-sign stampede,
@@ -1636,7 +1554,7 @@ mod tests {
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(
-                ResponseTemplate::new(403)
+                ResponseTemplate::new(429)
                     .insert_header("retry-after", "2")
                     .set_body_json(serde_json::json!({
                         "reason": "TooManyProviderTokenUpdates"
@@ -1656,7 +1574,7 @@ mod tests {
         assert!(matches!(
             result,
             SendAttemptResult::Retriable {
-                status_code: 403,
+                status_code: 429,
                 retry_after: Some(delay)
             } if delay == Duration::from_secs(2)
         ));
