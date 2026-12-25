@@ -137,11 +137,6 @@ impl<G> TokenCache<G> {
         }
     }
 
-    /// The provider-specific generator (for configuration checks).
-    pub(crate) fn generator(&self) -> &G {
-        &self.generator
-    }
-
     /// Return a clone of the cached credential if it is still valid.
     async fn read_valid(&self) -> Option<Zeroizing<String>> {
         let cached = self.cached.read().await;
@@ -276,11 +271,6 @@ impl<G: AuthTokenGenerator> TokenCache<G> {
 
 #[cfg(test)]
 impl<G> TokenCache<G> {
-    /// Mutable access to the generator for test configuration.
-    pub(crate) fn generator_mut(&mut self) -> &mut G {
-        &mut self.generator
-    }
-
     /// Seed a credential using the standard 60s refresh window (test setup).
     /// This can represent an older credential already due for refresh.
     pub(crate) async fn seed(&self, token: &str, expires_at: SystemTime) {
@@ -473,8 +463,8 @@ mod tests {
             SystemTime::now() - Duration::from_secs(1);
         let gate = Arc::new(Semaphore::new(0));
         let started = Arc::new(Semaphore::new(0));
-        cache.generator_mut().gate = Some(gate.clone());
-        cache.generator_mut().started = Some(started.clone());
+        cache.generator.gate = Some(gate.clone());
+        cache.generator.started = Some(started.clone());
         let cache = Arc::new(cache);
         let refresher = {
             let cache = cache.clone();

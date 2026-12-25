@@ -268,12 +268,12 @@ impl LaneState {
             drop(request);
 
             let failure = match result {
-                SendAttemptResult::Success(true) => {
+                SendAttemptResult::Sent => {
                     self.health.record_processed();
                     return Ok(());
                 }
                 // The provider let the server in and looked at the push.
-                SendAttemptResult::Success(false) => {
+                SendAttemptResult::InvalidToken => {
                     self.health.record_processed();
                     return Err("invalid_token");
                 }
@@ -407,11 +407,11 @@ mod tests {
     }
 
     fn sent() -> SendAttemptResult {
-        SendAttemptResult::Success(true)
+        SendAttemptResult::Sent
     }
 
     fn invalid_token() -> SendAttemptResult {
-        SendAttemptResult::Success(false)
+        SendAttemptResult::InvalidToken
     }
 
     fn try_again(status: StatusCode, retry_after: Option<u64>) -> SendAttemptResult {

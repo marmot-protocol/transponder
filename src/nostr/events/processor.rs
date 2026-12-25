@@ -947,22 +947,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_process_valid_gift_wrap_event() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        let event =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-
-        let processor = create_processor(&server_keys);
-        let result = processor.process(&event).await;
-
-        assert!(result.is_ok());
-        assert!(result.unwrap());
-    }
-
-    #[tokio::test]
     async fn test_process_valid_gift_wrap_event_records_metrics() {
         let server_keys = Keys::generate();
         let sender_keys = Keys::generate();
@@ -1656,20 +1640,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_process_multi_token_notification() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        let event = scenarios::multi_token_notification(&server_keys, &sender_keys).await;
-
-        let processor = create_processor(&server_keys);
-        let result = processor.process(&event).await;
-
-        assert!(result.is_ok());
-        assert!(result.unwrap());
-    }
-
-    #[tokio::test]
     async fn test_process_non_gift_wrap_event_fails() {
         let server_keys = Keys::generate();
         let some_keys = Keys::generate();
@@ -1706,25 +1676,6 @@ mod tests {
         // Now cleanup should remove it
         processor.cleanup().await;
         assert!(!processor.is_duplicate(&TriggerKey::v1([0; 32])).await);
-    }
-
-    #[tokio::test]
-    async fn test_fcm_token_processing() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        let event = scenarios::single_fcm_notification(
-            &server_keys,
-            &sender_keys,
-            "fcm-device-token-12345",
-        )
-        .await;
-
-        let processor = create_processor(&server_keys);
-        let result = processor.process(&event).await;
-
-        assert!(result.is_ok());
-        assert!(result.unwrap());
     }
 
     #[tokio::test]
@@ -3051,6 +3002,7 @@ mod tests {
         use crate::crypto::ServerKemKeypair;
         use crate::crypto::token_v2::ENCRYPTED_TOKEN_V2_SIZE;
         use crate::test_metrics::has_family;
+        use crate::test_support::{devices_asked_for, dispatcher_sending_to, provider_server};
         use crate::test_vectors::{
             GiftWrapBuilder, TestToken, TokenEncryptorV2, random_v2_padding_chunk, trigger_content,
         };
@@ -3331,7 +3283,7 @@ mod tests {
         /// `marmot-push-v2` sender (sealed tokens, padding chunk, rumor, and
         /// NIP-59 wrap). See the fixture's `_comment` for provenance.
         #[tokio::test]
-        async fn mdk_built_trigger_dispatches_both_tokens() {
+        async fn mdk_built_trigger_reaches_both_devices() {
             let fixture: serde_json::Value = serde_json::from_str(include_str!(
                 "../../crypto/fixtures/mdk_push_v2_interop.json"
             ))
@@ -3360,10 +3312,19 @@ mod tests {
             assert_eq!(*fcm.device_token, field("fcm_token").into_bytes());
 
             let event = Event::from_json(fixture["gift_wrap"].to_string()).unwrap();
-            let (processor, metrics) = processor(&server_keys, Some(keyring));
+            let (mut processor, metrics) = processor(&server_keys, Some(keyring));
+            let provider = provider_server(Duration::ZERO).await;
+            let dispatcher = dispatcher_sending_to(&provider, &provider, metrics.clone()).await;
+            processor.push_dispatcher = Arc::new(dispatcher);
             assert!(processor.process(&event).await.unwrap());
-            assert_eq!(dispatched(&metrics, "apns"), 1.0);
-            assert_eq!(dispatched(&metrics, "fcm"), 1.0);
+            processor.push_dispatcher.wait_for_completion().await;
+            assert_eq!(
+                devices_asked_for(&provider).await,
+                [
+                    format!("/3/device/{}", field("apns_token_hex")),
+                    field("fcm_token"),
+                ]
+            );
             // MDK's padding chunk was discarded through the per-chunk path.
             assert_eq!(
                 counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),

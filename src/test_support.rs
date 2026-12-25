@@ -2,19 +2,25 @@
 //! log capture.
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
+use jsonwebtoken::EncodingKey;
 use tempfile::NamedTempFile;
 use tracing::level_filters::LevelFilter;
 use tracing::subscriber::{DefaultGuard, set_default};
 use tracing::{Dispatch, Level};
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, ResponseTemplate};
 use zeroize::Zeroizing;
 
-use crate::config::{ApnsConfig, ApnsEnvironment, FcmConfig, ServerConfig};
+use crate::config::{ApnsConfig, ApnsEnvironment, ServerConfig};
 use crate::defaults::{
     DEFAULT_DEDUP_RETENTION_SECS, DEFAULT_MAX_DEDUP_CACHE_SIZE, DEFAULT_MAX_SIZE,
     DEFAULT_MAX_TOKENS_PER_EVENT, DEFAULT_RATE_LIMIT_PER_HOUR, DEFAULT_RATE_LIMIT_PER_MINUTE,
 };
-use crate::push::{ApnsClient, FcmClient};
+use crate::metrics::Metrics;
+use crate::push::fcm::ServiceAccount;
+use crate::push::{ApnsClient, FcmClient, PushDispatcher};
 
 /// Return a [`ServerConfig`] populated with production-default tuning values.
 #[must_use]
@@ -50,13 +56,42 @@ pub fn server_config_with(
     config
 }
 
-/// An APNs client that never reaches Apple.
-///
-/// Its key cannot sign a token, so every push fails before it is sent. To see a
-/// request, give the client a token and the address of a mock server.
+/// A key for APNs that only tests use.
+pub const APNS_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgevZzL1gdAFr88hb2
+OF/2NxApJCzGCEDdfSp6VQO30hyhRANCAAQRWz+jn65BtOMvdyHKcvjBeBSDZH2r
+1RTwjmYSi9R/zpBnuQ4EiMnCqfMPWiZqB4QdbAd0E7oH50VpuZ1P087G
+-----END PRIVATE KEY-----";
+
+/// The key of a service account that only tests use.
+const SERVICE_ACCOUNT_KEY: &str = include_str!("push/fixtures/service_account_key.txt");
+
+/// A file with this content.
 #[must_use]
-pub fn mock_apns() -> ApnsClient {
-    let config = ApnsConfig {
+pub fn file_with(content: &str) -> NamedTempFile {
+    let file = NamedTempFile::new().expect("a temporary file");
+    std::fs::write(file.path(), content).expect("the file just created");
+    file
+}
+
+/// The file of a service account that signs in at `token_uri`.
+#[must_use]
+pub fn service_account_file(token_uri: &str) -> NamedTempFile {
+    let account = serde_json::json!({
+        "type": "service_account",
+        "project_id": "test-project",
+        "private_key_id": "1234",
+        "private_key": SERVICE_ACCOUNT_KEY,
+        "client_email": "test@test.iam.gserviceaccount.com",
+        "token_uri": token_uri,
+    });
+    file_with(&account.to_string())
+}
+
+/// Settings for APNs, but without a key.
+#[must_use]
+pub fn apns_config() -> ApnsConfig {
+    ApnsConfig {
         enabled: true,
         key_id: "KEY123".to_string(),
         team_id: "TEAM456".to_string(),
@@ -67,19 +102,77 @@ pub fn mock_apns() -> ApnsClient {
         alert_title: String::new(),
         alert_body: String::new(),
         collapse_id: String::new(),
-    };
-    ApnsClient::mock(config, true)
+    }
+}
+
+/// An APNs client that never reaches Apple.
+///
+/// Its key cannot sign a token, so every push fails before it is sent. To see a
+/// request, give the client a token and the address of a mock server.
+#[must_use]
+pub fn mock_apns() -> ApnsClient {
+    mock_apns_with(apns_config())
+}
+
+/// Like [`mock_apns`], but with these settings.
+#[must_use]
+pub fn mock_apns_with(config: ApnsConfig) -> ApnsClient {
+    let key = EncodingKey::from_secret(b"cannot sign for APNs");
+    ApnsClient::with_key(config, key, Metrics::disabled()).expect("an APNs client")
 }
 
 /// An FCM client that never reaches Google (see [`mock_apns`]).
 #[must_use]
 pub fn mock_fcm() -> FcmClient {
-    let config = FcmConfig {
-        enabled: true,
-        service_account_path: String::new(),
+    let account = ServiceAccount {
         project_id: "test-project".to_string(),
+        private_key: Zeroizing::new(String::new()),
+        client_email: String::new(),
+        token_uri: String::new(),
     };
-    FcmClient::mock(config, true)
+    let config = serde_json::from_str("{}").expect("no setting is required");
+    let key = EncodingKey::from_secret(b"cannot sign for FCM");
+    FcmClient::with_key(&config, account, key, Metrics::disabled()).expect("an FCM client")
+}
+
+/// A server that takes every push after `delay`.
+pub async fn provider_server(delay: Duration) -> MockServer {
+    let server = MockServer::start().await;
+    let accept = ResponseTemplate::new(200).set_delay(delay);
+    Mock::given(any()).respond_with(accept).mount(&server).await;
+    server
+}
+
+/// A dispatcher whose clients send to these servers.
+pub async fn dispatcher_sending_to(
+    apns: &MockServer,
+    fcm: &MockServer,
+    metrics: Metrics,
+) -> PushDispatcher {
+    let expires_at = SystemTime::now() + Duration::from_secs(3600);
+    let mut apns_client = mock_apns();
+    apns_client.metrics = metrics.clone();
+    apns_client.base_url = apns.uri();
+    apns_client.token_cache.seed("cached", expires_at).await;
+    let mut fcm_client = mock_fcm();
+    fcm_client.metrics = metrics.clone();
+    fcm_client.send_url = fcm.uri();
+    fcm_client.token_cache.seed("cached", expires_at).await;
+    PushDispatcher::with_metrics(Some(apns_client), Some(fcm_client), metrics)
+}
+
+/// The devices for which this server got a push: from FCM's client the device
+/// token, and from the one for APNs the path that ends with it.
+pub async fn devices_asked_for(provider: &MockServer) -> Vec<String> {
+    let requests = provider.received_requests().await;
+    let requests = requests.expect("a mock server records the requests");
+    let mut devices = Vec::from_iter(requests.iter().map(|request| {
+        let body: serde_json::Value = request.body_json().expect("a push is JSON");
+        let fcm_token = body["message"]["token"].as_str();
+        fcm_token.unwrap_or(request.url.path()).to_string()
+    }));
+    devices.sort();
+    devices
 }
 
 /// Collects what the current thread logs while it exists.

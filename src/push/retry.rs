@@ -9,9 +9,11 @@ use crate::error::Error;
 /// How a try to send a push ended.
 #[derive(Debug)]
 pub(crate) enum SendAttemptResult {
-    /// The provider looked at the push: `true` if it took it, `false` if the
-    /// device token is wrong or no longer in use.
-    Success(bool),
+    /// The provider took the push.
+    Sent,
+    /// The provider looked at the push, but the device token is wrong or no
+    /// longer in use.
+    InvalidToken,
     /// The push may get through later.
     Retriable(TemporaryFailure),
     /// The provider rejected the server's credential (an APNs `403` with a

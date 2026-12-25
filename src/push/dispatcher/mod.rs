@@ -23,9 +23,10 @@
 
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{debug, trace};
+use tracing::{debug, info, trace};
 use zeroize::Zeroizing;
 
+use crate::config::{ApnsConfig, FcmConfig};
 use crate::crypto::{Platform, TokenPayload};
 use crate::error::Result;
 use crate::metrics::Metrics;
@@ -67,14 +68,38 @@ pub struct DispatchAdmission {
 }
 
 impl PushDispatcher {
-    /// Create a new push dispatcher.
-    #[allow(dead_code)]
-    pub fn new(apns_client: Option<ApnsClient>, fcm_client: Option<FcmClient>) -> Self {
-        Self::with_metrics(apns_client, fcm_client, Metrics::disabled())
+    /// Create a dispatcher for the providers that are enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the settings of one of them cannot work, such as a
+    /// key file that holds no key.
+    pub async fn from_config(apns: &ApnsConfig, fcm: &FcmConfig, metrics: Metrics) -> Result<Self> {
+        let apns_client = if apns.enabled {
+            let client = ApnsClient::new(apns.clone(), metrics.clone()).await?;
+            info!(
+                environment = %apns.environment,
+                payload_mode = %apns.payload_mode,
+                "APNs push service configured"
+            );
+            Some(client)
+        } else {
+            info!("APNs push service disabled");
+            None
+        };
+        let fcm_client = if fcm.enabled {
+            let client = FcmClient::new(fcm, metrics.clone()).await?;
+            info!("FCM push service configured");
+            Some(client)
+        } else {
+            info!("FCM push service disabled");
+            None
+        };
+        Ok(Self::with_metrics(apns_client, fcm_client, metrics))
     }
 
-    /// Create a new push dispatcher with metrics.
-    pub fn with_metrics(
+    /// Create a dispatcher that sends with these clients.
+    pub(crate) fn with_metrics(
         apns_client: Option<ApnsClient>,
         fcm_client: Option<FcmClient>,
         metrics: Metrics,
@@ -205,6 +230,11 @@ impl PushDispatcher {
 
 #[cfg(test)]
 impl PushDispatcher {
+    /// Create a dispatcher whose metrics are not read.
+    pub(crate) fn new(apns_client: Option<ApnsClient>, fcm_client: Option<FcmClient>) -> Self {
+        Self::with_metrics(apns_client, fcm_client, Metrics::disabled())
+    }
+
     /// Leave no room in `platform`'s queue until the result is dropped, so that
     /// this lane rejects pushes while the others take them.
     pub(crate) fn fill_queue_for_test(&self, platform: Platform) -> impl Sized + '_ {
@@ -223,15 +253,19 @@ impl PushDispatcher {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
+    use tempfile::NamedTempFile;
     use tokio::time::{sleep, timeout};
     use wiremock::matchers::any;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::test_metrics::{counter_value, gauge_value};
-    use crate::test_support::{LogCapture, mock_apns, mock_fcm};
+    use crate::test_support::{
+        APNS_KEY, LogCapture, apns_config, devices_asked_for, dispatcher_sending_to, file_with,
+        mock_apns, mock_fcm, provider_server, service_account_file,
+    };
 
     impl PushDispatcher {
         /// Hand over decrypted tokens as the event processor does.
@@ -254,36 +288,28 @@ mod tests {
         }
     }
 
-    /// A server that accepts every push after `delay`.
-    async fn provider_server(delay: Duration) -> MockServer {
-        let server = MockServer::start().await;
-        let accept = ResponseTemplate::new(200).set_delay(delay);
-        Mock::given(any()).respond_with(accept).mount(&server).await;
-        server
-    }
-
-    /// A dispatcher whose clients send to these servers.
-    async fn dispatcher_sending_to(
-        apns: &MockServer,
-        fcm: &MockServer,
-        metrics: Metrics,
-    ) -> PushDispatcher {
-        let expires_at = SystemTime::now() + Duration::from_secs(3600);
-        let mut apns_client = mock_apns();
-        apns_client.metrics = metrics.clone();
-        apns_client.test_base_url = Some(apns.uri());
-        apns_client.seed_token("cached", expires_at).await;
-        let mut fcm_client = mock_fcm();
-        fcm_client.metrics = metrics.clone();
-        fcm_client.test_fcm_api_base_url = Some(fcm.uri());
-        fcm_client.seed_token("cached", expires_at).await;
-        PushDispatcher::with_metrics(Some(apns_client), Some(fcm_client), metrics)
-    }
-
     #[tokio::test]
-    async fn only_providers_with_a_client_are_configured() {
+    async fn only_enabled_providers_are_configured() {
+        let apns_key = file_with(APNS_KEY);
+        let fcm_account = service_account_file("");
+        // A provider that is not enabled needs no file.
+        let path_if = |enabled: bool, file: &NamedTempFile| {
+            let path = enabled.then(|| file.path().to_string_lossy().to_string());
+            path.unwrap_or_default()
+        };
         for (apns, fcm) in [(false, false), (true, false), (false, true), (true, true)] {
-            let dispatcher = PushDispatcher::new(apns.then(mock_apns), fcm.then(mock_fcm));
+            let mut apns_config = apns_config();
+            apns_config.enabled = apns;
+            apns_config.private_key_path = path_if(apns, &apns_key);
+            let fcm_config = FcmConfig {
+                enabled: fcm,
+                service_account_path: path_if(fcm, &fcm_account),
+                project_id: String::new(),
+            };
+            let dispatcher =
+                PushDispatcher::from_config(&apns_config, &fcm_config, Metrics::disabled())
+                    .await
+                    .unwrap();
 
             for (platform, configured) in [(Platform::Apns, apns), (Platform::Fcm, fcm)] {
                 assert_eq!(dispatcher.is_configured(platform), configured);
@@ -331,19 +357,10 @@ mod tests {
         assert_eq!(dispatcher.dispatch_tokens(&tokens).unwrap().admitted, 5);
         dispatcher.wait_for_completion().await;
 
-        let mut devices = Vec::new();
-        for request in apns_server.received_requests().await.unwrap() {
-            devices.push(request.url.path().to_string());
-        }
-        for request in fcm_server.received_requests().await.unwrap() {
-            let body: serde_json::Value = request.body_json().unwrap();
-            devices.push(body["message"]["token"].as_str().unwrap().to_string());
-        }
-        devices.sort();
-        assert_eq!(
-            devices,
-            ["/3/device/aa", "/3/device/bb", "fcm-1", "fcm-2", "fcm-3"]
-        );
+        let devices = devices_asked_for(&apns_server).await;
+        assert_eq!(devices, ["/3/device/aa", "/3/device/bb"]);
+        let devices = devices_asked_for(&fcm_server).await;
+        assert_eq!(devices, ["fcm-1", "fcm-2", "fcm-3"]);
     }
 
     /// Whatever a provider answers, the push is counted by how it ended, and the

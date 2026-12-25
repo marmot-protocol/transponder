@@ -19,7 +19,7 @@ use crate::crypto::{Nip59Handler, PushV2Keyring, ServerKemKeypair, TokenDecrypto
 use crate::metrics::Metrics;
 use crate::nostr::client::RelayClient;
 use crate::nostr::events::EventProcessor;
-use crate::push::{ApnsClient, FcmClient, PushDispatcher};
+use crate::push::PushDispatcher;
 use crate::server::HealthServer;
 use crate::shutdown::{ShutdownHandler, ShutdownTrigger};
 
@@ -474,45 +474,8 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         ),
     }
 
-    // Initialize push clients
-    let apns_client = if config.apns.enabled {
-        let client = ApnsClient::with_metrics(config.apns.clone(), metrics.clone())
-            .await
-            .context("Failed to initialize enabled APNs client")?;
-        if !client.is_configured() {
-            anyhow::bail!("enabled APNs client did not initialize as configured");
-        }
-        info!(
-            environment = %config.apns.environment,
-            payload_mode = %config.apns.payload_mode,
-            "APNs push service configured"
-        );
-        Some(client)
-    } else {
-        info!("APNs push service disabled");
-        None
-    };
-
-    let fcm_client = if config.fcm.enabled {
-        let client = FcmClient::with_metrics(config.fcm.clone(), metrics.clone())
-            .await
-            .context("Failed to initialize enabled FCM client")?;
-        if !client.is_configured() {
-            anyhow::bail!("enabled FCM client did not initialize as configured");
-        }
-        info!("FCM push service configured");
-        Some(client)
-    } else {
-        info!("FCM push service disabled");
-        None
-    };
-
-    // Create push dispatcher
-    let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-        apns_client,
-        fcm_client,
-        metrics.clone(),
-    ));
+    let push_dispatcher =
+        Arc::new(PushDispatcher::from_config(&config.apns, &config.fcm, metrics.clone()).await?);
 
     if !push_dispatcher.is_ready() {
         warn!("No push services configured - notifications will not be sent");

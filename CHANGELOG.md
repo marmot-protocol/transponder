@@ -23,6 +23,7 @@
 
 ### Changed
 
+- The server now stops at startup if a setting makes every push fail: a Firebase project ID that cannot be one, or a key that cannot sign, such as a public key. Before, it started anyway ([#434](https://github.com/marmot-protocol/transponder/pull/434)).
 - APNs and FCM no longer keep a push for weeks when a device is offline. Transponder tells them to give up 24 hours after it accepted the push. Before, that took up to 30 days for APNs and four weeks for FCM. The messages themselves are not affected. The README says [what an offline device gets](README.md#devices-that-are-offline) when it is back ([#433](https://github.com/marmot-protocol/transponder/pull/433)).
 - `/ready` now counts every failed try to send a push, and not only the pushes that were given up. With the longer retries, an outage would otherwise show only after minutes. The log now says at most once a minute for each provider that pushes fail, and why; before, one failed push could cause four warnings ([#432](https://github.com/marmot-protocol/transponder/pull/432)).
 - `transponder_push_failed_total` has a new reason, `expired`, for a push that got too old before its turn came. A push that is given up after a `408` counts as `retries_exhausted` instead of `throttled`. `transponder_push_request_duration_seconds` starts when a push is accepted, so it now includes the wait for its turn ([#432](https://github.com/marmot-protocol/transponder/pull/432)).
@@ -34,6 +35,7 @@
 
 - Updated `nostr-sdk` from 0.45.4 to 0.45.7 and removed the patched copy of it from this repository. crates.io has withdrawn versions 0.45.2 to 0.45.6, and the copy hid that from `cargo audit`. The newer versions fix a flaw that let a relay pass off a changed event as verified. Transponder now also verifies every event it uses itself ([#420](https://github.com/marmot-protocol/transponder/pull/420)).
 - Gift wraps whose tags hold more than 2,000 values in total are now dropped. Parsed tags take up to 27 times their size in the message, so gift wraps full of short tags could make the server hold hundreds of megabytes. A trigger's gift wrap needs one `p` tag ([#419](https://github.com/marmot-protocol/transponder/pull/419)).
+- Errors at startup no longer show the private key for APNs or FCM. They did if the JSON of a service account was encoded twice, which can happen in a secret store, or if someone had put the key where its path belongs ([#434](https://github.com/marmot-protocol/transponder/pull/434)).
 - Log lines about a broken trigger no longer quote what the client sent. A client that put its encrypted token in the wrong field got the start of it into the log ([#424](https://github.com/marmot-protocol/transponder/pull/424)).
 
 ## 0.3.0 - 2026-12-13

@@ -249,8 +249,7 @@ APNs supports three payload modes:
 ### Adding a new push service
 1. Create new client in `push/` directory and implement `Provider` for it, with a new `Platform`
 2. Add configuration struct in `config.rs`
-3. Initialize in `app.rs`
-4. Open a lane for it in `PushDispatcher::with_metrics`
+3. Create the client in `PushDispatcher::from_config`, and open a lane for it in `with_metrics`
 
 ### Debugging relay connections
 ```bash

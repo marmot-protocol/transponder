@@ -166,7 +166,6 @@ fn auth_jwt_iat_exp(now_secs: u64, max_lifetime_secs: u64) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::Metrics;
     use crate::test_support::{mock_apns, mock_fcm};
     use serde::Deserialize;
     use tokio::net::TcpListener;
@@ -252,11 +251,11 @@ mod tests {
         accept.mount(&server).await;
         let expiry = SystemTime::now() + Duration::from_secs(3600);
         let mut apns = mock_apns();
-        apns.test_base_url = Some(server.uri());
-        apns.seed_token("token", expiry).await;
+        apns.base_url = server.uri();
+        apns.token_cache.seed("token", expiry).await;
         let mut fcm = mock_fcm();
-        fcm.test_fcm_api_base_url = Some(server.uri());
-        fcm.seed_token("token", expiry).await;
+        fcm.send_url = server.uri();
+        fcm.token_cache.seed("token", expiry).await;
 
         let expires_at = Instant::now() + Duration::from_secs(600);
         apns.send("aabbcc", expires_at).await;
@@ -278,23 +277,16 @@ mod tests {
     async fn a_provider_that_does_not_answer_is_given_up() {
         let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = provider.local_addr().unwrap();
-        let metrics = Metrics::new();
         let expiry = SystemTime::now() + Duration::from_secs(3600);
-        let config = serde_json::from_str("{}").unwrap();
-        let mut apns = ApnsClient::with_metrics(config, metrics.clone())
-            .await
-            .unwrap();
-        apns.seed_token("token", expiry).await;
-        let config = serde_json::from_str(r#"{"project_id": "project"}"#).unwrap();
-        let mut fcm = FcmClient::with_metrics(config, metrics.clone())
-            .await
-            .unwrap();
-        fcm.seed_token("token", expiry).await;
+        let mut apns = mock_apns();
+        apns.token_cache.seed("token", expiry).await;
+        let mut fcm = mock_fcm();
+        fcm.token_cache.seed("token", expiry).await;
 
         // The request gets no answer, and then the TLS connection never opens.
         for (scheme, was_sent) in [("http", true), ("https", false)] {
-            apns.test_base_url = Some(format!("{scheme}://{address}"));
-            fcm.test_fcm_api_base_url = Some(format!("{scheme}://{address}"));
+            apns.base_url = format!("{scheme}://{address}");
+            fcm.send_url = format!("{scheme}://{address}");
             let pushes = async {
                 let expires_at = Instant::now();
                 tokio::join!(
