@@ -2,14 +2,13 @@
 //!
 //! Uses service account credentials for OAuth2 authentication.
 
-use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, trace, warn};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::config::FcmConfig;
 use crate::error::{Error, Result};
@@ -48,31 +47,16 @@ const TOKEN_LIFETIME_MAX: Duration = Duration::from_secs(60 * 60);
 const MAX_FCM_TOKEN_LEN: usize = 4096;
 
 /// Service account JSON structure.
-#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+// Debug intentionally omitted: private_key is credential material.
+#[derive(Deserialize)]
 #[allow(dead_code)]
 pub(crate) struct ServiceAccount {
     #[serde(rename = "type")]
-    #[zeroize(skip)]
     pub(crate) account_type: String,
-    #[zeroize(skip)]
     pub(crate) project_id: String,
     pub(crate) private_key: Zeroizing<String>,
-    #[zeroize(skip)]
     pub(crate) client_email: String,
-    #[zeroize(skip)]
     pub(crate) token_uri: String,
-}
-
-impl fmt::Debug for ServiceAccount {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ServiceAccount")
-            .field("account_type", &self.account_type)
-            .field("project_id", &self.project_id)
-            .field("private_key", &"[REDACTED]")
-            .field("client_email", &self.client_email)
-            .field("token_uri", &self.token_uri)
-            .finish()
-    }
 }
 
 /// JWT claims for OAuth2.
@@ -1100,26 +1084,6 @@ mod tests {
         assert!(json.contains("test-token"));
         assert!(json.contains("high"));
         assert!(json.contains("content_available"));
-    }
-
-    #[test]
-    fn test_service_account_debug_redacts_private_key() {
-        let private_key =
-            "-----BEGIN PRIVATE KEY-----\nsecret-key-material\n-----END PRIVATE KEY-----";
-        let sa = ServiceAccount {
-            account_type: "service_account".to_string(),
-            project_id: "test-project".to_string(),
-            private_key: Zeroizing::new(private_key.to_string()),
-            client_email: "test@test.iam.gserviceaccount.com".to_string(),
-            token_uri: "https://oauth2.googleapis.com/token".to_string(),
-        };
-
-        let debug = format!("{sa:?}");
-
-        assert!(debug.contains("ServiceAccount"));
-        assert!(debug.contains("[REDACTED]"));
-        assert!(!debug.contains(private_key));
-        assert!(!debug.contains("secret-key-material"));
     }
 
     #[tokio::test]

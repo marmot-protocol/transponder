@@ -436,7 +436,8 @@ impl EventProcessor {
                         OperationOutcome::Success,
                         parse_started_at.elapsed_secs(),
                     );
-                    self.metrics.observe_tokens_per_event(trigger.chunks.len());
+                    self.metrics
+                        .observe_tokens_per_event(trigger.chunks().len());
                     self.metrics
                         .observe_notification_content_size_bytes(notification.content.len());
                     self.metrics
@@ -454,13 +455,8 @@ impl EventProcessor {
                 }
             };
 
-        // Dedup key `(v, SHA-256(decoded content))`: the chunks concatenate
-        // back to the decoded content, padding included.
-        let mut hasher = Sha256::new();
-        for chunk in &trigger.chunks {
-            hasher.update(chunk);
-        }
-        let content_hash = TriggerKey::new(trigger.version, hasher.finalize().into());
+        // Dedup key `(v, SHA-256(decoded content))`, padding included.
+        let content_hash = TriggerKey::new(trigger.version, Self::hash_bytes(&trigger.content));
 
         Ok((content_hash, trigger))
     }
@@ -497,25 +493,23 @@ impl EventProcessor {
 
     /// Decrypt, admit, and dispatch the already validated token chunks.
     async fn process_inner(&self, trigger: ParsedTrigger) -> Result<ProcessOutcome> {
-        let ParsedTrigger {
-            version,
-            chunks: token_bytes,
-        } = trigger;
-        // `parse_trigger` rejects empty blobs with `InvalidToken`, so
-        // `token_bytes` is non-empty on the `Ok` path; the "nothing admitted"
-        // case is handled after the per-token loop.
-        debug!(token_count = token_bytes.len(), "Decrypting tokens");
+        // `parse_trigger` rejects empty blobs with `InvalidToken`, so there is
+        // at least one chunk; the "nothing admitted" case is handled after the
+        // per-token loop.
+        let version = trigger.version;
+        let chunks = trigger.chunks();
+        debug!(token_count = chunks.len(), "Decrypting tokens");
 
         // Decrypt each token and dispatch notifications, with rate limiting.
         //
         // Rate limiting happens BEFORE decryption intentionally:
         // Prevents wasting CPU on tokens we'll immediately rate-limit anyway.
-        let mut payloads = Vec::with_capacity(token_bytes.len());
-        let mut admitted_tokens: Vec<AdmittedToken> = Vec::with_capacity(token_bytes.len());
-        let mut unique_tokens = HashSet::with_capacity(token_bytes.len());
+        let mut payloads = Vec::with_capacity(chunks.len());
+        let mut admitted_tokens: Vec<AdmittedToken> = Vec::with_capacity(chunks.len());
+        let mut unique_tokens = HashSet::with_capacity(chunks.len());
         let mut rate_limited_any = false;
-        for bytes in token_bytes {
-            let encrypted_key = Self::hash_bytes(&bytes);
+        for bytes in chunks {
+            let encrypted_key = Self::hash_bytes(bytes);
             if !unique_tokens.insert(encrypted_key) {
                 trace!("Skipping repeated encrypted token within trigger");
                 continue;
@@ -527,7 +521,7 @@ impl EventProcessor {
             // a failed decrypt. It is rejected before any limiter is touched:
             // it costs no crypto, and charging fresh random padding would fill
             // the bounded per-token cache and evict real histories.
-            if let Err(e) = self.precheck_chunk(version, &bytes) {
+            if let Err(e) = self.precheck_chunk(version, bytes) {
                 trace!(error = %e, "Skipping token chunk that names no local key (ignoring)");
                 self.metrics.record_token_decryption_failed();
 
@@ -592,7 +586,7 @@ impl EventProcessor {
 
             // Decrypt the token
             let decrypt_started_at = StageTimer::start();
-            let payload = match self.decrypt_chunk(version, &bytes) {
+            let payload = match self.decrypt_chunk(version, bytes) {
                 Ok(p) => {
                     self.metrics.record_token_decrypted();
                     self.metrics.observe_token_decrypt_duration(
@@ -965,12 +959,6 @@ impl EventProcessorBuilder {
         self
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn replay_config(mut self, config: ReplayProtectionConfig) -> Self {
-        self.replay_config = config;
-        self
-    }
-
     pub(crate) fn metrics(mut self, metrics: Metrics) -> Self {
         self.metrics = metrics;
         self
@@ -1082,26 +1070,6 @@ mod tests {
         ));
         EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
             .max_dedup_cache_size(cache_size)
-            .build()
-    }
-
-    #[allow(dead_code)]
-    fn create_processor_with_replay_config(
-        server_keys: &Keys,
-        replay_config: ReplayProtectionConfig,
-    ) -> EventProcessor {
-        let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let mut secp_secret_key =
-            secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
-                .expect("valid secret key");
-        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            None,
-            None,
-            Metrics::disabled(),
-        ));
-        EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
-            .replay_config(replay_config)
             .build()
     }
 
@@ -1499,31 +1467,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_process_different_events_not_deduplicated() {
+    async fn a_trigger_that_shares_a_token_with_another_is_not_a_replay() {
+        use crate::test_vectors::{
+            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
+        };
+
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        let event1 = scenarios::single_apns_notification(
-            &server_keys,
-            &sender_keys,
-            "aaaa111122223333aaaa111122223333aaaa111122223333aaaa111122223333",
-        )
-        .await;
-
-        let event2 = scenarios::single_apns_notification(
-            &server_keys,
-            &sender_keys,
-            "bbbb444455556666bbbb444455556666bbbb444455556666bbbb444455556666",
-        )
-        .await;
-
+        let encryptor = TokenEncryptor::from_keys(&server_keys);
+        let [a, b, c] = [(); 3].map(|()| encryptor.encrypt_base64(&TestToken::apns_random()));
+        let builder = GiftWrapBuilder::new(server_keys.clone(), Keys::generate());
         let processor = create_processor(&server_keys);
 
-        let result1 = processor.process(&event1).await;
-        let result2 = processor.process(&event2).await;
-
-        assert!(result1.unwrap());
-        assert!(result2.unwrap());
+        for [first, last] in [[&a, &b], [&a, &c], [&c, &b]] {
+            let content = NotificationContentBuilder::new(&server_keys)
+                .with_raw_token(first.clone())
+                .with_raw_token(last.clone())
+                .build();
+            let event = builder.build(&content).await;
+            assert!(processor.process(&event).await.unwrap());
+        }
     }
 
     #[tokio::test]
@@ -1807,7 +1769,7 @@ mod tests {
             let encrypted_key = EventProcessor::hash_bytes(encrypted);
             let device_key = EventProcessor::hash_device_token_key(&TokenPayload {
                 platform,
-                device_token: token.device_token,
+                device_token: token.device_token.into(),
             });
             assert_eq!(
                 hits(
@@ -2837,7 +2799,7 @@ mod tests {
         // none stranded.
         let device_payload = TokenPayload {
             platform: Platform::Apns,
-            device_token: hex::decode(device_token).expect("valid hex"),
+            device_token: hex::decode(device_token).expect("valid hex").into(),
         };
         let device_key = EventProcessor::hash_device_token_key(&device_payload);
         let device_hits = processor
@@ -4032,7 +3994,7 @@ mod tests {
                 .decrypt_bytes(&hex::decode(field("fcm_blob")).unwrap())
                 .unwrap();
             assert_eq!(fcm.platform, Platform::Fcm);
-            assert_eq!(fcm.device_token, field("fcm_token").into_bytes());
+            assert_eq!(*fcm.device_token, field("fcm_token").into_bytes());
 
             let event = Event::from_json(fixture["gift_wrap"].to_string()).unwrap();
             let (processor, metrics) = processor(&server_keys, Some(keyring));

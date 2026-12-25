@@ -13,8 +13,6 @@
 //! `Zeroizing` buffer rather than un-erasable state inside an `Hkdf` value (see
 //! `docs/zeroization-plan.md` for the residual gaps the pinned crates leave).
 
-use std::fmt;
-
 use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
     aead::{Aead, KeyInit},
@@ -24,7 +22,7 @@ use secp256k1::{
     Parity, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey, constants::SECRET_KEY_SIZE,
 };
 use sha2::Sha256;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
 
@@ -89,116 +87,13 @@ impl Platform {
     }
 }
 
-/// Parsed encrypted token structure.
-///
-/// # Security
-///
-/// This struct implements `ZeroizeOnDrop` to ensure all fields are zeroed
-/// when the token goes out of scope, preventing sensitive data from lingering
-/// in memory. It intentionally does not implement `Clone` so sensitive buffers
-/// cannot be implicitly duplicated through whole-struct clones. Its [`Debug`]
-/// impl is manually redacted: it prints byte lengths only, never the bytes.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct EncryptedToken {
-    /// X-only ephemeral public key (32 bytes).
-    pub ephemeral_pubkey: [u8; PUBKEY_SIZE],
-    /// ChaCha20-Poly1305 nonce (12 bytes).
-    pub nonce: [u8; NONCE_SIZE],
-    /// Ciphertext including auth tag.
-    pub ciphertext: Vec<u8>,
-}
-
-/// Redacting `Debug`: prints the type name and byte lengths only.
-///
-/// The ciphertext (and companion fields) never appear, so an accidental
-/// `{:?}` in a log, panic, or `dbg!` cannot leak token material to the
-/// console or to GlitchTip. Mirrors the redacted `Debug` guarantee tested
-/// for `UnwrappedNotification` in `crypto/nip59.rs`.
-impl fmt::Debug for EncryptedToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EncryptedToken")
-            .field(
-                "ephemeral_pubkey",
-                &format_args!("[redacted; {} bytes]", self.ephemeral_pubkey.len()),
-            )
-            .field(
-                "nonce",
-                &format_args!("[redacted; {} bytes]", self.nonce.len()),
-            )
-            .field(
-                "ciphertext",
-                &format_args!("[redacted; {} bytes]", self.ciphertext.len()),
-            )
-            .finish()
-    }
-}
-
-impl EncryptedToken {
-    /// Parse an encrypted token from raw bytes.
-    ///
-    /// Expected format:
-    /// - Bytes 0-31: X-only ephemeral public key
-    /// - Bytes 32-43: Nonce
-    /// - Bytes 44..: Ciphertext with auth tag
-    pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        if data.len() != ENCRYPTED_TOKEN_SIZE {
-            return Err(Error::InvalidToken(format!(
-                "Invalid token size: expected {ENCRYPTED_TOKEN_SIZE}, got {}",
-                data.len()
-            )));
-        }
-
-        let mut ephemeral_pubkey = [0u8; PUBKEY_SIZE];
-        ephemeral_pubkey.copy_from_slice(&data[0..PUBKEY_SIZE]);
-
-        let mut nonce = [0u8; NONCE_SIZE];
-        nonce.copy_from_slice(&data[PUBKEY_SIZE..PUBKEY_SIZE + NONCE_SIZE]);
-
-        let ciphertext = data[PUBKEY_SIZE + NONCE_SIZE..].to_vec();
-
-        Ok(Self {
-            ephemeral_pubkey,
-            nonce,
-            ciphertext,
-        })
-    }
-}
-
 /// Decrypted token payload.
-///
-/// # Security
-///
-/// This struct implements `ZeroizeOnDrop` to ensure the device token is zeroed
-/// when the payload goes out of scope, preventing sensitive data from lingering
-/// in memory. It intentionally does not implement `Clone` so sensitive buffers
-/// cannot be implicitly duplicated through whole-struct clones. Its [`Debug`]
-/// impl is manually redacted: it prints the platform and the token's byte
-/// length only, never the decrypted token itself.
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Debug)]
 pub struct TokenPayload {
     /// Target platform (APNs or FCM).
-    #[zeroize(skip)]
     pub platform: Platform,
     /// Device token for push notification.
-    pub device_token: Vec<u8>,
-}
-
-/// Redacting `Debug`: prints the type name, platform, and token byte length.
-///
-/// The decrypted device token never appears, so a future `?payload` /
-/// `error!(?payload, ..)` / panic formatting cannot ship the plaintext token
-/// to logs or GlitchTip. Mirrors the redacted `Debug` guarantee tested for
-/// `UnwrappedNotification` in `crypto/nip59.rs`.
-impl fmt::Debug for TokenPayload {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TokenPayload")
-            .field("platform", &self.platform)
-            .field(
-                "device_token",
-                &format_args!("[redacted; {} bytes]", self.device_token.len()),
-            )
-            .finish()
-    }
+    pub device_token: Zeroizing<Vec<u8>>,
 }
 
 impl TokenPayload {
@@ -231,11 +126,9 @@ impl TokenPayload {
         let payload_end = 3 + token_length;
         debug_assert!(payload_end <= data.len());
 
-        let device_token = data[3..payload_end].to_vec();
-
         Ok(Self {
             platform,
-            device_token,
+            device_token: Zeroizing::new(data[3..payload_end].to_vec()),
         })
     }
 
@@ -327,7 +220,8 @@ impl TokenDecryptor {
         }
     }
 
-    /// Decrypt an encrypted token.
+    /// Decrypt one `EncryptedToken`: an ephemeral public key, a nonce and the
+    /// ciphertext with its auth tag.
     ///
     /// Process:
     /// 1. Parse ephemeral public key from token
@@ -340,9 +234,18 @@ impl TokenDecryptor {
     ///
     /// All intermediate cryptographic material (shared secrets, derived keys,
     /// plaintext buffers) is automatically zeroed when this function returns.
-    pub fn decrypt(&self, token: &EncryptedToken) -> Result<TokenPayload> {
+    pub fn decrypt_bytes(&self, data: &[u8]) -> Result<TokenPayload> {
+        if data.len() != ENCRYPTED_TOKEN_SIZE {
+            return Err(Error::InvalidToken(format!(
+                "Invalid token size: expected {ENCRYPTED_TOKEN_SIZE}, got {}",
+                data.len()
+            )));
+        }
+        let (ephemeral_pubkey, rest) = data.split_at(PUBKEY_SIZE);
+        let (nonce, ciphertext) = rest.split_at(NONCE_SIZE);
+
         // Parse x-only ephemeral public key and normalize it to even-Y for ECDH.
-        let ephemeral_xonly = XOnlyPublicKey::from_slice(&token.ephemeral_pubkey)
+        let ephemeral_xonly = XOnlyPublicKey::from_slice(ephemeral_pubkey)
             .map_err(|e| Error::Crypto(format!("Invalid ephemeral public key: {e}")))?;
         let ephemeral_pubkey = PublicKey::from_x_only_public_key(ephemeral_xonly, Parity::Even);
         let secret_key = ZeroizingSecretKey::from_bytes(&self.secret_key)?;
@@ -372,23 +275,17 @@ impl TokenDecryptor {
         // Decrypt using ChaCha20-Poly1305
         let cipher = ChaCha20Poly1305::new_from_slice(encryption_key.as_ref())
             .map_err(|e| Error::Crypto(format!("Failed to create cipher: {e}")))?;
-        let nonce = Nonce::from_slice(&token.nonce);
+        let nonce = Nonce::from_slice(nonce);
 
         // Wrap plaintext for zeroization
         let plaintext: Zeroizing<Vec<u8>> = Zeroizing::new(
             cipher
-                .decrypt(nonce, token.ciphertext.as_ref())
+                .decrypt(nonce, ciphertext)
                 .map_err(|e| Error::Crypto(format!("Decryption failed: {e}")))?,
         );
 
         // Parse the decrypted payload
         TokenPayload::from_decrypted(&plaintext)
-    }
-
-    /// Decrypt a token from raw bytes.
-    pub fn decrypt_bytes(&self, data: &[u8]) -> Result<TokenPayload> {
-        let token = EncryptedToken::from_bytes(data)?;
-        self.decrypt(&token)
     }
 
     /// Get the public key corresponding to this decryptor's secret key.
@@ -434,26 +331,6 @@ mod tests {
         plaintext
     }
 
-    /// Whether `input` contains a run of at least `target_len` consecutive hex
-    /// digits (the shape of a leaked token/key). Mirrors the helper used for
-    /// the `UnwrappedNotification` redacted-Debug test in `nip59.rs`.
-    fn contains_hex_run(input: &str, target_len: usize) -> bool {
-        let mut run_len = 0;
-
-        for ch in input.chars() {
-            if ch.is_ascii_hexdigit() {
-                run_len += 1;
-                if run_len >= target_len {
-                    return true;
-                }
-            } else {
-                run_len = 0;
-            }
-        }
-
-        false
-    }
-
     #[test]
     fn test_platform_from_byte() {
         assert_eq!(Platform::from_byte(0x01).unwrap(), Platform::Apns);
@@ -463,32 +340,12 @@ mod tests {
     }
 
     #[test]
-    fn test_encrypted_token_wrong_size() {
-        let data = vec![0u8; 100];
-        assert!(EncryptedToken::from_bytes(&data).is_err());
-    }
-
-    #[test]
-    fn test_encrypted_token_correct_size() {
-        let data = vec![0u8; ENCRYPTED_TOKEN_SIZE];
-        let result = EncryptedToken::from_bytes(&data);
-        assert!(result.is_ok());
-        let token = result.unwrap();
-        assert_eq!(token.ephemeral_pubkey.len(), PUBKEY_SIZE);
-        assert_eq!(token.nonce.len(), NONCE_SIZE);
-        assert_eq!(
-            token.ciphertext.len(),
-            ENCRYPTED_TOKEN_SIZE - PUBKEY_SIZE - NONCE_SIZE
-        );
-    }
-
-    #[test]
     fn test_token_payload_parsing() {
         let device_token = [0xAA; 32];
         let data = build_plaintext(PLATFORM_APNS, device_token.len() as u16, &device_token);
         let payload = TokenPayload::from_decrypted(&data).unwrap();
         assert_eq!(payload.platform, Platform::Apns);
-        assert_eq!(payload.device_token, device_token);
+        assert_eq!(*payload.device_token, device_token);
     }
 
     #[test]
@@ -496,7 +353,7 @@ mod tests {
         let data = build_plaintext(PLATFORM_APNS, 31, &[0xAA; 31]);
         let payload = TokenPayload::from_decrypted(&data).unwrap();
         assert_eq!(payload.platform, Platform::Apns);
-        assert_eq!(payload.device_token, [0xAA; 31]);
+        assert_eq!(*payload.device_token, [0xAA; 31]);
 
         let max_device_token = vec![0xBB; MAX_DEVICE_TOKEN_SIZE];
         let data = build_plaintext(
@@ -506,7 +363,26 @@ mod tests {
         );
         let payload = TokenPayload::from_decrypted(&data).unwrap();
         assert_eq!(payload.platform, Platform::Apns);
-        assert_eq!(payload.device_token, max_device_token);
+        assert_eq!(*payload.device_token, max_device_token);
+    }
+
+    #[test]
+    fn debug_output_hides_the_device_token() {
+        let data = build_plaintext(PLATFORM_APNS, 32, &[0xab; 32]);
+        let debug = format!("{:?}", TokenPayload::from_decrypted(&data).unwrap());
+        assert!(!debug.contains("171, 171"), "{debug}");
+    }
+
+    #[test]
+    fn an_encrypted_token_of_another_size_is_rejected() {
+        let mut secret_key = SecretKey::from_slice(&[0x11; SECRET_KEY_SIZE]).unwrap();
+        let decryptor = TokenDecryptor::new(&mut secret_key);
+        for size in [0, ENCRYPTED_TOKEN_SIZE - 1, ENCRYPTED_TOKEN_SIZE + 1] {
+            let error = decryptor.decrypt_bytes(&vec![0; size]).unwrap_err();
+            let expected =
+                format!("Invalid token size: expected {ENCRYPTED_TOKEN_SIZE}, got {size}");
+            assert!(error.to_string().contains(&expected), "{error}");
+        }
     }
 
     #[test]
@@ -535,7 +411,7 @@ mod tests {
     fn test_device_token_hex() {
         let payload = TokenPayload {
             platform: Platform::Apns,
-            device_token: vec![0xde, 0xad, 0xbe, 0xef],
+            device_token: vec![0xde, 0xad, 0xbe, 0xef].into(),
         };
         let token: Zeroizing<String> = payload.device_token_hex();
         assert_eq!(token.as_str(), "deadbeef");
@@ -545,7 +421,7 @@ mod tests {
     fn test_device_token_string() {
         let payload = TokenPayload {
             platform: Platform::Fcm,
-            device_token: b"test-token-123".to_vec(),
+            device_token: b"test-token-123".to_vec().into(),
         };
         let token: Option<Zeroizing<String>> = payload.device_token_string();
         assert_eq!(token.as_ref().map(|s| s.as_str()), Some("test-token-123"));
@@ -555,7 +431,7 @@ mod tests {
     fn test_device_token_string_invalid_utf8() {
         let payload = TokenPayload {
             platform: Platform::Fcm,
-            device_token: vec![0xff, 0xfe, 0x00, 0x01], // Invalid UTF-8
+            device_token: vec![0xff, 0xfe, 0x00, 0x01].into(), // Invalid UTF-8
         };
         assert_eq!(payload.device_token_string(), None);
     }
@@ -575,7 +451,7 @@ mod tests {
         let data = build_plaintext(PLATFORM_FCM, device_token.len() as u16, device_token);
         let payload = TokenPayload::from_decrypted(&data).unwrap();
         assert_eq!(payload.platform, Platform::Fcm);
-        assert_eq!(payload.device_token, device_token);
+        assert_eq!(*payload.device_token, device_token);
     }
 
     #[test]
@@ -597,7 +473,7 @@ mod tests {
         let data = build_plaintext(PLATFORM_FCM, device_token.len() as u16, &device_token);
         let payload = TokenPayload::from_decrypted(&data).unwrap();
         assert_eq!(payload.platform, Platform::Fcm);
-        assert_eq!(payload.device_token, device_token);
+        assert_eq!(*payload.device_token, device_token);
     }
 
     #[test]
@@ -640,83 +516,6 @@ mod tests {
     }
 
     #[test]
-    fn test_encrypted_token_parses_correctly() {
-        // Create a token with specific byte patterns to verify parsing
-        let mut data = vec![0u8; ENCRYPTED_TOKEN_SIZE];
-
-        // Set ephemeral pubkey bytes (first 33)
-        for (i, byte) in data.iter_mut().take(PUBKEY_SIZE).enumerate() {
-            *byte = i as u8;
-        }
-
-        // Set nonce bytes (next 12)
-        for (i, byte) in data
-            .iter_mut()
-            .skip(PUBKEY_SIZE)
-            .take(NONCE_SIZE)
-            .enumerate()
-        {
-            *byte = (i + 100) as u8;
-        }
-
-        // Set ciphertext bytes (remaining)
-        let ciphertext_offset = PUBKEY_SIZE + NONCE_SIZE;
-        for (i, byte) in data
-            .iter_mut()
-            .skip(ciphertext_offset)
-            .take(ENCRYPTED_TOKEN_SIZE - ciphertext_offset)
-            .enumerate()
-        {
-            *byte = ((ciphertext_offset + i) % 256) as u8;
-        }
-
-        let token = EncryptedToken::from_bytes(&data).unwrap();
-
-        // Verify ephemeral pubkey and nonce were parsed correctly
-        assert_eq!(&token.ephemeral_pubkey[..], &data[..PUBKEY_SIZE]);
-        assert_eq!(
-            &token.nonce[..],
-            &data[PUBKEY_SIZE..(PUBKEY_SIZE + NONCE_SIZE)]
-        );
-
-        // Verify ciphertext
-        assert_eq!(
-            token.ciphertext.len(),
-            ENCRYPTED_TOKEN_SIZE - PUBKEY_SIZE - NONCE_SIZE
-        );
-        assert_eq!(token.ciphertext, data[ciphertext_offset..].to_vec());
-    }
-
-    #[test]
-    fn test_encrypted_token_too_small() {
-        let data = vec![0u8; ENCRYPTED_TOKEN_SIZE - 1];
-        let result = EncryptedToken::from_bytes(&data);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("Invalid token size"));
-        assert!(
-            err.to_string()
-                .contains(&format!("{}", ENCRYPTED_TOKEN_SIZE - 1))
-        );
-    }
-
-    #[test]
-    fn test_encrypted_token_too_large() {
-        let data = vec![0u8; ENCRYPTED_TOKEN_SIZE + 1];
-        let result = EncryptedToken::from_bytes(&data);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("Invalid token size"));
-    }
-
-    #[test]
-    fn test_encrypted_token_empty() {
-        let data: Vec<u8> = vec![];
-        let result = EncryptedToken::from_bytes(&data);
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn test_platform_display_coverage() {
         // Test that unknown platforms give informative error messages
         let err = Platform::from_byte(0xff).unwrap_err();
@@ -724,44 +523,6 @@ mod tests {
 
         let err = Platform::from_byte(0x00).unwrap_err();
         assert!(err.to_string().contains("0x00"));
-    }
-
-    #[test]
-    fn test_token_payload_debug_redacts_device_token() {
-        let device_token = vec![0xAB; 32];
-        let token_hex = hex::encode(&device_token);
-        let payload = TokenPayload {
-            platform: Platform::Apns,
-            device_token,
-        };
-
-        let debug = format!("{payload:?}");
-
-        assert!(debug.contains("TokenPayload"));
-        assert!(debug.contains("Apns"));
-        assert!(debug.contains("32 bytes"));
-        // Neither the derived-Debug decimal form (`171, 171, ...`) nor any hex
-        // rendering of the token may appear.
-        assert!(!debug.contains("171"));
-        assert!(!debug.contains(&token_hex));
-        assert!(!contains_hex_run(&debug, 16));
-    }
-
-    #[test]
-    fn test_encrypted_token_debug_redacts_all_bytes() {
-        let token = EncryptedToken::from_bytes(&[0xCD; ENCRYPTED_TOKEN_SIZE]).unwrap();
-
-        let debug = format!("{token:?}");
-
-        assert!(debug.contains("EncryptedToken"));
-        // Lengths (structural metadata) are printed for every field...
-        assert!(debug.contains("32 bytes"));
-        assert!(debug.contains("12 bytes"));
-        assert!(debug.contains("1040 bytes"));
-        // ...but the bytes themselves never appear, in decimal or hex form.
-        assert!(!debug.contains("205"));
-        assert!(!debug.contains("cd"));
-        assert!(!contains_hex_run(&debug, 16));
     }
 
     #[test]

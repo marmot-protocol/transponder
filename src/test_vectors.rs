@@ -497,7 +497,7 @@ mod tests {
         // Decrypt and verify
         let payload = decryptor.decrypt_bytes(&encrypted).unwrap();
         assert_eq!(payload.platform, crate::crypto::Platform::Apns);
-        assert_eq!(payload.device_token, test_token.device_token);
+        assert_eq!(*payload.device_token, test_token.device_token);
     }
 
     #[test]
@@ -556,7 +556,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_gift_wrap_unwrap_roundtrip() {
-        use crate::crypto::Nip59Handler;
+        use crate::crypto::{Nip59Handler, PushVersion};
 
         let server_keys = Keys::generate();
         let sender_keys = Keys::generate();
@@ -572,14 +572,13 @@ mod tests {
         let handler = Nip59Handler::new(server_keys.clone());
         let unwrapped = handler.unwrap(&gift_wrap).await.unwrap();
 
-        let tokens = unwrapped.parse_tokens().unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].len(), ENCRYPTED_TOKEN_SIZE);
+        let trigger = unwrapped.parse_trigger(1, &[PushVersion::V1]).unwrap();
+        assert_eq!(trigger.content.len(), ENCRYPTED_TOKEN_SIZE);
     }
 
     #[tokio::test]
     async fn test_full_decryption_roundtrip() {
-        use crate::crypto::{Nip59Handler, TokenDecryptor};
+        use crate::crypto::{Nip59Handler, PushVersion, TokenDecryptor};
 
         let server_keys = Keys::generate();
         let sender_keys = Keys::generate();
@@ -599,12 +598,11 @@ mod tests {
         // Unwrap
         let notification = nip59_handler.unwrap(&gift_wrap).await.unwrap();
 
-        // Parse tokens
-        let token_bytes = notification.parse_tokens().unwrap();
-        assert_eq!(token_bytes.len(), 1);
+        // Parse the trigger, which holds one token
+        let trigger = notification.parse_trigger(1, &[PushVersion::V1]).unwrap();
 
         // Decrypt token
-        let payload = token_decryptor.decrypt_bytes(&token_bytes[0]).unwrap();
+        let payload = token_decryptor.decrypt_bytes(&trigger.content).unwrap();
         assert_eq!(payload.platform, crate::crypto::Platform::Apns);
         assert_eq!(payload.device_token_hex().as_str(), device_token_hex);
     }

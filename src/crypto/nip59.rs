@@ -2,11 +2,19 @@
 //!
 //! Implements the gift wrap protocol for extracting kind 446 notification requests
 //! from encrypted Nostr events.
+//!
+//! Errors from this module are logged, so they never include text the sender
+//! wrote. A JSON error from a library can: it quotes the value it failed on.
+
+use std::fmt;
+use std::slice::ChunksExact;
 
 use nostr_sdk::prelude::*;
+use zeroize::Zeroizing;
 
 use crate::crypto::token::ENCRYPTED_TOKEN_SIZE;
 use crate::crypto::token_v2::ENCRYPTED_TOKEN_V2_SIZE;
+use crate::defaults::MAX_TOKENS_PER_EVENT;
 use crate::error::{Error, Result};
 
 /// Kind for Marmot Push notification requests (rumor inside seal).
@@ -64,46 +72,20 @@ impl PushVersion {
     }
 }
 
-/// A structurally valid kind 446 trigger: its version and its fixed-size chunks.
+/// A structurally valid kind 446 trigger.
 #[derive(Debug)]
 pub struct ParsedTrigger {
     /// The rumor's Marmot Push version.
     pub version: PushVersion,
-    /// The decoded content split into `version.chunk_size()`-byte chunks,
-    /// padding included, in order. Concatenated, they are the decoded content.
-    pub chunks: Vec<Vec<u8>>,
+    /// The decoded content: one or more chunks, padding included.
+    pub content: Zeroizing<Vec<u8>>,
 }
 
-pub use crate::defaults::DEFAULT_MAX_TOKENS_PER_EVENT;
-use crate::defaults::MAX_TOKENS_PER_EVENT;
-
-/// Maximum number of characters of attacker-controlled tag content included in
-/// error messages.
-const MAX_TAG_VALUE_ERROR_CHARS: usize = 32;
-
-/// Maximum number of characters of a parse-error detail (which can embed
-/// attacker-controlled decrypted plaintext) included in error messages.
-const MAX_PARSE_ERROR_CHARS: usize = 128;
-
-/// Bound and escape attacker-controlled text before embedding it in an error
-/// message.
-///
-/// Errors from this module are logged verbatim (`warn!(error = %e, ...)` in
-/// the event processor), so any decrypted gift-wrap content that reaches an
-/// error string must be length-bounded and control-character-escaped to
-/// prevent log injection and log-volume amplification.
-fn sanitize_for_error(value: &str, max_chars: usize) -> String {
-    let mut chars = value.chars();
-    let mut sanitized = String::new();
-
-    for ch in chars.by_ref().take(max_chars) {
-        sanitized.extend(ch.escape_default());
+impl ParsedTrigger {
+    /// The encrypted tokens and padding, `version.chunk_size()` bytes each.
+    pub fn chunks(&self) -> ChunksExact<'_, u8> {
+        self.content.chunks_exact(self.version.chunk_size())
     }
-    if chars.next().is_some() {
-        sanitized.push_str("...");
-    }
-
-    sanitized
 }
 
 const fn max_encoded_token_blob_len(max_tokens: usize, chunk_size: usize) -> usize {
@@ -235,30 +217,15 @@ impl Nip59Handler {
         let seal_json = self
             .keys
             .nip44_decrypt(&event.pubkey, &event.content)
-            .map_err(|e| {
-                Error::Crypto(format!(
-                    "Failed to decrypt gift wrap: {}",
-                    sanitize_for_error(&e.to_string(), MAX_PARSE_ERROR_CHARS)
-                ))
-            })?;
-        // Parse-error details can embed the (attacker-controlled) decrypted
-        // plaintext, so they are bounded and escaped before formatting.
-        let seal = Event::from_json(&seal_json).map_err(|e| {
-            Error::Crypto(format!(
-                "Failed to parse seal event: {}",
-                sanitize_for_error(&e.to_string(), MAX_PARSE_ERROR_CHARS)
-            ))
-        })?;
+            .map_err(|_| Error::Crypto("Failed to decrypt gift wrap".to_string()))?;
+        let seal = Event::from_json(&seal_json)
+            .map_err(|_| Error::Crypto("Failed to parse seal event".to_string()))?;
 
         // Step 3: verify the seal signature, then the seal kind. nostr-sdk's
         // `UnwrappedGift::from_gift_wrap` verifies the signature but not the
         // kind; both are enforced here.
-        seal.verify().map_err(|e| {
-            Error::Crypto(format!(
-                "Invalid seal: {}",
-                sanitize_for_error(&e.to_string(), MAX_PARSE_ERROR_CHARS)
-            ))
-        })?;
+        seal.verify()
+            .map_err(|_| Error::Crypto("Invalid seal ID or signature".to_string()))?;
         if seal.kind != Kind::Seal {
             return Err(Error::Crypto(format!(
                 "Expected seal (kind 13), got kind {}",
@@ -276,18 +243,11 @@ impl Nip59Handler {
         let rumor_json = self
             .keys
             .nip44_decrypt(&seal.pubkey, &seal.content)
-            .map_err(|e| {
-                Error::Crypto(format!(
-                    "Failed to decrypt seal: {}",
-                    sanitize_for_error(&e.to_string(), MAX_PARSE_ERROR_CHARS)
-                ))
-            })?;
-        let rumor = UnsignedEvent::from_json(&rumor_json).map_err(|e| {
-            Error::Crypto(format!(
-                "Failed to parse rumor: {}",
-                sanitize_for_error(&e.to_string(), MAX_PARSE_ERROR_CHARS)
-            ))
-        })?;
+            .map(Zeroizing::new)
+            .map_err(|_| Error::Crypto("Failed to decrypt seal".to_string()))?;
+        let rumor = UnsignedEvent::from_json(&rumor_json)
+            .map_err(|_| Error::Crypto("Failed to parse rumor".to_string()))?;
+        let content = Zeroizing::new(rumor.content);
 
         // Step 5: bind the rumor author to the seal signer. The rumor is
         // unsigned, so its `pubkey` is attacker-chosen; the seal signer is the
@@ -307,23 +267,26 @@ impl Nip59Handler {
         }
 
         Ok(UnwrappedNotification {
-            content: rumor.content,
+            content,
             tags: rumor.tags,
-            created_at: rumor.created_at,
         })
     }
 }
 
 /// Unwrapped notification request data.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct UnwrappedNotification {
     /// Content containing encrypted tokens as a single base64 blob.
-    pub content: String,
+    pub content: Zeroizing<String>,
     /// Rumor tags used for exact version validation.
     pub tags: Tags,
-    /// When the rumor was created.
-    pub created_at: Timestamp,
+}
+
+/// Shows nothing: extra tags from a faulty client could name the recipient.
+impl fmt::Debug for UnwrappedNotification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnwrappedNotification")
+            .finish_non_exhaustive()
+    }
 }
 
 impl UnwrappedNotification {
@@ -345,40 +308,16 @@ impl UnwrappedNotification {
             ));
         }
 
-        match tag.content() {
-            Some(value) if tag.as_slice().len() == 2 => PushVersion::from_tag_value(value)
-                .ok_or_else(|| {
-                    Error::InvalidToken(format!(
-                        "Unsupported version tag value: {}",
-                        sanitize_for_error(value, MAX_TAG_VALUE_ERROR_CHARS)
-                    ))
-                }),
-            Some(value) => Err(Error::InvalidToken(format!(
-                "Unsupported version tag value: {}",
-                sanitize_for_error(value, MAX_TAG_VALUE_ERROR_CHARS)
-            ))),
-            None => Err(Error::InvalidToken(
-                "Missing value for required version tag".to_string(),
-            )),
-        }
-    }
-
-    /// Parse the encrypted tokens from the content.
-    ///
-    /// The content is expected to be a single RFC 4648 standard base64 string
-    /// containing one or more concatenated encrypted tokens.
-    #[allow(dead_code)]
-    #[must_use = "parsed tokens must be handled or parsing errors will be ignored"]
-    pub fn parse_tokens(&self) -> Result<Vec<Vec<u8>>> {
-        self.parse_tokens_with_limit(DEFAULT_MAX_TOKENS_PER_EVENT)
-    }
-
-    /// Parse the encrypted tokens from the content with an event-local token
-    /// limit, accepting either supported version.
-    #[must_use = "parsed tokens must be handled or parsing errors will be ignored"]
-    pub fn parse_tokens_with_limit(&self, max_tokens: usize) -> Result<Vec<Vec<u8>>> {
-        self.parse_trigger(max_tokens, &[PushVersion::V1, PushVersion::V2])
-            .map(|trigger| trigger.chunks)
+        let version = match tag.as_slice() {
+            [_] => {
+                return Err(Error::InvalidToken(
+                    "Missing value for required version tag".to_string(),
+                ));
+            }
+            [_, value] => PushVersion::from_tag_value(value),
+            _ => None,
+        };
+        version.ok_or_else(|| Error::InvalidToken("Unsupported version tag value".to_string()))
     }
 
     /// Validate the trigger's version tag and split its content into chunks.
@@ -415,8 +354,9 @@ impl UnwrappedNotification {
             )));
         }
 
-        let decoded = BASE64_STANDARD
-            .decode(&self.content)
+        let mut decoded = Zeroizing::new(Vec::new());
+        BASE64_STANDARD
+            .decode_vec(&self.content, &mut decoded)
             .map_err(|e| Error::InvalidToken(format!("Failed to decode token blob: {e}")))?;
 
         if decoded.is_empty() {
@@ -437,10 +377,7 @@ impl UnwrappedNotification {
         // chunk count cannot exceed `max_tokens`.
         Ok(ParsedTrigger {
             version,
-            chunks: decoded
-                .chunks(chunk_size)
-                .map(|chunk| chunk.to_vec())
-                .collect(),
+            content: decoded,
         })
     }
 }
@@ -460,36 +397,32 @@ mod tests {
 
     fn notification(content: String) -> UnwrappedNotification {
         UnwrappedNotification {
-            content,
+            content: content.into(),
             tags: version_only_tags(),
-            created_at: Timestamp::now(),
         }
     }
 
-    fn contains_hex_run(input: &str, target_len: usize) -> bool {
-        let mut run_len = 0;
+    const BOTH: &[PushVersion] = &[PushVersion::V1, PushVersion::V2];
 
-        for ch in input.chars() {
-            if ch.is_ascii_hexdigit() {
-                run_len += 1;
-                if run_len >= target_len {
-                    return true;
-                }
-            } else {
-                run_len = 0;
-            }
-        }
-
-        false
+    fn parse(notification: &UnwrappedNotification) -> Result<Vec<Vec<u8>>> {
+        let trigger = notification.parse_trigger(MAX_TOKENS_PER_EVENT, BOTH)?;
+        Ok(trigger.chunks().map(<[u8]>::to_vec).collect())
     }
 
     #[test]
-    fn test_unwrapped_notification_debug_excludes_sender_metadata() {
-        let notification = notification(BASE64_STANDARD.encode(vec![0x01; ENCRYPTED_TOKEN_SIZE]));
-        let debug = format!("{notification:?}");
+    fn debug_output_hides_what_the_sender_wrote() {
+        let content = BASE64_STANDARD.encode([0xab; ENCRYPTED_TOKEN_SIZE]);
+        let mut notification = notification(content.clone());
+        let trigger = notification.parse_trigger(1, BOTH).unwrap();
+        let debug = format!("{trigger:?}");
+        assert!(!debug.contains("171, 171"), "{debug}");
 
-        assert!(!debug.contains("sender"));
-        assert!(!contains_hex_run(&debug, 64));
+        notification
+            .tags
+            .push(Tag::parse(["p", "a-recipient"]).unwrap());
+        let debug = format!("{notification:?}");
+        assert!(!debug.contains(&content), "{debug}");
+        assert!(!debug.contains("a-recipient"), "{debug}");
     }
 
     #[test]
@@ -547,7 +480,7 @@ mod tests {
             .unwrap();
 
         let unwrapped = handler.unwrap(&gift_wrap).await.unwrap();
-        assert_eq!(unwrapped.content, "token-blob");
+        assert_eq!(*unwrapped.content, "token-blob");
     }
 
     #[tokio::test]
@@ -562,7 +495,7 @@ mod tests {
         let gift_wrap = manual_gift_wrap(&sender_keys, &server_keys, rumor, Kind::Seal).await;
 
         let unwrapped = handler.unwrap(&gift_wrap).await.unwrap();
-        assert_eq!(unwrapped.content, "token-blob");
+        assert_eq!(*unwrapped.content, "token-blob");
     }
 
     /// A trigger at the protocol ceiling: 32 v2-sized chunks of random bytes,
@@ -727,17 +660,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_unwrap_rejects_non_event_seal_payload() {
-        let server_keys = Keys::generate();
-        let handler = Nip59Handler::new(server_keys.clone());
-
-        let gift_wrap = wrap_seal_json(&server_keys, "not a seal event").await;
-
-        let error = handler.unwrap(&gift_wrap).await.unwrap_err().to_string();
-        assert!(error.contains("Failed to parse seal event"));
-    }
-
-    #[tokio::test]
     async fn test_unwrap_rejects_tampered_seal() {
         let server_keys = Keys::generate();
         let sender_keys = Keys::generate();
@@ -790,21 +712,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_unwrap_rejects_non_json_rumor() {
+    async fn errors_hide_what_the_sender_wrote() {
+        // The processor logs these errors. In each case the client put its
+        // encrypted token where something else belongs.
         let server_keys = Keys::generate();
         let sender_keys = Keys::generate();
         let handler = Nip59Handler::new(server_keys.clone());
+        let secret = "an-encrypted-token";
+        let misplaced = serde_json::json!({
+            "pubkey": sender_keys.public_key(),
+            "created_at": secret,
+            "kind": 446,
+            "tags": [],
+            "content": "",
+        })
+        .to_string();
 
+        let in_seal = wrap_seal_json(&server_keys, &misplaced).await;
         let seal_content = sender_keys
-            .nip44_encrypt(&server_keys.public_key(), "not a rumor")
+            .nip44_encrypt(&server_keys.public_key(), &misplaced)
             .unwrap();
         let seal = EventBuilder::new(Kind::Seal, seal_content)
             .finalize(&sender_keys)
             .unwrap();
-        let gift_wrap = wrap_seal_json(&server_keys, &seal.as_json()).await;
+        let in_rumor = wrap_seal_json(&server_keys, &seal.as_json()).await;
+        let in_version = UnwrappedNotification {
+            content: "".to_string().into(),
+            tags: Tags::parse([[TAG_VERSION, secret]]).unwrap(),
+        };
 
-        let error = handler.unwrap(&gift_wrap).await.unwrap_err().to_string();
-        assert!(error.contains("Failed to parse rumor"));
+        for (error, text) in [
+            (
+                handler.unwrap(&in_seal).await.unwrap_err(),
+                "Crypto error: Failed to parse seal event",
+            ),
+            (
+                handler.unwrap(&in_rumor).await.unwrap_err(),
+                "Crypto error: Failed to parse rumor",
+            ),
+            (
+                parse(&in_version).unwrap_err(),
+                "Invalid token: Unsupported version tag value",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
     }
 
     #[tokio::test]
@@ -850,7 +802,7 @@ mod tests {
 
         let notification = notification(BASE64_STANDARD.encode(&concatenated));
 
-        let tokens = notification.parse_tokens().unwrap();
+        let tokens = parse(&notification).unwrap();
         assert_eq!(tokens.len(), 2);
         assert_eq!(tokens[0], token1);
         assert_eq!(tokens[1], token2);
@@ -859,12 +811,13 @@ mod tests {
     #[test]
     fn test_parse_rejects_non_version_tag() {
         let notification = UnwrappedNotification {
-            content: BASE64_STANDARD.encode(vec![0x01; ENCRYPTED_TOKEN_SIZE]),
+            content: BASE64_STANDARD
+                .encode(vec![0x01; ENCRYPTED_TOKEN_SIZE])
+                .into(),
             tags: Tags::parse([["encoding", "base64"]]).unwrap(),
-            created_at: Timestamp::now(),
         };
 
-        let result = notification.parse_tokens();
+        let result = parse(&notification);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("unsupported tag"));
     }
@@ -872,12 +825,13 @@ mod tests {
     #[test]
     fn test_parse_rejects_missing_version_tag_value() {
         let notification = UnwrappedNotification {
-            content: BASE64_STANDARD.encode(vec![0x01; ENCRYPTED_TOKEN_SIZE]),
+            content: BASE64_STANDARD
+                .encode(vec![0x01; ENCRYPTED_TOKEN_SIZE])
+                .into(),
             tags: Tags::from_list(vec![Tag::parse([TAG_VERSION]).unwrap()]),
-            created_at: Timestamp::now(),
         };
 
-        let result = notification.parse_tokens();
+        let result = parse(&notification);
         assert!(result.is_err());
         assert!(
             result
@@ -891,7 +845,7 @@ mod tests {
     fn test_parse_invalid_base64() {
         let notification = notification("not valid base64!!!".to_string());
 
-        let result = notification.parse_tokens();
+        let result = parse(&notification);
         assert!(result.is_err());
         assert!(
             result
@@ -905,7 +859,7 @@ mod tests {
     fn test_parse_empty_token_blob() {
         let notification = notification(String::new());
 
-        let result = notification.parse_tokens();
+        let result = parse(&notification);
         assert!(result.is_err());
         assert!(
             result
@@ -920,7 +874,7 @@ mod tests {
         let token = vec![0xde; ENCRYPTED_TOKEN_SIZE];
         let notification = notification(BASE64_STANDARD.encode(&token));
 
-        let tokens = notification.parse_tokens().unwrap();
+        let tokens = parse(&notification).unwrap();
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0], token);
     }
@@ -933,7 +887,7 @@ mod tests {
         let concatenated: Vec<u8> = token_data.iter().flatten().copied().collect();
         let notification = notification(BASE64_STANDARD.encode(&concatenated));
 
-        let tokens = notification.parse_tokens().unwrap();
+        let tokens = parse(&notification).unwrap();
         assert_eq!(tokens.len(), 10);
         for (i, token) in tokens.iter().enumerate() {
             assert_eq!(token, &vec![i as u8; ENCRYPTED_TOKEN_SIZE]);
@@ -942,21 +896,21 @@ mod tests {
 
     #[test]
     fn test_parse_accepts_default_max_tokens() {
-        let concatenated = vec![0x42; DEFAULT_MAX_TOKENS_PER_EVENT * ENCRYPTED_TOKEN_SIZE];
+        let concatenated = vec![0x42; MAX_TOKENS_PER_EVENT * ENCRYPTED_TOKEN_SIZE];
         let notification = notification(BASE64_STANDARD.encode(&concatenated));
 
-        let tokens = notification.parse_tokens().unwrap();
-        assert_eq!(tokens.len(), DEFAULT_MAX_TOKENS_PER_EVENT);
+        let tokens = parse(&notification).unwrap();
+        assert_eq!(tokens.len(), MAX_TOKENS_PER_EVENT);
     }
 
     #[test]
     fn test_parse_rejects_more_than_default_max_tokens_before_decode() {
-        let concatenated = vec![0x42; (DEFAULT_MAX_TOKENS_PER_EVENT + 1) * ENCRYPTED_TOKEN_SIZE];
+        let concatenated = vec![0x42; (MAX_TOKENS_PER_EVENT + 1) * ENCRYPTED_TOKEN_SIZE];
         let notification = notification(BASE64_STANDARD.encode(&concatenated));
 
-        let result = notification.parse_tokens();
+        let result = parse(&notification);
         assert!(result.is_err());
-        let expected_error = exceeds_max_tokens_message(DEFAULT_MAX_TOKENS_PER_EVENT);
+        let expected_error = exceeds_max_tokens_message(MAX_TOKENS_PER_EVENT);
         assert!(result.unwrap_err().to_string().contains(&expected_error));
     }
 
@@ -967,13 +921,13 @@ mod tests {
         let concatenated = vec![0x24; MAX_TOKENS * ENCRYPTED_TOKEN_SIZE];
         let within_limit = notification(BASE64_STANDARD.encode(&concatenated));
 
-        let tokens = within_limit.parse_tokens_with_limit(MAX_TOKENS).unwrap();
-        assert_eq!(tokens.len(), MAX_TOKENS);
+        let trigger = within_limit.parse_trigger(MAX_TOKENS, BOTH).unwrap();
+        assert_eq!(trigger.chunks().len(), MAX_TOKENS);
 
         let concatenated = vec![0x42; (MAX_TOKENS + 1) * ENCRYPTED_TOKEN_SIZE];
         let over_limit = notification(BASE64_STANDARD.encode(&concatenated));
 
-        let result = over_limit.parse_tokens_with_limit(MAX_TOKENS);
+        let result = over_limit.parse_trigger(MAX_TOKENS, BOTH);
         assert!(result.is_err());
         let expected_error = exceeds_max_tokens_message(MAX_TOKENS);
         assert!(result.unwrap_err().to_string().contains(&expected_error));
@@ -984,7 +938,7 @@ mod tests {
         let concatenated = vec![0x42; (MAX_TOKENS_PER_EVENT + 1) * ENCRYPTED_TOKEN_SIZE];
         let notification = notification(BASE64_STANDARD.encode(&concatenated));
 
-        let result = notification.parse_tokens_with_limit(MAX_TOKENS_PER_EVENT + 1);
+        let result = notification.parse_trigger(MAX_TOKENS_PER_EVENT + 1, BOTH);
         assert!(result.is_err());
         let expected_error = exceeds_max_tokens_message(MAX_TOKENS_PER_EVENT);
         assert!(result.unwrap_err().to_string().contains(&expected_error));
@@ -995,7 +949,7 @@ mod tests {
         let invalid_len = ENCRYPTED_TOKEN_SIZE - 1;
         let notification = notification(BASE64_STANDARD.encode(vec![0xAA; invalid_len]));
 
-        let result = notification.parse_tokens();
+        let result = parse(&notification);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("not a multiple"));
     }
@@ -1005,7 +959,7 @@ mod tests {
         let token = vec![0x01; ENCRYPTED_TOKEN_SIZE];
         let notification = notification(BASE64_STANDARD.encode(&token));
 
-        let tokens = notification.parse_tokens().unwrap();
+        let tokens = parse(&notification).unwrap();
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0], token);
     }
@@ -1014,70 +968,69 @@ mod tests {
     fn test_parse_rejects_encoding_tag() {
         let token = vec![0x01; ENCRYPTED_TOKEN_SIZE];
         let notification = UnwrappedNotification {
-            content: BASE64_STANDARD.encode(&token),
+            content: BASE64_STANDARD.encode(&token).into(),
             tags: Tags::parse([
                 [TAG_VERSION, VERSION_MARMOT_PUSH_V1],
                 ["encoding", "base64"],
             ])
             .unwrap(),
-            created_at: Timestamp::now(),
         };
 
-        assert!(notification.parse_tokens().is_err());
+        assert!(parse(&notification).is_err());
     }
 
     #[test]
     fn test_parse_rejects_missing_version_tag() {
         let notification = UnwrappedNotification {
-            content: BASE64_STANDARD.encode(vec![0x01; ENCRYPTED_TOKEN_SIZE]),
+            content: BASE64_STANDARD
+                .encode(vec![0x01; ENCRYPTED_TOKEN_SIZE])
+                .into(),
             tags: Tags::new(),
-            created_at: Timestamp::now(),
         };
 
-        assert!(notification.parse_tokens().is_err());
+        assert!(parse(&notification).is_err());
     }
 
     #[test]
     fn test_parse_rejects_duplicate_version_tags() {
         let notification = UnwrappedNotification {
-            content: BASE64_STANDARD.encode(vec![0x01; ENCRYPTED_TOKEN_SIZE]),
+            content: BASE64_STANDARD
+                .encode(vec![0x01; ENCRYPTED_TOKEN_SIZE])
+                .into(),
             tags: Tags::from_list(vec![
                 Tag::parse([TAG_VERSION, VERSION_MARMOT_PUSH_V1]).unwrap(),
                 Tag::parse([TAG_VERSION, VERSION_MARMOT_PUSH_V1]).unwrap(),
             ]),
-            created_at: Timestamp::now(),
         };
 
-        assert!(notification.parse_tokens().is_err());
+        assert!(parse(&notification).is_err());
     }
 
     #[test]
     fn test_parse_rejects_legacy_version() {
         let notification = UnwrappedNotification {
-            content: BASE64_STANDARD.encode(vec![0x11; ENCRYPTED_TOKEN_SIZE]),
+            content: BASE64_STANDARD
+                .encode(vec![0x11; ENCRYPTED_TOKEN_SIZE])
+                .into(),
             tags: Tags::parse([[TAG_VERSION, "mip05-v1"]]).unwrap(),
-            created_at: Timestamp::now(),
         };
 
-        let result = notification.parse_tokens();
+        let result = parse(&notification);
         assert!(result.is_err());
         assert!(
             result
                 .unwrap_err()
                 .to_string()
-                .contains("Unsupported version tag value: mip05-v1")
+                .contains("Unsupported version tag value")
         );
     }
 
     fn v2_notification(content: String) -> UnwrappedNotification {
         UnwrappedNotification {
-            content,
+            content: content.into(),
             tags: Tags::parse([[TAG_VERSION, VERSION_MARMOT_PUSH_V2]]).unwrap(),
-            created_at: Timestamp::now(),
         }
     }
-
-    const BOTH: &[PushVersion] = &[PushVersion::V1, PushVersion::V2];
 
     #[test]
     fn test_parse_v2_trigger_splits_2170_byte_chunks() {
@@ -1088,7 +1041,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(trigger.version, PushVersion::V2);
-        assert_eq!(trigger.chunks, chunks);
+        assert!(trigger.chunks().eq(&chunks));
     }
 
     #[test]
@@ -1098,7 +1051,7 @@ mod tests {
             let trigger = v2_notification(content)
                 .parse_trigger(MAX_TOKENS_PER_EVENT, BOTH)
                 .unwrap();
-            assert_eq!(trigger.chunks.len(), count);
+            assert_eq!(trigger.chunks().len(), count);
         }
     }
 
@@ -1169,9 +1122,8 @@ mod tests {
             Tags::parse([[TAG_VERSION, "marmot-push-v3"]]).unwrap(),
         ] {
             let notification = UnwrappedNotification {
-                content: content.clone(),
+                content: content.clone().into(),
                 tags,
-                created_at: Timestamp::now(),
             };
             assert!(
                 notification
@@ -1179,50 +1131,5 @@ mod tests {
                     .is_err()
             );
         }
-    }
-
-    #[test]
-    fn test_tag_value_error_escapes_and_truncates_attacker_content() {
-        let long_tail = "B".repeat(512);
-        let injected = format!("marmot-push-v1\n2026-07-03 ERROR forged line {long_tail}");
-        let notification = UnwrappedNotification {
-            content: BASE64_STANDARD.encode(vec![0x01; ENCRYPTED_TOKEN_SIZE]),
-            tags: Tags::parse([[TAG_VERSION, injected.as_str()]]).unwrap(),
-            created_at: Timestamp::now(),
-        };
-
-        let message = notification.parse_tokens().unwrap_err().to_string();
-
-        assert!(message.contains("Unsupported version tag value"));
-        // The raw value must never appear: no control characters, no
-        // unbounded content.
-        assert!(!message.contains(&injected));
-        assert!(
-            !message.contains('\n'),
-            "control characters must be escaped: {message:?}"
-        );
-        assert!(
-            !message.contains(&long_tail),
-            "value must be truncated: {message:?}"
-        );
-        // The newline survives only in escaped form, and truncation is marked.
-        assert!(message.contains("\\n"));
-        assert!(message.contains("..."));
-    }
-
-    #[test]
-    fn test_sanitize_for_error_keeps_short_printable_values() {
-        assert_eq!(sanitize_for_error("hex", 32), "hex");
-    }
-
-    #[test]
-    fn test_sanitize_for_error_escapes_and_truncates() {
-        let value = format!("a\nb{}", "c".repeat(64));
-        assert_eq!(sanitize_for_error(&value, 8), "a\\nbccccc...");
-    }
-
-    #[test]
-    fn test_sanitize_for_error_no_marker_at_exact_limit() {
-        assert_eq!(sanitize_for_error("abcd", 4), "abcd");
     }
 }
