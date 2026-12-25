@@ -7,13 +7,4 @@ mod admission;
 mod dedup;
 mod processor;
 
-pub use processor::{EventProcessor, ReplayProtectionConfig, TokenRateLimitConfig};
-
-#[cfg(test)]
-pub(crate) use processor::EventProcessorBuilder;
-
-#[allow(unused_imports)]
-pub use crate::defaults::{DEFAULT_DEDUP_RETENTION_SECS, DEFAULT_MAX_DEDUP_CACHE_SIZE};
-
-#[allow(unused_imports)]
-pub(crate) use dedup::DEDUP_WINDOW;
+pub use processor::EventProcessor;

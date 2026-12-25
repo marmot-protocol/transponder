@@ -13,7 +13,6 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, error, info, warn};
 
 use crate::config::AppConfig;
-use crate::crypto::{Nip59Handler, TokenDecryptor};
 use crate::keys::{load_push_v2_keyring, load_server_keys};
 use crate::metrics::Metrics;
 use crate::nostr::client::RelayClient;
@@ -247,9 +246,6 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         "Server public key"
     );
 
-    // Initialize crypto handlers
-    let nip59_handler = Nip59Handler::new(keys.clone());
-    let token_decryptor = TokenDecryptor::new(&keys);
     let push_v2_keyring = load_push_v2_keyring(&mut config.server, &keys)?;
     match &push_v2_keyring {
         Some(keyring) => info!(
@@ -270,24 +266,13 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         warn!("No push services configured - notifications will not be sent");
     }
 
-    // Create the event processor with configured replay protection and rate
-    // limiting.
-    let rate_limit_config =
-        crate::nostr::events::TokenRateLimitConfig::from_server_config(&config.server);
-    let replay_config =
-        crate::nostr::events::ReplayProtectionConfig::from_server_config(&config.server);
-    let event_processor = Arc::new(
-        EventProcessor::with_replay_config(
-            nip59_handler,
-            token_decryptor,
-            push_dispatcher.clone(),
-            rate_limit_config,
-            replay_config,
-            metrics.clone(),
-        )
-        .context("Failed to initialize event replay protection")?
-        .with_push_v2_keyring(push_v2_keyring),
-    );
+    let event_processor = Arc::new(EventProcessor::new(
+        &config.server,
+        &keys,
+        push_v2_keyring,
+        push_dispatcher.clone(),
+        metrics.clone(),
+    ));
 
     // Initialize relay client
     let (relay_client, events) = RelayClient::with_metrics_and_shutdown_trigger(
@@ -352,8 +337,7 @@ mod tests {
     use super::*;
     use crate::crypto::{Platform, TokenPayload};
     use crate::defaults::DEFAULT_DEDUP_RETENTION_SECS;
-    use crate::nostr::events::EventProcessorBuilder;
-    use crate::test_support::{mock_apns, test_relay_config};
+    use crate::test_support::{default_server_config, mock_apns, test_relay_config};
     use nostr_sdk::local_relay::{LocalRelay, MockRelay};
     use std::io::Write;
     use tempfile::NamedTempFile;
@@ -504,15 +488,14 @@ mod tests {
 
     fn test_event_processor_with_keys() -> (Arc<EventProcessor>, Keys) {
         let keys = Keys::generate();
-        let nip59_handler = Nip59Handler::new(keys.clone());
-        let token_decryptor = TokenDecryptor::new(&keys);
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-        (
-            Arc::new(
-                EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher).build(),
-            ),
-            keys,
-        )
+        let processor = EventProcessor::new(
+            &default_server_config(),
+            &keys,
+            None,
+            Arc::new(PushDispatcher::new(None, None)),
+            Metrics::disabled(),
+        );
+        (Arc::new(processor), keys)
     }
 
     async fn test_event(server_keys: &Keys) -> Event {

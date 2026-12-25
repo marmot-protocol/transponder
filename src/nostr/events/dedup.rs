@@ -8,9 +8,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::crypto::PushVersion;
-use crate::defaults::DEFAULT_DEDUP_RETENTION_SECS;
 
-pub(crate) const DEDUP_WINDOW: Duration = Duration::from_secs(DEFAULT_DEDUP_RETENTION_SECS);
 /// Most entries that [`SeenEventStore::remove_expired`] removes in one call.
 pub(crate) const CLEANUP_BATCH_SIZE: usize = 1000;
 
@@ -363,6 +361,8 @@ impl Reservation {
 mod tests {
     use super::*;
 
+    const RETENTION: Duration = Duration::from_secs(300);
+
     fn hash(byte: u8) -> TriggerKey {
         TriggerKey::v1([byte; 32])
     }
@@ -458,8 +458,8 @@ mod tests {
         let _owner = store.put_reservation(live, reserved_at);
         drop(store.put_reservation(abandoned, reserved_at));
 
-        let now = reserved_at + DEDUP_WINDOW;
-        assert_eq!(store.remove_expired(now, DEDUP_WINDOW), 1);
+        let now = reserved_at + RETENTION;
+        assert_eq!(store.remove_expired(now, RETENTION), 1);
         assert!(
             matches!(store.reserve(live, now), Reservation::Wait(_)),
             "cleanup reclaims abandoned reservations and never live ones"
