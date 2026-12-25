@@ -151,7 +151,7 @@ pub fn mock_fcm() -> FcmClient {
 
 /// A server that takes every push after `delay`.
 pub async fn provider_server(delay: Duration) -> MockServer {
-    let server = MockServer::start().await;
+    let server = MockServer::builder().start().await;
     let accept = ResponseTemplate::new(200).set_delay(delay);
     Mock::given(any()).respond_with(accept).mount(&server).await;
     server

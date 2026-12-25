@@ -179,7 +179,7 @@ mod tests {
     }
 
     async fn parse_body(body: String) -> Option<TestError> {
-        let mock_server = MockServer::start().await;
+        let mock_server = MockServer::builder().start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(400).set_body_string(body))
             .expect(1)
@@ -246,7 +246,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_provider_learns_when_a_push_expires() {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         let accept = Mock::given(any()).respond_with(ResponseTemplate::new(200));
         accept.mount(&server).await;
         let expiry = SystemTime::now() + Duration::from_secs(3600);

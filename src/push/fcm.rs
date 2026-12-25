@@ -632,7 +632,7 @@ iwIDAQAB
     /// A Google that answers the sign-in like this and takes every push, and a
     /// client for it.
     async fn google(sign_in: ResponseTemplate) -> (MockServer, FcmClient) {
-        let google = MockServer::start().await;
+        let google = MockServer::builder().start().await;
         for (at, answer) in [("/token", sign_in), ("/send", ResponseTemplate::new(200))] {
             let post = Mock::given(method("POST")).and(path(at));
             post.respond_with(answer).mount(&google).await;

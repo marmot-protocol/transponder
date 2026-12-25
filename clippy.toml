@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "wiremock::MockServer::start", reason = "its server can still get requests of an earlier test (#437), so use `MockServer::builder().start()`" },
+]
