@@ -350,8 +350,16 @@ fn parse_onion_relay_url(url: &str) -> std::result::Result<RelayUrl, String> {
     Ok(relay_url)
 }
 
+/// Parse any relay address. The server publishes it for everyone to see, and the
+/// Marmot transport binding allows only what is needed to connect.
 fn parse_relay_url(url: &str) -> std::result::Result<RelayUrl, String> {
-    RelayUrl::parse(url).map_err(|error| format!("is not a valid ws:// or wss:// URL: {error}"))
+    let relay_url = RelayUrl::parse(url)
+        .map_err(|error| format!("is not a valid ws:// or wss:// URL: {error}"))?;
+    let url = <&Url>::from(&relay_url);
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err("must not have a user name, password or fragment, because it is public".into());
+    }
+    Ok(relay_url)
 }
 
 #[cfg(test)]
@@ -641,6 +649,10 @@ mod tests {
             ("wss://", "is not a valid ws://"),
             ("ws://private.example.com", "must use wss://; set relays."),
             ("wss://private.onion", "must not have a .onion host"),
+            // The inbox relay list would show it to everyone.
+            ("wss://private@relay.example.com", "must not have a user"),
+            ("wss://:private@relay.example.com", "must not have a user"),
+            ("wss://relay.example.com/#private", "must not have a user"),
         ] {
             let mut config = test_relay_config(vec!["wss://relay.example.com".into(), url.into()]);
             config.allow_unencrypted_clearnet_relays = false;
@@ -659,6 +671,7 @@ mod tests {
             ("private.onion", "is not a valid ws://"),
             // It would be connected to without Tor (#122).
             ("wss://private.example.com", "must have a .onion host"),
+            ("ws://user:private@example.onion", "must not have a user"),
         ] {
             let mut config = test_relay_config(vec!["wss://relay.example.com".into()]);
             config.onion = vec!["ws://example.onion:8080".into(), url.into()];
