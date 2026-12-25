@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use nostr_sdk::prelude::*;
 use transponder::config::RelayConfig;
+use transponder::metrics::Metrics;
 use transponder::nostr::client::RelayClient;
 
 #[tokio::test]
@@ -21,25 +22,22 @@ async fn live_onion_relay_delivers_eose() {
         "reconnect_interval_secs": 2,
     }))
     .unwrap();
-    let keys = Keys::generate();
-    let client = RelayClient::new(keys.clone(), config).await.unwrap();
+    let client = RelayClient::new(Keys::generate(), config, Metrics::new()).await;
+    let (client, _events) = client.unwrap();
     let connected = client.connect().await;
     if connected.is_err() {
-        client.disconnect().await.unwrap();
+        client.disconnect().await;
         panic!("live Tor relay did not connect within the startup deadline");
     }
-    let subscribed = client.subscribe(keys.public_key()).await;
-    assert!(
-        subscribed.is_ok(),
-        "live Tor subscription could not be installed"
-    );
-    let eose = tokio::time::timeout(Duration::from_secs(30), async {
-        while !client.is_receiving().await {
+    let eose = async {
+        while !client.is_receiving() {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            client.refresh_status().await;
         }
-    })
-    .await;
-    client.disconnect().await.unwrap();
+    };
+    let eose = tokio::select! {
+        never = client.stay_subscribed() => match never {},
+        eose = tokio::time::timeout(Duration::from_secs(30), eose) => eose,
+    };
+    client.disconnect().await;
     assert!(eose.is_ok(), "live Tor relay did not deliver EOSE");
 }

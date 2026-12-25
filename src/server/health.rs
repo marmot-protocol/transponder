@@ -136,8 +136,9 @@ impl HealthServer {
         Ok(Some(listener))
     }
 
-    /// Serve on a listener from [`Self::bind`]. Drop the future to stop: requests
-    /// in progress still get their answer, but no new connection is accepted.
+    /// Serve on a listener from [`Self::bind`]. Drop the future to stop: no new
+    /// connection is accepted, and requests in progress get their answer only while
+    /// the process still runs.
     ///
     /// Routes are mounted by flag: `/health` + `/ready` when `health.enabled`,
     /// `/metrics` when `metrics.enabled` (see [`Self::bind`]).
@@ -149,10 +150,9 @@ impl HealthServer {
                 .route("/ready", get(ready_handler));
         }
         if let Some(metrics) = self.metrics.clone() {
-            let push_dispatcher = self.push_dispatcher.clone();
             router = router.route(
                 "/metrics",
-                get(move || metrics_handler(metrics, push_dispatcher))
+                get(move |server| metrics_handler(server, metrics))
                     .layer(GlobalConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS)),
             );
         }
@@ -187,11 +187,7 @@ async fn health_handler() -> impl IntoResponse {
 /// `/ready` reports whether this process can currently deliver notifications.
 /// It returns `200` only when ALL of the following hold:
 ///
-/// 1. **Relays connected** — at least one relay connection, read from the
-///    cached status snapshot maintained by the background status refresher
-///    (and by startup polling). The probe itself is side-effect-free: it
-///    performs no relay-pool enumeration, takes no write locks, and rewrites
-///    no gauges.
+/// 1. **Relays connected** — at least one relay is connected.
 /// 2. **Relays subscribed** — at least one relay has a live gift-wrap
 ///    subscription (its EOSE arrived). A connected relay that CLOSEd the REQ
 ///    or never sent EOSE delivers nothing, so a socket alone is not enough.
@@ -208,8 +204,8 @@ async fn health_handler() -> impl IntoResponse {
 /// still "connected"), push-queue saturation, and delivery latency. With no
 /// push traffic, the delivery-health signal retains its last observed state.
 async fn ready_handler(State(server): State<Arc<HealthServer>>) -> impl IntoResponse {
-    let relays_connected = server.relay_client.is_connected().await;
-    let relays_subscribed = server.relay_client.is_receiving().await;
+    let relays_connected = server.relay_client.is_connected();
+    let relays_subscribed = server.relay_client.is_receiving();
     let apns_configured = server.push_dispatcher.is_configured(Platform::Apns);
     let fcm_configured = server.push_dispatcher.is_configured(Platform::Fcm);
     let apns_delivering = server.push_dispatcher.is_delivering(Platform::Apns);
@@ -239,10 +235,11 @@ async fn ready_handler(State(server): State<Arc<HealthServer>>) -> impl IntoResp
 
 /// Prometheus metrics handler.
 async fn metrics_handler(
+    State(server): State<Arc<HealthServer>>,
     metrics: Metrics,
-    push_dispatcher: Arc<PushDispatcher>,
 ) -> impl IntoResponse {
-    push_dispatcher.publish_gauges();
+    server.relay_client.publish_gauges();
+    server.push_dispatcher.publish_gauges();
     let metric_families = metrics.gather();
     let encoder = TextEncoder::new();
     let mut buffer = vec![];
@@ -293,13 +290,12 @@ mod tests {
 
     /// A server for any free port, without relays, providers or metrics.
     async fn test_server() -> HealthServer {
-        let relay_client = RelayClient::new(Keys::generate(), test_relay_config(vec![]));
         HealthServer {
             config: HealthConfig {
                 enabled: true,
                 bind_address: "127.0.0.1:0".to_string(),
             },
-            relay_client: Arc::new(relay_client.await.unwrap()),
+            relay_client: relay_client_for(vec![]).await,
             push_dispatcher: Arc::new(PushDispatcher::new(None, None)),
             metrics: None,
         }
@@ -313,29 +309,33 @@ mod tests {
         url
     }
 
-    /// A client that is connected to `relay`, but not subscribed.
-    async fn connect_to(relay: &MockRelay) -> Arc<RelayClient> {
-        let config = test_relay_config(vec![relay.url().await.to_string()]);
-        let relay_client = RelayClient::new(Keys::generate(), config).await.unwrap();
-        relay_client.connect().await.unwrap();
+    async fn relay_client_for(relays: Vec<String>) -> Arc<RelayClient> {
+        let config = test_relay_config(relays);
+        let relay_client = RelayClient::new(Keys::generate(), config, Metrics::new());
+        let (relay_client, _events) = relay_client.await.unwrap();
         Arc::new(relay_client)
     }
 
-    /// Subscribe, and wait until the relay's EOSE makes the subscription live
-    /// in the cached status `/ready` reads.
-    async fn mark_relay_live(relay_client: &RelayClient) {
+    /// A client that is connected to `relay`, but not subscribed.
+    async fn connect_to(relay: &MockRelay) -> Arc<RelayClient> {
+        let relay_client = relay_client_for(vec![relay.url().await.to_string()]).await;
+        relay_client.connect().await.unwrap();
         relay_client
-            .subscribe(Keys::generate().public_key())
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !relay_client.is_receiving().await {
+    }
+
+    /// Subscribe, and wait until the relay confirms it.
+    async fn mark_relay_live(relay_client: &RelayClient) {
+        let confirmed = async {
+            while !relay_client.is_receiving() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
-                relay_client.refresh_status().await;
             }
-        })
-        .await
-        .expect("the relay must answer the live subscription with EOSE");
+        };
+        tokio::select! {
+            never = relay_client.stay_subscribed() => match never {},
+            confirmed = tokio::time::timeout(Duration::from_secs(5), confirmed) => {
+                confirmed.expect("the relay must confirm the subscription");
+            }
+        }
     }
 
     async fn get(url: &str) -> (StatusCode, Value) {
