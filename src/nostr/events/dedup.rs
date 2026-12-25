@@ -341,11 +341,21 @@ impl SeenEventStore {
 }
 
 #[cfg(test)]
-pub(crate) fn instant_to_unix_secs(seen_at: Instant, now_wall: u64, now_instant: Instant) -> u64 {
-    if seen_at >= now_instant {
-        now_wall
-    } else {
-        now_wall.saturating_sub(now_instant.duration_since(seen_at).as_secs())
+impl Reservation {
+    /// The guard of an acquired reservation, and whether it was reclaimed.
+    pub(crate) fn acquired(self) -> (ReservationGuard, bool) {
+        match self {
+            Self::Acquired { guard, reclaimed } => (guard, reclaimed),
+            _ => panic!("the reservation should be acquired"),
+        }
+    }
+
+    /// What closes when the owner of the reservation is done.
+    pub(crate) fn waiter(self) -> watch::Receiver<()> {
+        match self {
+            Self::Wait(completed) => completed,
+            _ => panic!("another owner should hold the reservation"),
+        }
     }
 }
 
@@ -359,13 +369,9 @@ mod tests {
 
     /// Acquire a reservation, asserting it was a fresh (non-reclaimed) one.
     fn acquire(store: &mut SeenEventStore, content_hash: TriggerKey) -> ReservationGuard {
-        match store.reserve(content_hash, Instant::now()) {
-            Reservation::Acquired { guard, reclaimed } => {
-                assert!(!reclaimed, "expected a fresh reservation");
-                guard
-            }
-            _ => panic!("reservation must be acquired"),
-        }
+        let (guard, reclaimed) = store.reserve(content_hash, Instant::now()).acquired();
+        assert!(!reclaimed, "expected a fresh reservation");
+        guard
     }
 
     #[tokio::test]
@@ -373,9 +379,7 @@ mod tests {
         let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
         let key = hash(1);
         let owner = acquire(&mut store, key);
-        let Reservation::Wait(mut waiter) = store.reserve(key, Instant::now()) else {
-            panic!("concurrent reservation must wait");
-        };
+        let mut waiter = store.reserve(key, Instant::now()).waiter();
 
         store.release(&key);
         // The wake is the owner's guard dropping, not the release itself.
@@ -393,9 +397,7 @@ mod tests {
         let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
         let key = hash(2);
         let owner = acquire(&mut store, key);
-        let Reservation::Wait(mut waiter) = store.reserve(key, Instant::now()) else {
-            panic!("concurrent reservation must wait");
-        };
+        let mut waiter = store.reserve(key, Instant::now()).waiter();
 
         store.mark_terminal(key, Instant::now());
         drop(owner);
@@ -413,9 +415,7 @@ mod tests {
         let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
         let key = hash(3);
         let owner = acquire(&mut store, key);
-        let Reservation::Wait(mut waiter) = store.reserve(key, Instant::now()) else {
-            panic!("concurrent reservation must wait");
-        };
+        let mut waiter = store.reserve(key, Instant::now()).waiter();
 
         // No release, no mark_terminal: the owner simply ceases to exist.
         drop(owner);
@@ -474,9 +474,7 @@ mod tests {
         let newcomer = hash(3);
 
         let owner = acquire(&mut store, in_flight);
-        let Reservation::Wait(mut waiter) = store.reserve(in_flight, Instant::now()) else {
-            panic!("concurrent reservation must wait");
-        };
+        let mut waiter = store.reserve(in_flight, Instant::now()).waiter();
         assert!(store.mark_terminal(terminal, Instant::now()));
 
         let _newcomer_owner = acquire(&mut store, newcomer);

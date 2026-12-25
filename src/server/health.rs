@@ -318,6 +318,7 @@ async fn metrics_handler(State(state): State<Arc<HealthState>>) -> impl IntoResp
 mod tests {
     use super::*;
     use crate::config::RelayConfig;
+    use crate::test_support::{mock_apns, mock_fcm};
     use nostr_sdk::prelude::*;
     use std::time::Duration;
 
@@ -667,9 +668,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_metrics_endpoint() {
-        use crate::config::FcmConfig;
-        use crate::push::FcmClient;
-
         let keys = Keys::generate();
         let relay_config = RelayConfig {
             clearnet: vec![],
@@ -683,14 +681,9 @@ mod tests {
         let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
         let metrics = Metrics::new().unwrap();
         metrics.init_server_info("0.0.0");
-        let fcm_config = FcmConfig {
-            enabled: true,
-            service_account_path: String::new(),
-            project_id: "test-project".to_string(),
-        };
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            None,
-            Some(FcmClient::mock(fcm_config, true)),
+            Some(mock_apns()),
+            Some(mock_fcm()),
             metrics.clone(),
         ));
         let dispatcher = push_dispatcher.clone();
@@ -720,7 +713,8 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.text().await.unwrap();
         assert!(body.contains("transponder_server_info"));
-        // Nothing but the request itself updates this one.
+        // Nothing but the request itself updates these.
+        assert!(body.contains("transponder_push_queue_size{platform=\"apns\"} 0"));
         assert!(body.contains("transponder_push_queue_size{platform=\"fcm\"} 10000"));
 
         // Shutdown
@@ -793,8 +787,6 @@ mod tests {
     async fn test_ready_requires_a_live_gift_wrap_subscription() {
         // A connected socket is not enough: a relay that CLOSEd our REQ, or
         // never sent its EOSE, delivers no triggers while staying connected.
-        use crate::config::ApnsConfig;
-        use crate::push::ApnsClient;
         use nostr_sdk::local_relay::MockRelay;
 
         let mock = MockRelay::run().await.unwrap();
@@ -815,22 +807,7 @@ mod tests {
         );
         relay_client.connect().await.unwrap();
 
-        let apns_config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Sandbox,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-        let push_dispatcher = Arc::new(PushDispatcher::new(
-            Some(ApnsClient::mock(apns_config, true)),
-            None,
-        ));
+        let push_dispatcher = Arc::new(PushDispatcher::new(Some(mock_apns()), None));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -868,8 +845,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_ready_endpoint_ready() {
-        use crate::config::ApnsConfig;
-        use crate::push::ApnsClient;
         use nostr_sdk::local_relay::MockRelay;
 
         // Start mock relay
@@ -894,19 +869,7 @@ mod tests {
         mark_relay_live(&relay_client).await;
 
         // Create mock APNs client that is configured
-        let apns_config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Sandbox,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-        let apns_client = ApnsClient::mock(apns_config, true);
+        let apns_client = mock_apns();
         let push_dispatcher = Arc::new(PushDispatcher::new(Some(apns_client), None));
 
         // Find a free port
@@ -945,9 +908,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_ready_stays_ready_when_one_of_two_providers_stops_delivering() {
-        use crate::config::{ApnsConfig, FcmConfig};
-        use crate::push::dispatcher::DELIVERY_FAILURE_STREAK_THRESHOLD;
-        use crate::push::{ApnsClient, FcmClient};
         use nostr_sdk::local_relay::MockRelay;
 
         let mock = MockRelay::run().await.unwrap();
@@ -968,36 +928,12 @@ mod tests {
         relay_client.connect().await.unwrap();
         mark_relay_live(&relay_client).await;
 
-        let apns_config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Sandbox,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-        let apns_client = ApnsClient::mock(apns_config, true);
-        let fcm_client = FcmClient::mock(
-            FcmConfig {
-                enabled: true,
-                service_account_path: String::new(),
-                project_id: "test-project".to_string(),
-            },
-            true,
-        );
+        let apns_client = mock_apns();
+        let fcm_client = mock_fcm();
         let push_dispatcher = Arc::new(PushDispatcher::new(Some(apns_client), Some(fcm_client)));
 
-        // Simulate a sustained hard-failure streak (e.g. a revoked APNs key
-        // rejecting every send) as the dispatcher would record it.
-        for _ in 0..DELIVERY_FAILURE_STREAK_THRESHOLD {
-            push_dispatcher
-                .delivery_health(Platform::Apns)
-                .record_hard_failure();
-        }
+        // For example, Apple rejects every push because the key was revoked.
+        push_dispatcher.fail_provider_for_test(Platform::Apns);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

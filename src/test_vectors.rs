@@ -22,9 +22,7 @@ use crate::crypto::ServerKemKeypair;
 use crate::crypto::token::{
     ENCRYPTED_TOKEN_SIZE, MAX_DEVICE_TOKEN_SIZE, PLATFORM_APNS, PLATFORM_FCM, TOKEN_PLAINTEXT_SIZE,
 };
-use crate::crypto::token_v2::{
-    ENCRYPTED_TOKEN_V2_SIZE, KEM_ID_XWING, SERVER_KEM_PUBLIC_KEY_SIZE, seal_token_v2,
-};
+use crate::crypto::token_v2::{ENCRYPTED_TOKEN_V2_SIZE, SERVER_KEM_PUBLIC_KEY_SIZE, seal_token_v2};
 
 /// Marmot Push v1 HKDF salt for key derivation (same as in token.rs).
 const HKDF_SALT: &[u8] = b"marmot-push-token-v1";
@@ -48,7 +46,6 @@ pub struct TestToken {
     pub device_token: Vec<u8>,
 }
 
-#[allow(dead_code)]
 impl TestToken {
     /// Create a test APNs token with a hex device token.
     #[must_use]
@@ -95,15 +92,8 @@ impl TestToken {
     ///
     /// Format: platform || token_length || device_token || random_padding
     fn to_plaintext(&self) -> Vec<u8> {
-        match self.platform {
-            PLATFORM_APNS | PLATFORM_FCM => assert!(
-                (1..=MAX_DEVICE_TOKEN_SIZE).contains(&self.device_token.len()),
-                "device token must be 1..={MAX_DEVICE_TOKEN_SIZE} bytes"
-            ),
-            _ => panic!("unsupported test platform"),
-        }
-
         let token_length = self.device_token.len();
+        assert!((1..=MAX_DEVICE_TOKEN_SIZE).contains(&token_length));
         let mut plaintext = vec![0u8; TOKEN_PLAINTEXT_SIZE];
         plaintext[0] = self.platform;
         plaintext[1..3].copy_from_slice(&(token_length as u16).to_be_bytes());
@@ -119,7 +109,6 @@ pub struct TokenEncryptorV2 {
     server_kem_pk: [u8; SERVER_KEM_PUBLIC_KEY_SIZE],
 }
 
-#[allow(dead_code)]
 impl TokenEncryptorV2 {
     /// Seal tokens to `keypair`'s public key, bound to `server_keys`' Nostr account.
     #[must_use]
@@ -143,15 +132,12 @@ impl TokenEncryptorV2 {
 
 /// A fresh random `marmot-push-v2` padding chunk.
 ///
-/// Its first two bytes are forced off `0x647a` so the chunk fails the header
-/// check deterministically, as all but a 2^-16 fraction of real padding does.
+/// It never starts with `0x647a`, so it always fails the header check, as all
+/// but a 2^-16 fraction of real padding does.
 #[must_use]
 pub fn random_v2_padding_chunk() -> Vec<u8> {
     let mut chunk = vec![0u8; ENCRYPTED_TOKEN_V2_SIZE];
-    getrandom::fill(&mut chunk).expect("random bytes");
-    if u16::from_be_bytes([chunk[0], chunk[1]]) == KEM_ID_XWING {
-        chunk[0] ^= 0x01;
-    }
+    getrandom::fill(&mut chunk[1..]).expect("random bytes");
     chunk
 }
 
@@ -249,7 +235,6 @@ pub struct NotificationContentBuilder {
     tokens: Vec<Vec<u8>>,
 }
 
-#[allow(dead_code)]
 impl NotificationContentBuilder {
     /// Create a new builder targeting the given server keys.
     #[must_use]
@@ -326,7 +311,6 @@ pub struct GiftWrapBuilder {
     sender_keys: Keys,
 }
 
-#[allow(dead_code)]
 impl GiftWrapBuilder {
     /// Create a new gift wrap builder.
     ///
@@ -347,7 +331,7 @@ impl GiftWrapBuilder {
     /// * `content` - The base64 content (concatenated encrypted tokens)
     #[must_use = "event must be used or creation effort is wasted"]
     pub async fn build(&self, content: &str) -> Event {
-        self.build_with_created_at_option(content, None).await
+        self.build_with_version_tag(content, VERSION_MARMOT_PUSH_V1)
     }
 
     /// Build a gift-wrapped `marmot-push-v2` notification request event.
@@ -366,55 +350,9 @@ impl GiftWrapBuilder {
             .finalize(&self.sender_keys)
             .expect("gift wrap creation should not fail")
     }
-
-    /// Build a gift-wrapped notification request with a custom rumor timestamp.
-    #[must_use = "event must be used or creation effort is wasted"]
-    pub async fn build_with_created_at(&self, content: &str, created_at: Timestamp) -> Event {
-        self.build_with_created_at_option(content, Some(created_at))
-            .await
-    }
-
-    async fn build_with_created_at_option(
-        &self,
-        content: &str,
-        created_at: Option<Timestamp>,
-    ) -> Event {
-        let tags =
-            vec![Tag::parse([TAG_VERSION, VERSION_MARMOT_PUSH_V1]).expect("valid version tag")];
-
-        // Create the kind 446 rumor (unsigned event)
-        let mut rumor_builder =
-            EventBuilder::new(Kind::Custom(KIND_NOTIFICATION_REQUEST), content).tags(tags);
-        if let Some(created_at) = created_at {
-            rumor_builder = rumor_builder.custom_created_at(created_at);
-        }
-
-        // Build the unsigned event (rumor)
-        let rumor = rumor_builder.finalize_unsigned(self.sender_keys.public_key());
-
-        // Gift wrap it to the server using EventBuilder::gift_wrap
-        // This creates the seal internally and wraps it
-        nostr_sdk::prelude::GiftWrapBuilder::new(self.server_keys.public_key(), rumor)
-            .finalize(&self.sender_keys)
-            .expect("gift wrap creation should not fail")
-    }
-
-    /// Build a gift-wrapped notification request with the given tokens.
-    pub async fn build_with_tokens(&self, tokens: Vec<TestToken>) -> Event {
-        let encryptor = TokenEncryptor::from_keys(&self.server_keys);
-        let content = tokens
-            .into_iter()
-            .fold(
-                NotificationContentBuilder::new(&self.server_keys),
-                |builder, token| builder.with_raw_token(encryptor.encrypt_base64(&token)),
-            )
-            .build();
-        self.build(&content).await
-    }
 }
 
 /// Pre-built test scenarios for common test cases.
-#[allow(dead_code)]
 pub mod scenarios {
     use super::*;
 

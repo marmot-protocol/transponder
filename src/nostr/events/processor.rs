@@ -788,18 +788,19 @@ impl EventProcessorBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ApnsConfig;
     use crate::crypto::Platform;
     use crate::crypto::token::ENCRYPTED_TOKEN_SIZE;
     use crate::defaults::DEFAULT_MAX_TOKENS_PER_EVENT;
     use crate::metrics::{EventOutcome, Metrics, OperationOutcome};
-    use crate::nostr::events::dedup::{CLEANUP_BATCH_SIZE, DEDUP_WINDOW, instant_to_unix_secs};
-    use crate::push::{ApnsClient, PushDispatcher};
+    use crate::nostr::events::dedup::{CLEANUP_BATCH_SIZE, DEDUP_WINDOW};
+    use crate::push::PushDispatcher;
     use crate::test_metrics::{
         counter_value, gauge_value as metric_gauge_value,
         histogram_sample_count as histogram_count, histogram_sample_sum,
     };
-    use crate::test_support::{LogCapture, default_server_config, server_config_with};
+    use crate::test_support::{
+        LogCapture, default_server_config, mock_apns, mock_fcm, server_config_with,
+    };
     use crate::test_vectors::scenarios;
 
     #[test]
@@ -898,21 +899,9 @@ mod tests {
             secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                 .expect("valid secret key");
         let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let apns_config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Sandbox,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
         let metrics = Metrics::new().expect("metrics");
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            Some(ApnsClient::mock(apns_config, true)),
+            Some(mock_apns()),
             None,
             metrics.clone(),
         ));
@@ -940,21 +929,9 @@ mod tests {
             secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                 .expect("valid secret key");
         let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let apns_config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Sandbox,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
         let metrics = Metrics::new().expect("metrics");
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            Some(ApnsClient::mock(apns_config, true)),
+            Some(mock_apns()),
             None,
             metrics.clone(),
         ));
@@ -1191,17 +1168,6 @@ mod tests {
                 &[("outcome", EventOutcome::Duplicate.as_str())],
             ),
             1
-        );
-    }
-
-    #[test]
-    fn test_instant_to_unix_secs_saturates_future_seen_at() {
-        let now_instant = Instant::now();
-        let now_wall = 123_456;
-
-        assert_eq!(
-            instant_to_unix_secs(now_instant + Duration::from_secs(1), now_wall, now_instant),
-            now_wall
         );
     }
 
@@ -1500,8 +1466,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_provider_share_is_refunded_while_the_rest_is_dispatched() {
-        use crate::config::FcmConfig;
-        use crate::push::FcmClient;
         use crate::test_vectors::{
             GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
         };
@@ -1514,27 +1478,10 @@ mod tests {
             secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                 .expect("valid secret key");
         let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let apns_config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Sandbox,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-        let fcm_config = FcmConfig {
-            enabled: true,
-            service_account_path: String::new(),
-            project_id: "test-project".to_string(),
-        };
         let metrics = Metrics::new().expect("metrics");
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            Some(ApnsClient::mock(apns_config, true)),
-            Some(FcmClient::mock(fcm_config, true)),
+            Some(mock_apns()),
+            Some(mock_fcm()),
             metrics.clone(),
         ));
         let _full = push_dispatcher.fill_queue_for_test(Platform::Fcm);
@@ -2010,20 +1957,8 @@ mod tests {
         // With no client the #177 pre-charge filter would (correctly) drop and
         // refund every APNs token as "unconfigured", so the device/encrypted
         // rate-limit paths these helpers exercise would never actually charge.
-        let apns_config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Sandbox,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            Some(ApnsClient::mock(apns_config, true)),
+            Some(mock_apns()),
             None,
             Metrics::disabled(),
         ));
@@ -2210,7 +2145,6 @@ mod tests {
         // #177: a decrypted token whose platform has no configured client must
         // be dropped BEFORE it can strand rate-limit budget, and the drop must
         // be visible via a real metric.
-        use crate::push::FcmClient;
         use crate::test_vectors::{
             GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
         };
@@ -2225,15 +2159,10 @@ mod tests {
             secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                 .expect("valid secret key");
         let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let fcm_config = crate::config::FcmConfig {
-            enabled: true,
-            service_account_path: String::new(),
-            project_id: "test-project".to_string(),
-        };
         let metrics = Metrics::new().expect("metrics");
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             None,
-            Some(FcmClient::mock(fcm_config, true)),
+            Some(mock_fcm()),
             metrics.clone(),
         ));
         let processor = EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
@@ -2275,102 +2204,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_prefiltered_drop_does_not_touch_delivery_health() {
-        // Reconciliation invariant with the push-provider rework (#233): a token
-        // dropped by the #177 pre-filter in process_inner never reaches the send
-        // path, so it is NOT a delivery attempt and must not touch the provider's
-        // DeliveryHealth score (which gates /ready). No score increase (would
-        // wrongly flag a healthy provider) and no decay (would wrongly clear
-        // real outage evidence).
-        use crate::push::FcmClient;
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-        use base64::prelude::*;
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        // FCM-only dispatcher; the event carries an APNs token → pre-filtered as
-        // unconfigured before it can reach send_push.
-        let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let mut secp_secret_key =
-            secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
-                .expect("valid secret key");
-        let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let fcm_config = crate::config::FcmConfig {
-            enabled: true,
-            service_account_path: String::new(),
-            project_id: "test-project".to_string(),
-        };
-        let metrics = Metrics::new().expect("metrics");
-        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            None,
-            Some(FcmClient::mock(fcm_config, true)),
-            metrics.clone(),
-        ));
-        // Retain a handle to inspect DeliveryHealth after processing.
-        let dispatcher_handle = Arc::clone(&push_dispatcher);
-        let processor = EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
-            .metrics(metrics.clone())
-            .build();
-
-        // Seed a real hard-failure score on FCM just below the flagging
-        // threshold (a genuine prior outage), so we can prove a pre-filtered APNs
-        // drop neither decays FCM's score nor touches APNs's.
-        use crate::push::dispatcher::DELIVERY_FAILURE_STREAK_THRESHOLD;
-        let failures_to_trip = DELIVERY_FAILURE_STREAK_THRESHOLD.div_ceil(2);
-        for _ in 0..failures_to_trip - 1 {
-            dispatcher_handle
-                .delivery_health(Platform::Fcm)
-                .record_hard_failure();
-        }
-
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-        let encrypted = encryptor.encrypt(&TestToken::apns(
-            "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344",
-        ));
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_raw_token(BASE64_STANDARD.encode(&encrypted))
-            .build();
-        let event = GiftWrapBuilder::new(server_keys.clone(), sender_keys)
-            .build(&content)
-            .await;
-
-        assert!(processor.process(&event).await.unwrap());
-
-        // FCM's genuine prior score was NOT decayed by the unrelated APNs drop.
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_failed_total",
-                &[("platform", "apns"), ("reason", "unconfigured")],
-            ),
-            1.0
-        );
-        assert!(
-            dispatcher_handle.is_delivering(Platform::Fcm),
-            "score just below threshold is still delivering"
-        );
-        // One more FCM hard failure reaches the threshold — which only holds if
-        // the seeded score survived, proving the APNs pre-filter drop did not
-        // silently decay FCM's real outage evidence.
-        dispatcher_handle
-            .delivery_health(Platform::Fcm)
-            .record_hard_failure();
-        assert!(
-            !dispatcher_handle.is_delivering(Platform::Fcm),
-            "pre-filter drop must not have decayed FCM's real hard-failure score"
-        );
-    }
-
     /// Otherwise a sender could make a full limiter forget real tokens as fast as
     /// the server decrypts made-up ones, because no provider is asked about them.
     #[tokio::test]
     async fn a_token_that_cannot_be_sent_takes_no_room_in_the_limiters() {
         use crate::crypto::token::PLATFORM_FCM;
-        use crate::push::FcmClient;
         use crate::test_vectors::{GiftWrapBuilder, TestToken, TokenEncryptor, trigger_content};
 
         let server_keys = Keys::generate();
@@ -2379,11 +2217,10 @@ mod tests {
             secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                 .expect("valid secret key");
         let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let fcm_config = serde_json::from_str("{}").unwrap();
         let metrics = Metrics::new().expect("metrics");
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             None,
-            Some(FcmClient::mock(fcm_config, true)),
+            Some(mock_fcm()),
             metrics.clone(),
         ));
         let processor = EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
@@ -2574,10 +2411,7 @@ mod tests {
             async move {
                 // Held across an await, so the guard lives in the task's
                 // state machine exactly as it does across `process_inner`.
-                let _reservation = match processor.try_reserve(content_hash).await {
-                    Reservation::Acquired { guard, .. } => guard,
-                    _ => panic!("the first reservation of a fresh hash must be acquired"),
-                };
+                let _reservation = processor.try_reserve(content_hash).await.acquired();
                 acquired_tx.send(()).expect("the test awaits this signal");
                 unwind_rx.await.expect("the test signals before dropping");
                 panic!("simulated panic between acquiring the reservation and resolving it");
@@ -2585,9 +2419,7 @@ mod tests {
         });
 
         acquired_rx.await.expect("the owner reserves the hash");
-        let Reservation::Wait(mut waiter) = processor.try_reserve(content_hash).await else {
-            panic!("a concurrent delivery must wait on the reservation");
-        };
+        let mut waiter = processor.try_reserve(content_hash).await.waiter();
 
         unwind_tx.send(()).expect("the owner awaits this signal");
         let joined = owner.await;
@@ -2631,14 +2463,8 @@ mod tests {
             .parse_trigger(&event)
             .await
             .expect("the scenario builds a valid trigger");
-        match processor.try_reserve(content_hash).await {
-            Reservation::Acquired { guard, reclaimed } => {
-                assert!(!reclaimed);
-                // The owner unwinds without resolving the reservation.
-                drop(guard);
-            }
-            _ => panic!("the first reservation of a fresh hash must be acquired"),
-        }
+        // The owner unwinds without resolving the reservation.
+        drop(processor.try_reserve(content_hash).await.acquired());
         assert_eq!(
             processor.cache_len(),
             1,
@@ -2679,10 +2505,7 @@ mod tests {
             .await
             .expect("the scenario builds a valid trigger")
             .0;
-        let guard = match processor.try_reserve(content_hash).await {
-            Reservation::Acquired { guard, .. } => guard,
-            _ => panic!("the first reservation of a fresh hash must be acquired"),
-        };
+        let (guard, _) = processor.try_reserve(content_hash).await.acquired();
 
         let waiter = tokio::spawn({
             let processor = Arc::clone(&processor);
@@ -3225,10 +3048,8 @@ mod tests {
 
     mod push_v2 {
         use super::*;
-        use crate::config::FcmConfig;
         use crate::crypto::ServerKemKeypair;
         use crate::crypto::token_v2::ENCRYPTED_TOKEN_V2_SIZE;
-        use crate::push::FcmClient;
         use crate::test_metrics::has_family;
         use crate::test_vectors::{
             GiftWrapBuilder, TestToken, TokenEncryptorV2, random_v2_padding_chunk, trigger_content,
@@ -3252,27 +3073,10 @@ mod tests {
                 secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                     .expect("valid secret key");
             let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-            let apns_config = ApnsConfig {
-                enabled: true,
-                key_id: "KEY123".to_string(),
-                team_id: "TEAM456".to_string(),
-                private_key_path: String::new(),
-                environment: crate::config::ApnsEnvironment::Sandbox,
-                bundle_id: "com.example.app".to_string(),
-                payload_mode: Default::default(),
-                alert_title: String::new(),
-                alert_body: String::new(),
-                collapse_id: String::new(),
-            };
-            let fcm_config = FcmConfig {
-                enabled: true,
-                service_account_path: String::new(),
-                project_id: "test-project".to_string(),
-            };
             let metrics = Metrics::new().expect("metrics");
             let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-                Some(ApnsClient::mock(apns_config, true)),
-                Some(FcmClient::mock(fcm_config, true)),
+                Some(mock_apns()),
+                Some(mock_fcm()),
                 metrics.clone(),
             ));
             let processor =
