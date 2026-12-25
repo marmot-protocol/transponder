@@ -46,16 +46,6 @@ pub fn default_server_config() -> ServerConfig {
     }
 }
 
-/// Apply overrides to a default [`ServerConfig`].
-#[must_use]
-pub fn server_config_with(
-    mut config: ServerConfig,
-    f: impl FnOnce(&mut ServerConfig),
-) -> ServerConfig {
-    f(&mut config);
-    config
-}
-
 /// The configuration of a relay client for these relays.
 #[must_use]
 pub fn test_relay_config(clearnet: Vec<String>) -> RelayConfig {
@@ -220,28 +210,5 @@ impl LogCapture {
     /// Everything collected so far.
     pub fn text(&self) -> String {
         std::fs::read_to_string(self.file.path()).expect("the log should be readable")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_server_config_has_no_zeroed_limits() {
-        let config = default_server_config();
-        assert_ne!(config.max_dedup_cache_size, 0);
-        assert_ne!(config.max_rate_limit_cache_size, 0);
-        assert_ne!(config.max_tokens_per_event, 0);
-        assert_ne!(config.shutdown_timeout_secs, 0);
-        assert_ne!(config.max_concurrent_event_processing, 0);
-    }
-
-    #[test]
-    fn server_config_with_applies_override() {
-        let config = server_config_with(default_server_config(), |c| {
-            c.max_tokens_per_event = 12;
-        });
-        assert_eq!(config.max_tokens_per_event, 12);
     }
 }

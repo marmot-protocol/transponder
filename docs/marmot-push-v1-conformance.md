@@ -42,6 +42,7 @@ not control relay subscription history.
 The independent test-side encoder in `src/test_vectors.rs` constructs full Marmot Push v1 triggers and NIP-59 envelopes. It is exercised through the event processor and provider mocks. The production decoder is additionally covered by:
 
 - the fixed HKDF vector in `crypto::token::tests::marmot_push_v1_hkdf_conformance_vector`
+- a token encrypted by OpenSSL, stored in `src/crypto/fixtures/openssl_push_v1_token.json`, in `crypto::token::tests::a_token_that_openssl_encrypted_is_decrypted`
 - positive and negative kind/tag/base64/token-size cases in `crypto::nip59::tests`
 - rewrapping and decoded-content-hash replay cases in `nostr::events::processor::tests`
 - live-only filter, EOSE admission, reconnect rotation, and mock-relay backlog cases in `nostr::client::tests` and `nostr::intake::tests`

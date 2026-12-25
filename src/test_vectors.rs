@@ -3,7 +3,6 @@
 //! This module provides:
 //! - Token encryption (the inverse of what the server does for decryption)
 //! - Gift-wrapped event creation for kind 446 notification requests
-//! - Pre-built test scenarios for integration testing
 //!
 //! These utilities allow creating realistic test data that exercises the full
 //! event processing pipeline from relay receipt to push dispatch.
@@ -64,15 +63,6 @@ impl TestToken {
         Self {
             platform: PLATFORM_APNS,
             device_token,
-        }
-    }
-
-    /// Create a test FCM token with a string device token.
-    #[must_use]
-    pub fn fcm(device_token: &str) -> Self {
-        Self {
-            platform: PLATFORM_FCM,
-            device_token: device_token.as_bytes().to_vec(),
         }
     }
 
@@ -220,76 +210,6 @@ impl TokenEncryptor {
         assert_eq!(encrypted.len(), ENCRYPTED_TOKEN_SIZE);
         encrypted
     }
-
-    /// Encrypt a test token and return as base64.
-    pub fn encrypt_base64(&self, token: &TestToken) -> String {
-        BASE64_STANDARD.encode(self.encrypt(token))
-    }
-}
-
-/// Builder for creating kind 446 notification request content.
-///
-/// The content is one base64 string of concatenated encrypted tokens.
-pub struct NotificationContentBuilder {
-    encryptor: TokenEncryptor,
-    tokens: Vec<Vec<u8>>,
-}
-
-impl NotificationContentBuilder {
-    /// Create a new builder targeting the given server keys.
-    #[must_use]
-    pub fn new(server_keys: &Keys) -> Self {
-        Self {
-            encryptor: TokenEncryptor::from_keys(server_keys),
-            tokens: Vec::new(),
-        }
-    }
-
-    /// Add an APNs token with the given hex device token.
-    #[must_use]
-    pub fn with_apns_token(mut self, device_token_hex: &str) -> Self {
-        let token = TestToken::apns(device_token_hex);
-        self.tokens.push(self.encryptor.encrypt(&token));
-        self
-    }
-
-    /// Add an APNs token with random bytes.
-    #[must_use]
-    pub fn with_random_apns_token(mut self) -> Self {
-        let token = TestToken::apns_random();
-        self.tokens.push(self.encryptor.encrypt(&token));
-        self
-    }
-
-    /// Add an FCM token with the given string device token.
-    #[must_use]
-    pub fn with_fcm_token(mut self, device_token: &str) -> Self {
-        let token = TestToken::fcm(device_token);
-        self.tokens.push(self.encryptor.encrypt(&token));
-        self
-    }
-
-    /// Add a pre-encrypted token (base64 encoded).
-    #[must_use]
-    pub fn with_raw_token(mut self, base64_token: String) -> Self {
-        let token = BASE64_STANDARD
-            .decode(base64_token)
-            .expect("pre-encrypted token should be valid base64");
-        assert_eq!(
-            token.len(),
-            ENCRYPTED_TOKEN_SIZE,
-            "token should be {ENCRYPTED_TOKEN_SIZE} bytes"
-        );
-        self.tokens.push(token);
-        self
-    }
-
-    /// Build the base64 content string.
-    #[must_use]
-    pub fn build(self) -> String {
-        let concatenated: Vec<u8> = self.tokens.into_iter().flatten().collect();
-        BASE64_STANDARD.encode(concatenated)
-    }
 }
 
 /// Builder for creating gift-wrapped notification events.
@@ -344,159 +264,15 @@ impl GiftWrapBuilder {
     }
 }
 
-/// Pre-built test scenarios for common test cases.
-pub mod scenarios {
-    use super::*;
-
-    /// Create a simple notification with one APNs token.
-    pub async fn single_apns_notification(
-        server_keys: &Keys,
-        sender_keys: &Keys,
-        device_token_hex: &str,
-    ) -> Event {
-        let content = NotificationContentBuilder::new(server_keys)
-            .with_apns_token(device_token_hex)
-            .build();
-
-        GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-            .build(&content)
-            .await
-    }
-
-    /// Create a notification with an empty token blob.
-    pub async fn empty_notification(server_keys: &Keys, sender_keys: &Keys) -> Event {
-        let content = "";
-
-        GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-            .build(content)
-            .await
-    }
+/// A `marmot-push-v1` trigger with these chunks, from a sender of its own.
+pub async fn trigger(server_keys: &Keys, chunks: &[Vec<u8>]) -> Event {
+    let gift_wraps = GiftWrapBuilder::new(server_keys.clone(), Keys::generate());
+    gift_wraps.build(&trigger_content(chunks)).await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::crypto::TokenDecryptor;
-
-    #[test]
-    fn test_token_encryption_roundtrip() {
-        // Generate server keys
-        let server_keys = Keys::generate();
-        let decryptor = TokenDecryptor::new(&server_keys);
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-
-        // Create and encrypt a test token
-        let test_token =
-            TestToken::apns("deadbeef1234567890abcdefdeadbeef1234567890abcdefdeadbeef12345678");
-        let encrypted = encryptor.encrypt(&test_token);
-
-        // Verify size
-        assert_eq!(encrypted.len(), ENCRYPTED_TOKEN_SIZE);
-
-        // Decrypt and verify
-        let payload = decryptor.decrypt_bytes(&encrypted).unwrap();
-        assert_eq!(payload.platform, crate::crypto::Platform::Apns);
-        assert_eq!(*payload.device_token, test_token.device_token);
-    }
-
-    #[test]
-    fn test_fcm_token_roundtrip() {
-        let server_keys = Keys::generate();
-        let decryptor = TokenDecryptor::new(&server_keys);
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-
-        let test_token = TestToken::fcm("test-fcm-device-token-12345");
-        let encrypted = encryptor.encrypt(&test_token);
-        let payload = decryptor.decrypt_bytes(&encrypted).unwrap();
-
-        assert_eq!(payload.platform, crate::crypto::Platform::Fcm);
-        assert_eq!(
-            payload.device_token.as_slice(),
-            b"test-fcm-device-token-12345"
-        );
-    }
-
-    #[test]
-    fn test_notification_content_builder() {
-        let server_keys = Keys::generate();
-
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_apns_token("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
-            .with_fcm_token("fcm-token")
-            .build();
-
-        let decoded = BASE64_STANDARD.decode(&content).unwrap();
-        assert_eq!(decoded.len(), ENCRYPTED_TOKEN_SIZE * 2);
-    }
-
-    #[tokio::test]
-    async fn test_gift_wrap_creation() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_random_apns_token()
-            .build();
-
-        let event = GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-            .build(&content)
-            .await;
-
-        // Verify it's a gift wrap
-        assert_eq!(event.kind, Kind::GiftWrap);
-
-        // Verify it's addressed to the server
-        let p_tag = event.tags.iter().find(|t| t.kind() == "p");
-        assert!(p_tag.is_some());
-    }
-
-    #[tokio::test]
-    async fn test_gift_wrap_unwrap_roundtrip() {
-        use crate::crypto::{Nip59Handler, PushVersion};
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_apns_token("deadbeef1234567890abcdefdeadbeef1234567890abcdefdeadbeef12345678")
-            .build();
-
-        let gift_wrap = GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-            .build(&content)
-            .await;
-
-        let handler = Nip59Handler::new(server_keys.clone());
-        let unwrapped = handler.unwrap(&gift_wrap).await.unwrap();
-
-        let trigger = unwrapped.parse_trigger(1, &[PushVersion::V1]).unwrap();
-        assert_eq!(trigger.content.len(), ENCRYPTED_TOKEN_SIZE);
-    }
-
-    #[tokio::test]
-    async fn test_full_decryption_roundtrip() {
-        use crate::crypto::{Nip59Handler, PushVersion, TokenDecryptor};
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-        // Create gift-wrapped notification
-        let gift_wrap =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token_hex).await;
-
-        // Process like the server would
-        let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let token_decryptor = TokenDecryptor::new(&server_keys);
-
-        // Unwrap
-        let notification = nip59_handler.unwrap(&gift_wrap).await.unwrap();
-
-        // Parse the trigger, which holds one token
-        let trigger = notification.parse_trigger(1, &[PushVersion::V1]).unwrap();
-
-        // Decrypt token
-        let payload = token_decryptor.decrypt_bytes(&trigger.content).unwrap();
-        assert_eq!(payload.platform, crate::crypto::Platform::Apns);
-        assert_eq!(hex::encode(&payload.device_token), device_token_hex);
-    }
+/// A `marmot-push-v1` trigger for one APNs device.
+pub async fn apns_trigger(server_keys: &Keys, device_token_hex: &str) -> Event {
+    let token = TestToken::apns(device_token_hex);
+    let token = TokenEncryptor::from_keys(server_keys).encrypt(&token);
+    trigger(server_keys, &[token]).await
 }

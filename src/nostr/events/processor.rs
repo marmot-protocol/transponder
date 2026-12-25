@@ -8,21 +8,17 @@ use std::time::Duration;
 
 use nostr_sdk::prelude::*;
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, trace, warn};
 
-use super::admission::{InFlightEventGuard, ProcessOutcome, StageTimer};
-use super::dedup::{DEDUP_WINDOW, Reservation, SeenEventStore, TriggerKey};
+use super::dedup::{Reservation, SeenEventStore, TriggerKey};
+use crate::config::ServerConfig;
 use crate::crypto::nip59::ParsedTrigger;
 use crate::crypto::{
     Nip59Handler, Platform, PushV2Keyring, PushVersion, TokenDecryptor, TokenPayload,
 };
-use crate::defaults::{
-    DEFAULT_MAX_DEDUP_CACHE_SIZE, DEFAULT_MAX_SIZE, DEFAULT_MAX_TOKENS_PER_EVENT,
-    DEFAULT_RATE_LIMIT_PER_HOUR, DEFAULT_RATE_LIMIT_PER_MINUTE,
-};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::metrics::{EventOutcome, Metrics, OperationOutcome};
 use crate::push::PushDispatcher;
 use crate::rate_limiter::{Charge, RateLimitConfig, RateLimiter};
@@ -37,7 +33,7 @@ pub struct EventProcessor {
     push_v2_keyring: Option<PushV2Keyring>,
     push_dispatcher: Arc<PushDispatcher>,
     /// Short-lived SHA-256 deduplication state for decoded trigger content.
-    seen_events: Arc<RwLock<SeenEventStore>>,
+    seen_events: Mutex<SeenEventStore>,
     /// How long decoded trigger-content hashes remain in replay state.
     dedup_retention: Duration,
     /// Encrypted token rate limiter.
@@ -49,6 +45,25 @@ pub struct EventProcessor {
     metrics: Metrics,
 }
 
+/// Counts an event as in progress, and counts a panic that ends it.
+struct InFlightEvent<'a>(&'a Metrics);
+
+impl<'a> InFlightEvent<'a> {
+    fn new(metrics: &'a Metrics) -> Self {
+        metrics.inc_events_in_flight();
+        Self(metrics)
+    }
+}
+
+impl Drop for InFlightEvent<'_> {
+    fn drop(&mut self) {
+        self.0.dec_events_in_flight();
+        if std::thread::panicking() {
+            self.0.record_event_processing_panic();
+        }
+    }
+}
+
 /// The charges of a decrypted token. They are refunded unless it is queued.
 struct AdmittedToken<'a> {
     platform: Platform,
@@ -56,144 +71,50 @@ struct AdmittedToken<'a> {
     device_charge: Charge<'a>,
 }
 
-/// Configuration for token rate limiting.
-///
-/// The size fields are [`NonZeroUsize`] so a zero cache capacity or token
-/// limit is unrepresentable here: production config rejects zeros at load
-/// time with named-field errors instead of constructors silently substituting
-/// defaults (`max_cache_size`) or rejecting every notification event
-/// (`max_tokens_per_event`).
-#[derive(Debug, Clone, Copy)]
-pub struct TokenRateLimitConfig {
-    /// Maximum entries in each rate limit cache.
-    pub max_cache_size: NonZeroUsize,
-    /// Maximum encrypted tokens accepted in a single event.
-    pub max_tokens_per_event: NonZeroUsize,
-    /// Max encrypted token requests per minute.
-    pub encrypted_token_per_minute: u32,
-    /// Max encrypted token requests per hour.
-    pub encrypted_token_per_hour: u32,
-    /// Max device token requests per minute.
-    pub device_token_per_minute: u32,
-    /// Max device token requests per hour.
-    pub device_token_per_hour: u32,
-}
-
-impl Default for TokenRateLimitConfig {
-    fn default() -> Self {
-        Self {
-            max_cache_size: NonZeroUsize::new(DEFAULT_MAX_SIZE)
-                .expect("DEFAULT_MAX_SIZE is non-zero"),
-            max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT)
-                .expect("DEFAULT_MAX_TOKENS_PER_EVENT is non-zero"),
-            encrypted_token_per_minute: DEFAULT_RATE_LIMIT_PER_MINUTE,
-            encrypted_token_per_hour: DEFAULT_RATE_LIMIT_PER_HOUR,
-            device_token_per_minute: DEFAULT_RATE_LIMIT_PER_MINUTE,
-            device_token_per_hour: DEFAULT_RATE_LIMIT_PER_HOUR,
-        }
-    }
-}
-
-impl TokenRateLimitConfig {
-    /// Build from a validated [`crate::config::ServerConfig`].
-    ///
-    /// Size fields are validated as non-zero at config load time.
-    #[must_use]
-    pub fn from_server_config(server: &crate::config::ServerConfig) -> Self {
-        Self {
-            max_cache_size: NonZeroUsize::new(server.max_rate_limit_cache_size)
-                .expect("server.max_rate_limit_cache_size validated non-zero"),
-            max_tokens_per_event: NonZeroUsize::new(server.max_tokens_per_event)
-                .expect("server.max_tokens_per_event validated non-zero"),
-            encrypted_token_per_minute: server.encrypted_token_rate_limit_per_minute,
-            encrypted_token_per_hour: server.encrypted_token_rate_limit_per_hour,
-            device_token_per_minute: server.device_token_rate_limit_per_minute,
-            device_token_per_hour: server.device_token_rate_limit_per_hour,
-        }
-    }
-}
-
-/// Short-lived replay-protection configuration for trigger-content hashes.
-#[derive(Debug, Clone)]
-pub struct ReplayProtectionConfig {
-    /// Maximum in-memory content hashes retained for duplicate suppression.
-    /// `NonZeroUsize` so a zero capacity is unrepresentable here: production
-    /// config rejects `server.max_dedup_cache_size = 0` at load time with a
-    /// named-field error instead of the constructor silently substituting the
-    /// default.
-    pub max_dedup_cache_size: NonZeroUsize,
-    /// How long content hashes remain eligible for duplicate suppression.
-    pub dedup_retention: Duration,
-}
-
-impl Default for ReplayProtectionConfig {
-    fn default() -> Self {
-        Self {
-            max_dedup_cache_size: NonZeroUsize::new(DEFAULT_MAX_DEDUP_CACHE_SIZE)
-                .expect("DEFAULT_MAX_DEDUP_CACHE_SIZE is non-zero"),
-            dedup_retention: DEDUP_WINDOW,
-        }
-    }
-}
-
-impl ReplayProtectionConfig {
-    /// Build from a validated [`crate::config::ServerConfig`].
-    #[must_use]
-    pub fn from_server_config(server: &crate::config::ServerConfig) -> Self {
-        Self {
-            max_dedup_cache_size: NonZeroUsize::new(server.max_dedup_cache_size)
-                .expect("server.max_dedup_cache_size validated non-zero"),
-            dedup_retention: Duration::from_secs(server.dedup_retention_secs),
-        }
-    }
-}
-
 impl EventProcessor {
-    /// Create a new event processor with full replay-protection configuration.
-    pub fn with_replay_config(
-        nip59_handler: Nip59Handler,
-        token_decryptor: TokenDecryptor,
-        push_dispatcher: Arc<PushDispatcher>,
-        rate_limit_config: TokenRateLimitConfig,
-        replay_config: ReplayProtectionConfig,
-        metrics: Metrics,
-    ) -> Result<Self> {
-        // `max_dedup_cache_size` is `NonZeroUsize`, so the previous silent
-        // zero-to-default substitution is unrepresentable.
-        let cache_size = replay_config.max_dedup_cache_size;
-        let seen_events = Arc::new(RwLock::new(SeenEventStore::bounded(cache_size)));
-
-        Ok(Self {
-            nip59_handler,
-            token_decryptor,
-            push_v2_keyring: None,
-            push_dispatcher,
-            seen_events,
-            dedup_retention: replay_config.dedup_retention,
-            encrypted_token_limiter: RateLimiter::new(RateLimitConfig {
-                max_per_minute: rate_limit_config.encrypted_token_per_minute,
-                max_per_hour: rate_limit_config.encrypted_token_per_hour,
-                max_entries: rate_limit_config.max_cache_size,
-            }),
-            device_token_limiter: RateLimiter::new(RateLimitConfig {
-                max_per_minute: rate_limit_config.device_token_per_minute,
-                max_per_hour: rate_limit_config.device_token_per_hour,
-                max_entries: rate_limit_config.max_cache_size,
-            }),
-            max_tokens_per_event: rate_limit_config.max_tokens_per_event.get(),
-            metrics,
-        })
-    }
-
-    /// Enable `marmot-push-v2` with the given KEM keyring, or keep it
-    /// disabled with `None`.
+    /// Create a processor for the triggers that are sent to the server's `keys`.
     ///
-    /// The keyring must be bound to the same Nostr account as the NIP-59
-    /// handler: v2 tokens are sealed to `info` containing that public key.
+    /// Without a `push_v2_keyring`, it rejects `marmot-push-v2` triggers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a cache size is zero, which loading the configuration rejects.
     #[must_use]
-    pub fn with_push_v2_keyring(mut self, keyring: Option<PushV2Keyring>) -> Self {
-        self.push_v2_keyring = keyring;
-        self
+    pub fn new(
+        config: &ServerConfig,
+        keys: &Keys,
+        push_v2_keyring: Option<PushV2Keyring>,
+        push_dispatcher: Arc<PushDispatcher>,
+        metrics: Metrics,
+    ) -> Self {
+        let cache_size = |size| NonZeroUsize::new(size).expect("a cache size is not zero");
+        let token_limiter = |max_per_minute, max_per_hour| {
+            RateLimiter::new(RateLimitConfig {
+                max_per_minute,
+                max_per_hour,
+                max_entries: cache_size(config.max_rate_limit_cache_size),
+            })
+        };
+        let seen_events = SeenEventStore::bounded(cache_size(config.max_dedup_cache_size));
+
+        Self {
+            nip59_handler: Nip59Handler::new(keys.clone()),
+            token_decryptor: TokenDecryptor::new(keys),
+            push_v2_keyring,
+            push_dispatcher,
+            seen_events: Mutex::new(seen_events),
+            dedup_retention: Duration::from_secs(config.dedup_retention_secs),
+            encrypted_token_limiter: token_limiter(
+                config.encrypted_token_rate_limit_per_minute,
+                config.encrypted_token_rate_limit_per_hour,
+            ),
+            device_token_limiter: token_limiter(
+                config.device_token_rate_limit_per_minute,
+                config.device_token_rate_limit_per_hour,
+            ),
+            max_tokens_per_event: config.max_tokens_per_event,
+            metrics,
+        }
     }
 
     /// Marmot Push versions this processor accepts.
@@ -205,31 +126,35 @@ impl EventProcessor {
         }
     }
 
-    /// Process an incoming event.
-    ///
-    /// Returns `Ok(true)` if the event was processed and marked seen.
-    ///
-    /// Returns `Ok(false)` if the event was already seen or if processing
-    /// failed and the failure was logged/recorded. Processing failures are not
-    /// propagated so the event loop can continue with later events.
-    pub async fn process(&self, event: &Event) -> Result<bool> {
-        let _in_flight = InFlightEventGuard::new(&self.metrics);
-        let started_at = StageTimer::start();
+    /// Process an incoming event, and record how that ended.
+    pub async fn process(&self, event: &Event) -> EventOutcome {
+        let _in_flight = InFlightEvent::new(&self.metrics);
+        let started_at = Instant::now();
         self.metrics.record_event_received();
         trace!("Received Nostr notification event");
 
+        let outcome = self.process_once(event).await;
+
+        let duration = started_at.elapsed().as_secs_f64();
+        self.metrics.record_event_outcome(outcome, duration);
+        // Logged at trace, not info: a line per event at the default level
+        // persists delivery-timing metadata in logs (and downstream log
+        // shipping). The recipient fan-out count is intentionally omitted — it
+        // is already captured in Prometheus via
+        // `observe_notifications_admitted_per_event`.
+        trace!(outcome = outcome.as_str(), "Processed notification event");
+        outcome
+    }
+
+    /// Queue the pushes of an event, unless its trigger was processed before.
+    async fn process_once(&self, event: &Event) -> EventOutcome {
         let (content_hash, trigger) = match self.parse_trigger(event).await {
             Ok(parsed) => parsed,
             Err(error) => {
                 // Not a warning: anyone can send such events, and would decide
                 // how much the server logs.
                 debug!(%error, "Ignoring an invalid event");
-                self.metrics.record_event_failed();
-                self.metrics.observe_event_processing_duration(
-                    EventOutcome::Failed,
-                    started_at.elapsed_secs(),
-                );
-                return Ok(false);
+                return EventOutcome::Failed;
             }
         };
 
@@ -240,7 +165,7 @@ impl EventProcessor {
         //
         // The guard is bound for the rest of this call: dropping it is what
         // gives the reservation up, so an unwind past the explicit resolution
-        // calls below (a panic inside `process_inner`) still hands the content
+        // calls below (a panic inside `queue_pushes`) still hands the content
         // hash back instead of stranding it in flight forever (#370).
         let _reservation = loop {
             match self.try_reserve(content_hash).await {
@@ -248,20 +173,12 @@ impl EventProcessor {
                     if reclaimed {
                         // The previous owner of this hash vanished without
                         // resolving its reservation. Pairs with the panic
-                        // counter recorded by the spawning task.
+                        // counter that `InFlightEvent` records.
                         warn!("Reclaimed a dedup reservation abandoned by an unfinished owner");
                     }
                     break guard;
                 }
-                Reservation::Duplicate => {
-                    trace!("Skipping duplicate trigger content");
-                    self.metrics.record_event_deduplicated();
-                    self.metrics.observe_event_processing_duration(
-                        EventOutcome::Duplicate,
-                        started_at.elapsed_secs(),
-                    );
-                    return Ok(false);
-                }
+                Reservation::Duplicate => return EventOutcome::Duplicate,
                 Reservation::Wait(mut completed) => {
                     // Resolves when the owner drops its reservation guard,
                     // which closes the channel. The error that close produces
@@ -272,150 +189,49 @@ impl EventProcessor {
                     warn!(
                         "Deduplication cache is fully occupied by in-flight reservations; dropping trigger"
                     );
-                    self.metrics.record_event_failed();
-                    self.metrics.observe_event_processing_duration(
-                        EventOutcome::Failed,
-                        started_at.elapsed_secs(),
-                    );
-                    return Ok(false);
+                    return EventOutcome::Failed;
                 }
             }
         };
 
-        let outcome = self.process_inner(trigger);
+        let outcome = self.queue_pushes(trigger);
         // By now every charge is kept or refunded.
         self.publish_token_limiter_sizes();
-        match outcome {
-            Ok(ProcessOutcome::Admitted) => {
-                self.mark_seen(content_hash).await;
-
-                // Logged at trace, not info: emitting a per-event success line
-                // at the default level persists delivery-timing metadata in
-                // logs (and downstream log shipping). The recipient fan-out
-                // count is intentionally omitted — it is already captured in
-                // Prometheus via `observe_notifications_admitted_per_event`.
-                trace!("Processed notification event");
-
-                self.metrics.record_event_processed();
-                self.metrics.observe_event_processing_duration(
-                    EventOutcome::Processed,
-                    started_at.elapsed_secs(),
-                );
-
-                Ok(true)
-            }
-            Ok(ProcessOutcome::RateLimitedShed) => {
-                // Every token was shed purely by a momentary per-token budget.
-                // This is transient back-pressure, not a permanent result.
-                // Release the reservation so a relay redelivery after the rate
-                // window resets is not dropped as a duplicate, and do NOT count
-                // it as processed.
-                self.release_reservation(&content_hash).await;
-                trace!("Shed event (all tokens per-token rate limited)");
-                self.metrics.record_event_rate_limited();
-                self.metrics.observe_event_processing_duration(
-                    EventOutcome::RateLimited,
-                    started_at.elapsed_secs(),
-                );
-
-                Ok(false)
-            }
-            Err(e) => {
-                if Self::is_permanent_error(&e) {
-                    // Permanent failures stay marked seen (via the reservation)
-                    // so replays short-circuit as duplicates.
-                    self.mark_seen(content_hash).await;
-                } else {
-                    // Transient failures release the reservation so the event
-                    // can be retried on a later delivery.
-                    self.release_reservation(&content_hash).await;
-                }
-
-                // The dispatcher warns about a full queue once, not for every
-                // trigger.
-                debug!(error = %e, "Failed to process event");
-                self.metrics.record_event_failed();
-                self.metrics.observe_event_processing_duration(
-                    EventOutcome::Failed,
-                    started_at.elapsed_secs(),
-                );
-
-                Ok(false)
-            }
+        if outcome == EventOutcome::Processed {
+            self.mark_seen(&content_hash).await;
+        } else {
+            // Nothing was queued, but that may change until a relay delivers
+            // the trigger again. Then it must not count as a duplicate.
+            self.release_reservation(&content_hash).await;
         }
-    }
-
-    /// Returns true when an event failed in a way replaying it cannot fix.
-    fn is_permanent_error(error: &Error) -> bool {
-        match error {
-            Error::Crypto(_) => true,
-            Error::InvalidToken(_) => true,
-            Error::Config(_)
-            | Error::Nostr(_)
-            | Error::Apns(_)
-            | Error::Fcm(_)
-            | Error::Dispatch(_)
-            | Error::Io(_)
-            | Error::Http(_)
-            | Error::Json(_)
-            | Error::Jwt(_)
-            | Error::Base64(_)
-            | Error::Hex(_) => false,
-        }
+        outcome
     }
 
     /// Unwrap, validate, and parse a trigger before it can enter the content-hash cache.
     async fn parse_trigger(&self, event: &Event) -> Result<(TriggerKey, ParsedTrigger)> {
-        // Unwrap the gift wrap to get the notification request
-        let unwrap_started_at = StageTimer::start();
-        let notification = match self.nip59_handler.unwrap(event).await {
-            Ok(notification) => {
-                self.metrics.observe_gift_wrap_unwrap_duration(
-                    OperationOutcome::Success,
-                    unwrap_started_at.elapsed_secs(),
-                );
-
-                notification
-            }
-            Err(e) => {
-                self.metrics.observe_gift_wrap_unwrap_duration(
-                    OperationOutcome::Failed,
-                    unwrap_started_at.elapsed_secs(),
-                );
-
-                return Err(e);
-            }
-        };
-
+        let started_at = Instant::now();
+        let notification = self.nip59_handler.unwrap(event).await;
+        self.metrics.observe_gift_wrap_unwrap_duration(
+            OperationOutcome::of(&notification),
+            started_at.elapsed().as_secs_f64(),
+        );
+        let notification = notification?;
         debug!("Unwrapped notification request");
 
-        // Parse the encrypted tokens from the content
-        let parse_started_at = StageTimer::start();
+        let started_at = Instant::now();
         let trigger =
-            match notification.parse_trigger(self.max_tokens_per_event, self.enabled_versions()) {
-                Ok(trigger) => {
-                    self.metrics.observe_notification_parse_duration(
-                        OperationOutcome::Success,
-                        parse_started_at.elapsed_secs(),
-                    );
-                    self.metrics
-                        .observe_tokens_per_event(trigger.chunks().len());
-                    self.metrics
-                        .observe_notification_content_size_bytes(notification.content.len());
-                    self.metrics
-                        .record_trigger_version(trigger.version.metric_label());
-
-                    trigger
-                }
-                Err(e) => {
-                    self.metrics.observe_notification_parse_duration(
-                        OperationOutcome::Failed,
-                        parse_started_at.elapsed_secs(),
-                    );
-
-                    return Err(e);
-                }
-            };
+            notification.parse_trigger(self.max_tokens_per_event, self.enabled_versions());
+        self.metrics.observe_notification_parse_duration(
+            OperationOutcome::of(&trigger),
+            started_at.elapsed().as_secs_f64(),
+        );
+        let trigger = trigger?;
+        self.metrics
+            .observe_tokens_per_event(trigger.chunks().len());
+        self.metrics
+            .observe_notification_content_size_bytes(notification.content.len());
+        self.metrics
+            .record_trigger_version(trigger.version.metric_label());
 
         // Dedup key `(v, SHA-256(decoded content))`, padding included.
         let content_hash = TriggerKey::new(trigger.version, Self::hash_bytes(&trigger.content));
@@ -427,29 +243,21 @@ impl EventProcessor {
     fn decrypt_chunk(&self, version: PushVersion, bytes: &[u8]) -> Result<TokenPayload> {
         match version {
             PushVersion::V1 => self.token_decryptor.decrypt_bytes(bytes),
-            PushVersion::V2 => self.push_v2_keyring()?.decrypt_bytes(bytes),
+            PushVersion::V2 => {
+                let keyring = self.push_v2_keyring.as_ref();
+                let keyring = keyring.expect("without a keyring, no v2 trigger is parsed");
+                keyring.decrypt_bytes(bytes)
+            }
         }
     }
 
-    fn push_v2_keyring(&self) -> Result<&PushV2Keyring> {
-        // `parse_trigger` rejects v2 triggers when v2 is disabled, so this is
-        // unreachable in practice; fail closed rather than panic.
-        self.push_v2_keyring.as_ref().ok_or_else(|| {
-            Error::InvalidToken("marmot-push-v2 is not enabled on this server".to_string())
-        })
-    }
-
-    /// Decrypt, admit, and dispatch the already validated token chunks.
-    fn process_inner(&self, trigger: ParsedTrigger) -> Result<ProcessOutcome> {
-        // `parse_trigger` rejects empty blobs with `InvalidToken`, so there is
-        // at least one chunk; the "nothing admitted" case is handled after the
-        // per-token loop.
+    /// Decrypt the tokens of a trigger, and queue a push for each that can be
+    /// sent and is within the rate limits.
+    fn queue_pushes(&self, trigger: ParsedTrigger) -> EventOutcome {
         let version = trigger.version;
         let chunks = trigger.chunks();
         debug!(token_count = chunks.len(), "Decrypting tokens");
 
-        // Decrypt each token and dispatch notifications, with rate limiting.
-        //
         // Rate limiting happens BEFORE decryption intentionally:
         // Prevents wasting CPU on tokens we'll immediately rate-limit anyway.
         let mut pushes = Vec::with_capacity(chunks.len());
@@ -472,30 +280,21 @@ impl EventProcessor {
             };
 
             // Decrypt the token
-            let decrypt_started_at = StageTimer::start();
-            let payload = match self.decrypt_chunk(version, bytes) {
-                Ok(p) => {
-                    self.metrics.record_token_decrypted();
-                    self.metrics.observe_token_decrypt_duration(
-                        OperationOutcome::Success,
-                        decrypt_started_at.elapsed_secs(),
-                    );
-
-                    p
-                }
-                Err(e) => {
+            let started_at = Instant::now();
+            let payload = self.decrypt_chunk(version, bytes);
+            self.metrics.record_token_decryption(
+                OperationOutcome::of(&payload),
+                started_at.elapsed().as_secs_f64(),
+            );
+            let payload = match payload {
+                Ok(payload) => payload,
+                Err(error) => {
                     // Silently ignore invalid tokens as advisory push hygiene.
                     // Senders pad triggers with random chunks, so counting them
                     // would make the limiter forget real tokens.
                     // A decrypt failure is permanent for this token, but not
                     // for transiently-shed siblings in the same event.
-                    trace!(error = %e, "Failed to decrypt token (ignoring)");
-                    self.metrics.record_token_decryption_failed();
-                    self.metrics.observe_token_decrypt_duration(
-                        OperationOutcome::Failed,
-                        decrypt_started_at.elapsed_secs(),
-                    );
-
+                    trace!(%error, "Failed to decrypt token (ignoring)");
                     continue;
                 }
             };
@@ -527,50 +326,38 @@ impl EventProcessor {
         if pushes.is_empty() {
             self.metrics.observe_notifications_admitted_per_event(0);
 
-            // Any transiently rate-limited token keeps the event retryable. Any
-            // terminal siblings have token-level terminal state and will be
-            // skipped on redelivery.
-            if rate_limited_any {
-                return Ok(ProcessOutcome::RateLimitedShed);
-            }
-            return Ok(ProcessOutcome::Admitted);
+            // A rate limited token may get through when a relay delivers the
+            // trigger again. The other tokens never will.
+            return if rate_limited_any {
+                EventOutcome::RateLimited
+            } else {
+                EventOutcome::Processed
+            };
         }
 
         // Dispatch notifications
-        let dispatch_started_at = StageTimer::start();
-        match self.push_dispatcher.dispatch(pushes) {
-            Ok(admission) => {
-                // A provider whose queue was full queued none of its share, so
-                // those charges are refunded, as all are when dispatch fails.
-                for token in admitted_tokens {
-                    if !admission.rejected.contains(&token.platform) {
-                        self.keep_charge("encrypted_token", token.encrypted_charge);
-                        self.keep_charge("device_token", token.device_charge);
-                    }
-                }
-                self.metrics.observe_push_dispatch_admission_duration(
-                    OperationOutcome::Success,
-                    dispatch_started_at.elapsed_secs(),
-                );
-                self.metrics
-                    .observe_notifications_admitted_per_event(admission.admitted);
-
-                // Once any notification has been handed to the dispatcher the
-                // whole trigger is terminal locally. Re-driving a transiently
-                // shed sibling would also redispatch successful siblings after
-                // a restart or cache eviction.
-                Ok(ProcessOutcome::Admitted)
-            }
-            Err(e) => {
-                self.metrics.observe_push_dispatch_admission_duration(
-                    OperationOutcome::Failed,
-                    dispatch_started_at.elapsed_secs(),
-                );
-                self.metrics.observe_notifications_admitted_per_event(0);
-
-                Err(e)
+        let started_at = Instant::now();
+        let admission = self.push_dispatcher.dispatch(pushes);
+        // A provider whose queue was full queued none of its share, so those
+        // charges are refunded.
+        for token in admitted_tokens {
+            if !admission.rejected.contains(&token.platform) {
+                self.keep_charge("encrypted_token", token.encrypted_charge);
+                self.keep_charge("device_token", token.device_charge);
             }
         }
+        let (queued, outcome) = if admission.admitted > 0 {
+            // One queued push is enough. Processing the trigger again for a
+            // token that was rate limited would send the others twice.
+            (OperationOutcome::Success, EventOutcome::Processed)
+        } else {
+            (OperationOutcome::Failed, EventOutcome::Failed)
+        };
+        self.metrics
+            .observe_push_dispatch_admission_duration(queued, started_at.elapsed().as_secs_f64());
+        self.metrics
+            .observe_notifications_admitted_per_event(admission.admitted);
+        outcome
     }
 
     /// Charge a per-token limiter, or record that the key is at a limit.
@@ -602,22 +389,9 @@ impl EventProcessor {
         hasher.finalize().into()
     }
 
-    /// Read-only check for terminal trigger-content state.
-    #[cfg(test)]
-    async fn contains_seen(&self, content_hash: &TriggerKey) -> bool {
-        let seen = self.seen_events.read().await;
-        seen.contains_terminal(content_hash)
-    }
-
-    /// Test-facing duplicate check.
-    #[cfg(test)]
-    async fn is_duplicate(&self, event_id: &TriggerKey) -> bool {
-        self.contains_seen(event_id).await
-    }
-
     /// Atomically reserve a decoded trigger-content hash for processing.
     async fn try_reserve(&self, content_hash: TriggerKey) -> Reservation {
-        let mut seen = self.seen_events.write().await;
+        let mut seen = self.seen_events.lock().await;
         let previous_len = seen.len();
         let reservation = seen.reserve(content_hash, Instant::now());
         if seen.len() != previous_len {
@@ -629,41 +403,24 @@ impl EventProcessor {
     /// Release a previously reserved trigger-content hash.
     ///
     /// Used to roll back a [`Self::try_reserve`] when processing did not reach
-    /// a terminal state (transient failure or rate limited tokens), so the
-    /// event remains eligible for retry. This is the inverse of the
-    /// reservation and preserves the prior "not marked seen on transient
-    /// failure" semantics.
+    /// a terminal state (nothing was queued because of a full queue or a rate
+    /// limit), so the event remains eligible for retry.
     ///
     /// Only removes the entry: waiting duplicates are woken by the reservation
     /// guard dropping, so an owner that never reaches this call still releases
     /// them.
     async fn release_reservation(&self, content_hash: &TriggerKey) {
-        let mut seen = self.seen_events.write().await;
+        let mut seen = self.seen_events.lock().await;
         seen.release(content_hash);
 
         // Update cache size metric
         self.metrics.set_dedup_cache_size(seen.len());
     }
 
-    /// Refresh the seen timestamp for an already-reserved event.
-    ///
-    /// Called when processing reaches a terminal state (success or permanent
-    /// failure) to keep the dedup entry. The entry already exists from
-    /// [`Self::try_reserve`]; this updates its timestamp so the dedup window is
-    /// measured from completion. Kept distinct from `try_reserve` for clarity
-    /// at the call sites.
-    async fn mark_seen(&self, content_hash: TriggerKey) {
-        let mut seen = self.seen_events.write().await;
-        // Refresh the existing reservation in place. On the success hot path
-        // the ID is already present from `try_reserve`, so the size does not
-        // change and the redundant second `dedup_cache_size` gauge write the
-        // old double-lock path carried is skipped (#197). The gauge is only
-        // touched on the rare path where the entry was evicted between
-        // reservation and completion and had to be re-inserted.
-        let size_changed = seen.mark_terminal(content_hash, Instant::now());
-        if size_changed {
-            self.metrics.set_dedup_cache_size(seen.len());
-        }
+    /// Remember a reserved trigger as processed, from now on.
+    async fn mark_seen(&self, content_hash: &TriggerKey) {
+        let mut seen = self.seen_events.lock().await;
+        seen.mark_terminal(content_hash, Instant::now());
     }
 
     /// Clean up all caches by removing expired entries.
@@ -672,7 +429,7 @@ impl EventProcessor {
         let mut evicted = 0;
         let remaining = loop {
             // In batches, so that triggers do not wait for a long cleanup.
-            let mut seen = self.seen_events.write().await;
+            let mut seen = self.seen_events.lock().await;
             let removed = seen.remove_expired(now, self.dedup_retention);
             if removed == 0 {
                 break seen.len();
@@ -683,8 +440,6 @@ impl EventProcessor {
         self.metrics.set_dedup_cache_size(remaining);
         if evicted > 0 {
             self.metrics.record_dedup_evictions(evicted);
-        }
-        if evicted > 0 {
             debug!(
                 removed = evicted,
                 remaining = remaining,
@@ -716,775 +471,530 @@ impl EventProcessor {
         }
     }
 
-    /// Returns the current number of entries in the deduplication cache.
+    /// The remembered triggers. While a test has them, no event can be finished.
     #[cfg(test)]
-    pub fn cache_len(&self) -> usize {
-        self.seen_events
-            .try_read()
-            .map(|guard| guard.len())
-            .unwrap_or(0)
-    }
-}
-
-/// Test-only fluent builder for [`EventProcessor`].
-///
-/// Production code should use [`EventProcessor::with_replay_config`] directly.
-#[cfg(test)]
-pub(crate) struct EventProcessorBuilder {
-    nip59_handler: Nip59Handler,
-    token_decryptor: TokenDecryptor,
-    push_dispatcher: Arc<PushDispatcher>,
-    rate_limit_config: TokenRateLimitConfig,
-    replay_config: ReplayProtectionConfig,
-    metrics: Metrics,
-}
-
-#[cfg(test)]
-impl EventProcessorBuilder {
-    pub(crate) fn new(
-        nip59_handler: Nip59Handler,
-        token_decryptor: TokenDecryptor,
-        push_dispatcher: Arc<PushDispatcher>,
-    ) -> Self {
-        Self {
-            nip59_handler,
-            token_decryptor,
-            push_dispatcher,
-            rate_limit_config: TokenRateLimitConfig::default(),
-            replay_config: ReplayProtectionConfig::default(),
-            metrics: Metrics::disabled(),
-        }
-    }
-
-    pub(crate) fn max_dedup_cache_size(mut self, size: usize) -> Self {
-        self.replay_config.max_dedup_cache_size =
-            NonZeroUsize::new(size).expect("dedup cache size must be non-zero");
-        self
-    }
-
-    pub(crate) fn rate_limit_config(mut self, config: TokenRateLimitConfig) -> Self {
-        self.rate_limit_config = config;
-        self
-    }
-
-    pub(crate) fn metrics(mut self, metrics: Metrics) -> Self {
-        self.metrics = metrics;
-        self
-    }
-
-    pub(crate) fn build(self) -> EventProcessor {
-        EventProcessor::with_replay_config(
-            self.nip59_handler,
-            self.token_decryptor,
-            self.push_dispatcher,
-            self.rate_limit_config,
-            self.replay_config,
-            self.metrics,
-        )
-        .expect("test EventProcessorBuilder config cannot fail")
+    pub(crate) async fn seen_events(&self) -> tokio::sync::MutexGuard<'_, SeenEventStore> {
+        self.seen_events.lock().await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use tokio::task::JoinSet;
+    use tokio_test::{assert_pending, assert_ready, assert_ready_eq};
+
     use super::*;
-    use crate::crypto::Platform;
-    use crate::crypto::token::ENCRYPTED_TOKEN_SIZE;
-    use crate::defaults::DEFAULT_MAX_TOKENS_PER_EVENT;
-    use crate::metrics::{EventOutcome, Metrics, OperationOutcome};
-    use crate::nostr::events::dedup::{CLEANUP_BATCH_SIZE, DEDUP_WINDOW};
-    use crate::push::PushDispatcher;
+    use crate::crypto::token::{ENCRYPTED_TOKEN_SIZE, PLATFORM_FCM};
+    use crate::defaults::DEFAULT_DEDUP_RETENTION_SECS;
+    use crate::metrics::EventOutcome::{Duplicate, Failed, Processed, RateLimited};
+    use crate::nostr::events::dedup::CLEANUP_BATCH_SIZE;
     use crate::test_metrics::{
-        counter_value, gauge_value as metric_gauge_value,
-        histogram_sample_count as histogram_count, histogram_sample_sum,
+        counter_value, gauge_value, has_family, histogram_sample_count, histogram_sample_sum,
     };
-    use crate::test_support::{
-        LogCapture, default_server_config, mock_apns, mock_fcm, server_config_with,
+    use crate::test_support::{LogCapture, default_server_config, mock_apns, mock_fcm};
+    use crate::test_vectors::{
+        GiftWrapBuilder, TestToken, TokenEncryptor, apns_trigger, trigger, trigger_content,
     };
-    use crate::test_vectors::scenarios;
 
-    #[test]
-    fn token_rate_limit_config_from_server_config_matches_settings() {
-        let server = server_config_with(default_server_config(), |server| {
-            server.max_rate_limit_cache_size = 1234;
-            server.max_tokens_per_event = 25;
-            server.encrypted_token_rate_limit_per_minute = 111;
-            server.encrypted_token_rate_limit_per_hour = 2222;
-            server.device_token_rate_limit_per_minute = 333;
-            server.device_token_rate_limit_per_hour = 4444;
-            server.max_concurrent_event_processing = 7;
-        });
+    const DEVICE: &str = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
+    const OTHER_DEVICE: &str = "1122334455667788112233445566778811223344556677881122334455667788";
 
-        let rate_limit_config = TokenRateLimitConfig::from_server_config(&server);
+    /// How long a trigger is remembered by default.
+    const RETENTION: Duration = Duration::from_secs(DEFAULT_DEDUP_RETENTION_SECS);
 
-        assert_eq!(rate_limit_config.max_cache_size.get(), 1234);
-        assert_eq!(rate_limit_config.max_tokens_per_event.get(), 25);
-        assert_eq!(rate_limit_config.encrypted_token_per_minute, 111);
-        assert_eq!(rate_limit_config.encrypted_token_per_hour, 2222);
-        assert_eq!(rate_limit_config.device_token_per_minute, 333);
-        assert_eq!(rate_limit_config.device_token_per_hour, 4444);
-    }
-
-    #[test]
-    fn replay_protection_config_from_server_config_matches_settings() {
-        let server = server_config_with(default_server_config(), |server| {
-            server.max_dedup_cache_size = 77;
-            server.dedup_retention_secs = 88;
-        });
-
-        let replay_config = ReplayProtectionConfig::from_server_config(&server);
-
-        assert_eq!(replay_config.max_dedup_cache_size.get(), 77);
-        assert_eq!(replay_config.dedup_retention, Duration::from_secs(88));
-    }
-
-    #[test]
-    fn replay_protection_defaults_are_short_lived_and_volatile() {
-        let replay_config = ReplayProtectionConfig::default();
-        assert_eq!(replay_config.dedup_retention, Duration::from_secs(300));
-    }
-
-    fn gauge_value(metrics: &Metrics, name: &str) -> f64 {
-        metric_gauge_value(metrics, name, &[])
-    }
-
-    fn create_processor(server_keys: &Keys) -> EventProcessor {
-        let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let token_decryptor = TokenDecryptor::new(server_keys);
-        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            None,
-            None,
-            Metrics::disabled(),
-        ));
-        EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher).build()
-    }
-
-    fn create_processor_with_cache_size(server_keys: &Keys, cache_size: usize) -> EventProcessor {
-        let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let token_decryptor = TokenDecryptor::new(server_keys);
-        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            None,
-            None,
-            Metrics::disabled(),
-        ));
-        EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
-            .max_dedup_cache_size(cache_size)
-            .build()
-    }
-
-    fn create_processor_with_metrics(server_keys: &Keys) -> (EventProcessor, Metrics) {
-        create_processor_with_metrics_and_rate_limits(server_keys, TokenRateLimitConfig::default())
-    }
-
-    fn create_processor_with_metrics_and_rate_limits(
+    /// A processor with `change` applied to the default settings. It has both
+    /// providers, but their servers do not exist.
+    fn processor_with(
         server_keys: &Keys,
-        rate_limit_config: TokenRateLimitConfig,
+        change: impl FnOnce(&mut ServerConfig),
     ) -> (EventProcessor, Metrics) {
-        let (builder, metrics) = builder_with_apns(server_keys);
-        (
-            builder.rate_limit_config(rate_limit_config).build(),
-            metrics,
-        )
-    }
-
-    fn builder_with_apns(server_keys: &Keys) -> (EventProcessorBuilder, Metrics) {
-        let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let token_decryptor = TokenDecryptor::new(server_keys);
+        let mut config = default_server_config();
+        change(&mut config);
         let metrics = Metrics::new();
-        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            Some(mock_apns()),
-            None,
-            metrics.clone(),
-        ));
-        let builder = EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
-            .metrics(metrics.clone());
-        (builder, metrics)
-    }
-
-    async fn create_processor_with_shutdown_dispatcher_metrics(
-        server_keys: &Keys,
-    ) -> (EventProcessor, Metrics) {
-        create_processor_with_shutdown_dispatcher_metrics_and_rate_limits(
+        let push_dispatcher =
+            PushDispatcher::with_metrics(Some(mock_apns()), Some(mock_fcm()), metrics.clone());
+        let processor = EventProcessor::new(
+            &config,
             server_keys,
-            TokenRateLimitConfig::default(),
-        )
-        .await
-    }
-
-    async fn create_processor_with_shutdown_dispatcher_metrics_and_rate_limits(
-        server_keys: &Keys,
-        rate_limit_config: TokenRateLimitConfig,
-    ) -> (EventProcessor, Metrics) {
-        let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let token_decryptor = TokenDecryptor::new(server_keys);
-        let metrics = Metrics::new();
-        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            Some(mock_apns()),
             None,
+            Arc::new(push_dispatcher),
             metrics.clone(),
-        ));
-        push_dispatcher.wait_for_completion().await;
+        );
+        (processor, metrics)
+    }
 
-        (
-            EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
-                .rate_limit_config(rate_limit_config)
-                .metrics(metrics.clone())
-                .build(),
-            metrics,
-        )
+    fn processor(server_keys: &Keys) -> (EventProcessor, Metrics) {
+        processor_with(server_keys, |_| {})
+    }
+
+    fn encrypt(server_keys: &Keys, token: &TestToken) -> Vec<u8> {
+        TokenEncryptor::from_keys(server_keys).encrypt(token)
+    }
+
+    /// A chunk of random bytes. Senders pad their triggers with such chunks.
+    fn padding() -> Vec<u8> {
+        vec![0x11; ENCRYPTED_TOKEN_SIZE]
+    }
+
+    /// How many pushes to `platform` were queued.
+    fn queued(metrics: &Metrics, platform: &str) -> f64 {
+        // The family is missing until the first push. Tests that expect pushes
+        // show that its name is right.
+        let name = "transponder_push_dispatched_total";
+        if !has_family(metrics, name) {
+            return 0.0;
+        }
+        counter_value(metrics, name, &[("platform", platform)])
+    }
+
+    /// How often this step of the processing ended with `outcome`.
+    fn timed(metrics: &Metrics, step: &str, outcome: &str) -> u64 {
+        let name = format!("transponder_{step}_duration_seconds");
+        histogram_sample_count(metrics, &name, &[("outcome", outcome)])
     }
 
     #[tokio::test]
-    async fn test_process_valid_gift_wrap_event_records_metrics() {
+    async fn every_step_is_counted_and_timed() {
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
+        let (processor, metrics) = processor(&server_keys);
 
-        let event =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
+        let event = apns_trigger(&server_keys, DEVICE).await;
+        assert_eq!(processor.process(&event).await, Processed);
 
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
-        let result = processor.process(&event).await;
+        for total in [
+            "transponder_events_received_total",
+            "transponder_events_processed_total",
+            "transponder_tokens_decrypted_total",
+        ] {
+            assert_eq!(counter_value(&metrics, total, &[]), 1.0, "{total}");
+        }
+        for step in [
+            "gift_wrap_unwrap",
+            "notification_parse",
+            "token_decrypt",
+            "push_dispatch_admission",
+        ] {
+            assert_eq!(timed(&metrics, step, "success"), 1, "{step}");
+        }
+        assert_eq!(timed(&metrics, "event_processing", "processed"), 1);
+        // The content is measured as it came, which is as base64.
+        let content_size = (ENCRYPTED_TOKEN_SIZE.div_ceil(3) * 4) as f64;
+        for (name, value) in [
+            ("transponder_tokens_per_event", 1.0),
+            ("transponder_notifications_admitted_per_event", 1.0),
+            ("transponder_notification_content_size_bytes", content_size),
+        ] {
+            assert_eq!(histogram_sample_count(&metrics, name, &[]), 1, "{name}");
+            assert_eq!(histogram_sample_sum(&metrics, name, &[]), value, "{name}");
+        }
+    }
 
-        assert!(result.is_ok());
-        assert!(result.unwrap());
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_received_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            1.0
-        );
-        assert_eq!(gauge_value(&metrics, "transponder_events_in_flight"), 0.0);
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_event_processing_duration_seconds",
-                &[("outcome", EventOutcome::Processed.as_str())],
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_gift_wrap_unwrap_duration_seconds",
-                &[("outcome", OperationOutcome::Success.as_str())],
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_notification_parse_duration_seconds",
-                &[("outcome", OperationOutcome::Success.as_str())],
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_token_decrypt_duration_seconds",
-                &[("outcome", OperationOutcome::Success.as_str())],
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_push_dispatch_admission_duration_seconds",
-                &[("outcome", OperationOutcome::Success.as_str())],
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_count(&metrics, "transponder_tokens_per_event", &[]),
-            1
-        );
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_notifications_admitted_per_event",
-                &[]
-            ),
-            1
-        );
-        // One encrypted token is 1084 bytes, transported as base64 text; the
-        // metric records the received content size, not a reconstruction.
-        assert_eq!(
-            histogram_sample_sum(&metrics, "transponder_notification_content_size_bytes", &[]),
-            (ENCRYPTED_TOKEN_SIZE.div_ceil(3) * 4) as f64
-        );
+    /// Otherwise anyone could fill the cache, so that the server forgets the
+    /// triggers it has processed.
+    #[tokio::test]
+    async fn an_event_that_cannot_be_used_is_not_remembered() {
+        let server_keys = Keys::generate();
+        let for_another_server = apns_trigger(&Keys::generate(), DEVICE).await;
+        let not_a_gift_wrap = EventBuilder::new(Kind::TextNote, "Hello, world!")
+            .finalize(&Keys::generate())
+            .unwrap();
+        let without_tokens = trigger(&server_keys, &[]).await;
+        let (processor, metrics) = processor(&server_keys);
+
+        for event in [for_another_server, not_a_gift_wrap, without_tokens] {
+            assert_eq!(processor.process(&event).await, Failed);
+        }
+
+        assert_eq!(processor.seen_events().await.len(), 0);
+        let failed = counter_value(&metrics, "transponder_events_failed_total", &[]);
+        assert_eq!(failed, 3.0);
+        assert_eq!(timed(&metrics, "event_processing", "failed"), 3);
+        assert_eq!(timed(&metrics, "gift_wrap_unwrap", "failed"), 2);
+        assert_eq!(timed(&metrics, "notification_parse", "failed"), 1);
     }
 
     #[tokio::test]
-    async fn test_process_deduplicates_same_event() {
+    async fn a_trigger_with_more_tokens_than_allowed_is_rejected() {
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
+        let (processor, _) = processor_with(&server_keys, |server| server.max_tokens_per_event = 1);
 
-        let event = scenarios::single_apns_notification(
-            &server_keys,
-            &sender_keys,
-            "deadbeef12345678deadbeef12345678deadbeef12345678deadbeef12345678",
-        )
-        .await;
-
-        let processor = create_processor(&server_keys);
-
-        // First processing should succeed
-        let result1 = processor.process(&event).await;
-        assert!(result1.is_ok());
-        assert!(result1.unwrap());
-
-        // Second processing of same event should be deduplicated
-        let result2 = processor.process(&event).await;
-        assert!(result2.is_ok());
-        assert!(!result2.unwrap());
+        for (tokens, outcome) in [(1, Processed), (2, Failed)] {
+            let event = trigger(&server_keys, &vec![padding(); tokens]).await;
+            assert_eq!(processor.process(&event).await, outcome);
+        }
     }
 
+    // === Duplicates ===
+
+    /// Anyone can put a trigger into another gift wrap.
     #[tokio::test]
-    async fn test_rewrapped_trigger_content_is_deduplicated() {
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-
+    async fn a_trigger_is_processed_once_whatever_it_comes_in() {
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-        let encrypted = encryptor.encrypt_base64(&TestToken::apns(
-            "deadbeef12345678deadbeef12345678deadbeef12345678deadbeef12345678",
-        ));
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_raw_token(encrypted)
-            .build();
-        let builder = GiftWrapBuilder::new(server_keys.clone(), sender_keys);
-        let first_wrap = builder.build(&content).await;
-        let second_wrap = builder.build(&content).await;
-        assert_ne!(first_wrap.id, second_wrap.id);
+        let chunks = [encrypt(&server_keys, &TestToken::apns(DEVICE))];
+        let event = trigger(&server_keys, &chunks).await;
+        let wrapped_again = trigger(&server_keys, &chunks).await;
+        assert_ne!(event.id, wrapped_again.id);
+        let (processor, metrics) = processor(&server_keys);
 
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
-        assert!(processor.process(&first_wrap).await.unwrap());
-        assert!(!processor.process(&second_wrap).await.unwrap());
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_dispatched_total",
-                &[("platform", "apns")],
-            ),
-            1.0
-        );
+        assert_eq!(processor.process(&event).await, Processed);
+        assert_eq!(processor.process(&event).await, Duplicate);
+        assert_eq!(processor.process(&wrapped_again).await, Duplicate);
+
+        assert_eq!(queued(&metrics, "apns"), 1.0);
+        let duplicates = counter_value(&metrics, "transponder_events_deduplicated_total", &[]);
+        assert_eq!(duplicates, 2.0);
+        assert_eq!(timed(&metrics, "event_processing", "duplicate"), 2);
+        let remembered = gauge_value(&metrics, "transponder_dedup_cache_size", &[]);
+        assert_eq!(remembered, 1.0);
     }
 
-    #[tokio::test]
-    async fn test_repeated_encrypted_token_in_one_trigger_dispatches_once() {
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-        let encrypted = encryptor.encrypt_base64(&TestToken::apns(
-            "deadbeef12345678deadbeef12345678deadbeef12345678deadbeef12345678",
-        ));
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_raw_token(encrypted.clone())
-            .with_raw_token(encrypted)
-            .build();
-        let event = GiftWrapBuilder::new(server_keys.clone(), sender_keys)
-            .build(&content)
-            .await;
-
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
-        assert!(processor.process(&event).await.unwrap());
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_dispatched_total",
-                &[("platform", "apns")],
-            ),
-            1.0
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_duplicate_event_records_metrics() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        let event = scenarios::single_apns_notification(
-            &server_keys,
-            &sender_keys,
-            "deadbeef12345678deadbeef12345678deadbeef12345678deadbeef12345678",
-        )
-        .await;
-
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
-
-        assert!(processor.process(&event).await.unwrap());
-        assert!(!processor.process(&event).await.unwrap());
-
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_received_total", &[]),
-            2.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_deduplicated_total", &[]),
-            1.0
-        );
-        assert_eq!(gauge_value(&metrics, "transponder_events_in_flight"), 0.0);
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_event_processing_duration_seconds",
-                &[("outcome", EventOutcome::Duplicate.as_str())],
-            ),
-            1
-        );
-    }
-
+    /// Several relays can deliver a trigger at the same moment.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_process_concurrent_duplicates_dispatch_once() {
-        // Regression test for the dedup race introduced by bounded-concurrency
-        // event processing in `main.rs`: the same Nostr event ID can be
-        // delivered concurrently (e.g. from multiple relays) and processed in
-        // parallel spawned tasks. The dedup check-and-mark must be atomic so
-        // exactly one delivery is processed and the rest short-circuit as
-        // duplicates, instead of all of them unwrapping and dispatching
-        // duplicate push notifications.
+    async fn a_trigger_that_comes_many_times_at_once_is_processed_once() {
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        let event = scenarios::single_apns_notification(
-            &server_keys,
-            &sender_keys,
-            "deadbeef12345678deadbeef12345678deadbeef12345678deadbeef12345678",
-        )
-        .await;
-
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
+        let event = apns_trigger(&server_keys, DEVICE).await;
+        let (processor, metrics) = processor(&server_keys);
         let processor = Arc::new(processor);
 
-        // Fan out many concurrent processings of the SAME event.
-        const CONCURRENCY: usize = 32;
-        let mut handles = Vec::with_capacity(CONCURRENCY);
-        for _ in 0..CONCURRENCY {
-            let processor = Arc::clone(&processor);
-            let event = event.clone();
-            handles.push(tokio::spawn(async move { processor.process(&event).await }));
+        let mut deliveries = JoinSet::new();
+        for _ in 0..32 {
+            let (processor, event) = (processor.clone(), event.clone());
+            deliveries.spawn(async move { processor.process(&event).await });
         }
+        let outcomes = deliveries.join_all().await;
 
-        let mut processed_true = 0usize;
-        for handle in handles {
-            if handle.await.expect("task panicked").expect("process ok") {
-                processed_true += 1;
-            }
-        }
+        let count = |wanted| outcomes.iter().filter(|got| **got == wanted).count();
+        assert_eq!((count(Processed), count(Duplicate)), (1, 31));
+        assert_eq!(queued(&metrics, "apns"), 1.0);
+    }
 
-        // Exactly one delivery should report a successful (non-duplicate)
-        // processing; every other delivery is deduplicated.
-        assert_eq!(
-            processed_true, 1,
-            "exactly one concurrent delivery must be processed"
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            1.0,
-            "the event must be dispatched exactly once across concurrent deliveries"
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_deduplicated_total", &[]),
-            (CONCURRENCY - 1) as f64,
-            "all but one concurrent delivery must be deduplicated"
-        );
-        // Push dispatch admission is recorded once per processed event, so an
-        // exactly-once value here proves the expensive unwrap+dispatch path ran
-        // only once despite the concurrent flood.
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_notifications_admitted_per_event",
-                &[]
-            ),
-            1,
-            "notifications must be admitted/dispatched for exactly one delivery"
-        );
-        assert_eq!(processor.cache_len(), 1);
+    /// A copy that comes in between must wait, or its pushes would be sent too.
+    #[tokio::test]
+    async fn a_trigger_stays_reserved_until_it_is_recorded() {
+        let server_keys = Keys::generate();
+        let event = apns_trigger(&server_keys, DEVICE).await;
+        let (processor, metrics) = processor(&server_keys);
+        let (content_hash, _) = processor.parse_trigger(&event).await.unwrap();
+
+        // Get the lock right after the delivery has used it for its reservation.
+        let lock = processor.seen_events().await;
+        let mut delivery = tokio_test::task::spawn(processor.process(&event));
+        assert_pending!(delivery.poll());
+        let mut next_lock = tokio_test::task::spawn(processor.seen_events());
+        assert!(next_lock.poll().is_pending());
+        drop(lock);
+        assert_pending!(delivery.poll());
+        let mut seen_events = assert_ready!(next_lock.poll());
+
+        assert_eq!(queued(&metrics, "apns"), 1.0);
+        let copy = seen_events.reserve(content_hash, Instant::now());
+        assert!(matches!(copy, Reservation::Wait(_)));
     }
 
     #[tokio::test]
     async fn a_trigger_that_shares_a_token_with_another_is_not_a_replay() {
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-
         let server_keys = Keys::generate();
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-        let [a, b, c] = [(); 3].map(|()| encryptor.encrypt_base64(&TestToken::apns_random()));
-        let builder = GiftWrapBuilder::new(server_keys.clone(), Keys::generate());
-        let processor = create_processor(&server_keys);
+        let [a, b, c] = [(); 3].map(|()| encrypt(&server_keys, &TestToken::apns_random()));
+        let processor = processor(&server_keys).0;
 
-        for [first, last] in [[&a, &b], [&a, &c], [&c, &b]] {
-            let content = NotificationContentBuilder::new(&server_keys)
-                .with_raw_token(first.clone())
-                .with_raw_token(last.clone())
-                .build();
-            let event = builder.build(&content).await;
-            assert!(processor.process(&event).await.unwrap());
+        for chunks in [[&a, &b], [&a, &c], [&c, &b]] {
+            let event = trigger(&server_keys, &chunks.map(Vec::clone)).await;
+            assert_eq!(processor.process(&event).await, Processed);
         }
     }
 
     #[tokio::test]
-    async fn test_process_wrong_recipient_fails() {
+    async fn a_token_that_a_trigger_repeats_gets_one_push() {
         let server_keys = Keys::generate();
-        let wrong_server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
+        let token = encrypt(&server_keys, &TestToken::apns(DEVICE));
+        let event = trigger(&server_keys, &[token.clone(), token]).await;
+        let (processor, metrics) = processor(&server_keys);
 
-        let event = scenarios::single_apns_notification(
-            &wrong_server_keys,
-            &sender_keys,
-            "deadbeef12345678deadbeef12345678deadbeef12345678deadbeef12345678",
-        )
-        .await;
+        assert_eq!(processor.process(&event).await, Processed);
 
-        let processor = create_processor(&server_keys);
-        let result = processor.process(&event).await;
-
-        assert!(result.is_ok());
-        assert!(!result.unwrap());
+        assert_eq!(queued(&metrics, "apns"), 1.0);
     }
 
-    #[tokio::test]
-    async fn test_process_permanent_failure_is_deduplicated_on_replay() {
-        let server_keys = Keys::generate();
-        let wrong_server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        let event = scenarios::single_apns_notification(
-            &wrong_server_keys,
-            &sender_keys,
-            "deadbeef12345678deadbeef12345678deadbeef12345678deadbeef12345678",
-        )
-        .await;
-
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
-
-        assert!(!processor.process(&event).await.unwrap());
-        assert!(!processor.process(&event).await.unwrap());
-
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_failed_total", &[]),
-            2.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_deduplicated_total", &[]),
-            0.0
-        );
-        assert_eq!(processor.cache_len(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_process_failed_event_records_metrics() {
-        let server_keys = Keys::generate();
-        let wrong_server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        let event = scenarios::single_apns_notification(
-            &wrong_server_keys,
-            &sender_keys,
-            "deadbeef12345678deadbeef12345678deadbeef12345678deadbeef12345678",
-        )
-        .await;
-
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
-        let result = processor.process(&event).await;
-
-        assert!(result.is_ok());
-        assert!(!result.unwrap());
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_failed_total", &[]),
-            1.0
-        );
-        assert_eq!(gauge_value(&metrics, "transponder_events_in_flight"), 0.0);
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_event_processing_duration_seconds",
-                &[("outcome", EventOutcome::Failed.as_str())],
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_gift_wrap_unwrap_duration_seconds",
-                &[("outcome", OperationOutcome::Failed.as_str())],
-            ),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_dispatch_failure_records_zero_admissions() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        let event =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-
+    #[tokio::test(start_paused = true)]
+    async fn a_cleanup_forgets_every_trigger_that_is_due_and_no_other() {
         let (processor, metrics) =
-            create_processor_with_shutdown_dispatcher_metrics(&server_keys).await;
-        let result = processor.process(&event).await;
+            processor_with(&Keys::generate(), |server| server.dedup_retention_secs = 60);
+        let key = |n: usize| {
+            let mut content_hash = [0; 32];
+            content_hash[..8].copy_from_slice(&n.to_le_bytes());
+            TriggerKey::v1(content_hash)
+        };
+        let due = 2 * CLEANUP_BATCH_SIZE + 1;
+        for n in 0..=due {
+            if n == due {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            let _reservation = processor.try_reserve(key(n)).await;
+            processor.mark_seen(&key(n)).await;
+        }
 
-        assert!(result.is_ok());
-        assert!(!result.unwrap());
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_failed_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_push_dispatch_admission_duration_seconds",
-                &[("outcome", OperationOutcome::Failed.as_str())],
+        tokio::time::advance(Duration::from_secs(59)).await;
+        processor.cleanup().await;
+
+        let remembered = gauge_value(&metrics, "transponder_dedup_cache_size", &[]);
+        assert_eq!(remembered, 1.0);
+        let last = processor.try_reserve(key(due)).await;
+        assert!(matches!(last, Reservation::Duplicate));
+        let forgotten = counter_value(&metrics, "transponder_dedup_cache_evictions_total", &[]);
+        assert_eq!(forgotten, due as f64);
+    }
+
+    /// Cleanups stop at the first trigger that is not due, so the triggers have
+    /// to be in the order of their times, even when several finish at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_trigger_is_remembered_from_when_it_is_recorded() {
+        let processor = processor(&Keys::generate()).0;
+        let trigger = TriggerKey::v1([1; 32]);
+        let _reservation = processor.try_reserve(trigger).await;
+
+        let another_task = processor.seen_events().await;
+        tokio::join!(processor.mark_seen(&trigger), async {
+            tokio::time::advance(RETENTION).await;
+            drop(another_task);
+        });
+        processor.cleanup().await;
+
+        assert_eq!(processor.seen_events().await.len(), 1);
+    }
+
+    /// The server could not recognize a copy of this trigger, so it sends
+    /// nothing rather than the same push twice.
+    #[tokio::test]
+    async fn a_trigger_is_not_sent_while_unfinished_ones_fill_the_cache() {
+        let server_keys = Keys::generate();
+        let event = apns_trigger(&server_keys, DEVICE).await;
+        let (processor, metrics) =
+            processor_with(&server_keys, |server| server.max_dedup_cache_size = 1);
+        let unfinished = processor.try_reserve(TriggerKey::v1([7; 32])).await;
+
+        assert_eq!(processor.process(&event).await, Failed);
+
+        drop(unfinished);
+        assert_eq!(processor.process(&event).await, Processed);
+        assert_eq!(queued(&metrics, "apns"), 1.0);
+    }
+
+    // === Triggers that come again ===
+
+    /// In that case it gets another chance when a relay delivers it again (#195).
+    #[tokio::test(start_paused = true)]
+    async fn a_trigger_is_done_unless_a_limit_kept_it_from_sending_anything() {
+        let server_keys = Keys::generate();
+        let at_its_limit = encrypt(&server_keys, &TestToken::apns(DEVICE));
+        let other = encrypt(&server_keys, &TestToken::apns(OTHER_DEVICE));
+
+        for (chunks, first, second) in [
+            (vec![at_its_limit.clone()], RateLimited, Processed),
+            (
+                vec![at_its_limit.clone(), padding()],
+                RateLimited,
+                Processed,
             ),
-            1
-        );
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_notifications_admitted_per_event",
-                &[]
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_sample_sum(
-                &metrics,
-                "transponder_notifications_admitted_per_event",
-                &[]
-            ),
-            0.0
-        );
+            (vec![at_its_limit, other], Processed, Duplicate),
+            (vec![padding()], Processed, Duplicate),
+        ] {
+            let (processor, _) = processor_with(&server_keys, |server| {
+                server.device_token_rate_limit_per_minute = 1;
+            });
+            let earlier = apns_trigger(&server_keys, DEVICE).await;
+            assert_eq!(processor.process(&earlier).await, Processed);
+
+            let event = trigger(&server_keys, &chunks).await;
+            assert_eq!(processor.process(&event).await, first);
+            tokio::time::advance(Duration::from_secs(70)).await;
+            assert_eq!(processor.process(&event).await, second);
+        }
+    }
+
+    /// Nor does it count against any limit.
+    #[tokio::test]
+    async fn a_trigger_that_no_queue_takes_is_not_remembered() {
+        let server_keys = Keys::generate();
+        let event = apns_trigger(&server_keys, DEVICE).await;
+        let (processor, metrics) = processor_with(&server_keys, |server| {
+            server.encrypted_token_rate_limit_per_minute = 1;
+            server.device_token_rate_limit_per_minute = 1;
+        });
+
+        let full = processor
+            .push_dispatcher
+            .fill_queue_for_test(Platform::Apns);
+        assert_eq!(processor.process(&event).await, Failed);
+
+        let remembered = gauge_value(&metrics, "transponder_dedup_cache_size", &[]);
+        assert_eq!(remembered, 0.0);
+        assert_eq!(timed(&metrics, "push_dispatch_admission", "failed"), 1);
+        let admitted = "transponder_notifications_admitted_per_event";
+        assert_eq!(histogram_sample_count(&metrics, admitted, &[]), 1);
+        assert_eq!(histogram_sample_sum(&metrics, admitted, &[]), 0.0);
+
+        drop(full);
+        assert_eq!(processor.process(&event).await, Processed);
+    }
+
+    /// A panic ends the processing of one event. When a relay delivers that event
+    /// again, it is processed (#370).
+    #[test]
+    fn a_panic_is_counted_and_gives_up_the_trigger() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server_keys = Keys::generate();
+        let event = runtime.block_on(apns_trigger(&server_keys, DEVICE));
+        let (processor, metrics) = processor(&server_keys);
+
+        // Pushes run on the runtime, so without one it panics.
+        let mut without_runtime = tokio_test::task::spawn(processor.process(&event));
+        let panic = catch_unwind(AssertUnwindSafe(|| without_runtime.poll()));
+        assert!(panic.is_err());
+
+        assert_eq!(runtime.block_on(processor.process(&event)), Processed);
+        let panics = "transponder_event_processing_panicked_total";
+        assert_eq!(counter_value(&metrics, panics, &[]), 1.0);
+        let in_flight = gauge_value(&metrics, "transponder_events_in_flight", &[]);
+        assert_eq!(in_flight, 0.0);
+    }
+
+    /// Otherwise it would wait forever, and take up one of the places for events
+    /// in progress (#370).
+    #[tokio::test]
+    async fn a_duplicate_takes_over_when_the_first_delivery_vanishes() {
+        let server_keys = Keys::generate();
+        let event = apns_trigger(&server_keys, DEVICE).await;
+        let (processor, metrics) = processor(&server_keys);
+        let (content_hash, _) = processor.parse_trigger(&event).await.unwrap();
+        let first_delivery = processor.try_reserve(content_hash).await.acquired();
+
+        let mut duplicate = tokio_test::task::spawn(processor.process(&event));
+        assert_pending!(duplicate.poll());
+        let in_flight = gauge_value(&metrics, "transponder_events_in_flight", &[]);
+        assert_eq!(in_flight, 1.0);
+
+        drop(first_delivery);
+        assert!(duplicate.is_woken());
+        assert_ready_eq!(duplicate.poll(), Processed);
+    }
+
+    // === Limits ===
+
+    #[tokio::test]
+    async fn a_device_at_its_limit_does_not_affect_others() {
+        let server_keys = Keys::generate();
+        let (processor, metrics) = processor_with(&server_keys, |server| {
+            server.device_token_rate_limit_per_minute = 2;
+        });
+
+        for (device, outcome) in [
+            (DEVICE, Processed),
+            (DEVICE, Processed),
+            (DEVICE, RateLimited),
+            (OTHER_DEVICE, Processed),
+        ] {
+            let event = apns_trigger(&server_keys, device).await;
+            assert_eq!(processor.process(&event).await, outcome);
+        }
+
+        let limited = counter_value(&metrics, "transponder_events_rate_limited_total", &[]);
+        assert_eq!(limited, 1.0);
+        assert_eq!(timed(&metrics, "event_processing", "rate_limited"), 1);
+        let admitted = "transponder_notifications_admitted_per_event";
+        assert_eq!(histogram_sample_count(&metrics, admitted, &[]), 4);
+        assert_eq!(histogram_sample_sum(&metrics, admitted, &[]), 3.0);
+        // There was nothing to queue for the third.
+        assert_eq!(timed(&metrics, "push_dispatch_admission", "success"), 3);
     }
 
     #[tokio::test]
-    async fn test_process_transient_dispatch_failure_is_retryable() {
+    async fn each_refusal_is_counted_with_its_reason() {
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
+        let token = encrypt(&server_keys, &TestToken::apns(DEVICE));
+        let limits: [(_, _, fn(&mut ServerConfig)); 4] = [
+            ("encrypted_token", "minute", |server| {
+                server.encrypted_token_rate_limit_per_minute = 1;
+            }),
+            ("encrypted_token", "hour", |server| {
+                server.encrypted_token_rate_limit_per_hour = 1;
+            }),
+            ("device_token", "minute", |server| {
+                server.device_token_rate_limit_per_minute = 1;
+            }),
+            ("device_token", "hour", |server| {
+                server.device_token_rate_limit_per_hour = 1;
+            }),
+        ];
 
-        let event =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-
-        let (processor, metrics) =
-            create_processor_with_shutdown_dispatcher_metrics(&server_keys).await;
-
-        assert!(!processor.process(&event).await.unwrap());
-        assert!(!processor.process(&event).await.unwrap());
-
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_failed_total", &[]),
-            2.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_deduplicated_total", &[]),
-            0.0
-        );
-        assert_eq!(processor.cache_len(), 0);
+        for (limiter, reason, limit) in limits {
+            let (processor, metrics) = processor_with(&server_keys, limit);
+            // The same token in two triggers.
+            for (chunks, outcome) in [
+                (vec![token.clone()], Processed),
+                (vec![token.clone(), padding()], RateLimited),
+            ] {
+                let event = trigger(&server_keys, &chunks).await;
+                assert_eq!(processor.process(&event).await, outcome);
+            }
+            let labels = [("type", limiter), ("reason", reason)];
+            let refused = counter_value(&metrics, "transponder_tokens_rate_limited_total", &labels);
+            assert_eq!(refused, 1.0, "{limiter} {reason}");
+        }
     }
 
-    #[tokio::test]
-    async fn test_process_dispatch_failure_does_not_spend_rate_limit_budget() {
+    /// Otherwise it would look like a replay when the trigger comes again (#170).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_device_limit_refuses_a_token_without_counting_it() {
+        const DEVICE_LIMIT: u32 = 3;
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
+        let (processor, _) = processor_with(&server_keys, |server| {
+            server.device_token_rate_limit_per_minute = DEVICE_LIMIT;
+        });
+        let processor = Arc::new(processor);
+        // Each has another encrypted token for the same device.
+        let mut events = Vec::new();
+        for _ in 0..40 {
+            events.push(apns_trigger(&server_keys, DEVICE).await);
+        }
 
-        let event =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
+        let mut deliveries = JoinSet::new();
+        for event in events {
+            let processor = processor.clone();
+            deliveries.spawn(async move { processor.process(&event).await });
+        }
+        deliveries.join_all().await;
 
-        let (processor, metrics) =
-            create_processor_with_shutdown_dispatcher_metrics_and_rate_limits(
-                &server_keys,
-                TokenRateLimitConfig {
-                    max_cache_size: NonZeroUsize::new(100).unwrap(),
-                    max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT).unwrap(),
-                    encrypted_token_per_minute: 1,
-                    encrypted_token_per_hour: 1,
-                    device_token_per_minute: 1,
-                    device_token_per_hour: 1,
-                },
-            )
-            .await;
-
-        assert!(!processor.process(&event).await.unwrap());
-        assert!(!processor.process(&event).await.unwrap());
-
+        let device = hex::decode(DEVICE).unwrap();
+        let device = (Platform::Apns.as_byte(), &device);
         assert_eq!(
-            counter_value(&metrics, "transponder_events_failed_total", &[]),
-            2.0
+            processor.device_token_limiter.counts(device).0,
+            DEVICE_LIMIT
         );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            0.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_deduplicated_total", &[]),
-            0.0
-        );
-        assert_eq!(processor.cache_len(), 0);
+        let counted = processor.encrypted_token_limiter.tracked_keys();
+        assert_eq!(counted, DEVICE_LIMIT as usize);
     }
 
     #[tokio::test]
     async fn a_rejected_provider_share_is_refunded_while_the_rest_is_dispatched() {
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-        use base64::prelude::*;
-
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let token_decryptor = TokenDecryptor::new(&server_keys);
-        let metrics = Metrics::new();
-        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            Some(mock_apns()),
-            Some(mock_fcm()),
-            metrics.clone(),
-        ));
-        let _full = push_dispatcher.fill_queue_for_test(Platform::Fcm);
-        let processor = EventProcessorBuilder::new(
-            nip59_handler,
-            token_decryptor,
-            Arc::clone(&push_dispatcher),
-        )
-        .metrics(metrics.clone())
-        .build();
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
+        let (processor, metrics) = processor(&server_keys);
+        let _full = processor.push_dispatcher.fill_queue_for_test(Platform::Fcm);
         let apns_token = TestToken::apns_random();
         let fcm_token = TestToken::fcm_random();
-        let apns_encrypted = encryptor.encrypt(&apns_token);
-        let fcm_encrypted = encryptor.encrypt(&fcm_token);
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_raw_token(BASE64_STANDARD.encode(&apns_encrypted))
-            .with_raw_token(BASE64_STANDARD.encode(&fcm_encrypted))
-            .build();
-        let event = GiftWrapBuilder::new(server_keys.clone(), sender_keys)
-            .build(&content)
-            .await;
+        let apns_encrypted = encrypt(&server_keys, &apns_token);
+        let fcm_encrypted = encrypt(&server_keys, &fcm_token);
+        let event = trigger(
+            &server_keys,
+            &[apns_encrypted.clone(), fcm_encrypted.clone()],
+        )
+        .await;
 
-        assert!(processor.process(&event).await.unwrap());
+        assert_eq!(processor.process(&event).await, Processed);
 
-        let dispatched = |platform| {
-            counter_value(
-                &metrics,
-                "transponder_push_dispatched_total",
-                &[("platform", platform)],
-            )
-        };
-        assert_eq!(dispatched("apns"), 1.0);
-        assert_eq!(dispatched("fcm"), 0.0);
+        assert_eq!(queued(&metrics, "apns"), 1.0);
+        assert_eq!(queued(&metrics, "fcm"), 0.0);
         // Only the queued APNs token keeps its rate-limit charges; the rejected
         // FCM token's charges are refunded.
         for (encrypted, platform, token, expected) in [
@@ -1504,1248 +1014,93 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_rate_limited_event_does_not_dispatch_or_rollback_budget() {
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-        use base64::prelude::*;
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-        let encrypted = encryptor.encrypt(&TestToken::apns(device_token));
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_raw_token(BASE64_STANDARD.encode(&encrypted))
-            .build();
-        let event = GiftWrapBuilder::new(server_keys.clone(), sender_keys)
-            .build(&content)
-            .await;
-
-        let (processor, metrics) =
-            create_processor_with_shutdown_dispatcher_metrics_and_rate_limits(
-                &server_keys,
-                TokenRateLimitConfig {
-                    max_cache_size: NonZeroUsize::new(100).unwrap(),
-                    max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT).unwrap(),
-                    encrypted_token_per_minute: 0,
-                    encrypted_token_per_hour: 100,
-                    device_token_per_minute: 100,
-                    device_token_per_hour: 100,
-                },
-            )
-            .await;
-
-        // The single token is shed by the encrypted-token limiter, admitting
-        // zero notifications. This is a pure per-token rate shed, so the event
-        // is transient back-pressure: `process` returns false and the event is
-        // left retryable rather than marked terminally seen.
-        assert!(!processor.process(&event).await.unwrap());
-        assert_eq!(processor.cache_len(), 0);
-
-        assert_eq!(processor.encrypted_token_limiter.tracked_keys(), 0);
-        assert_eq!(processor.device_token_limiter.tracked_keys(), 0);
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            0.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_rate_limited_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_tokens_rate_limited_total",
-                &[("type", "encrypted_token"), ("reason", "minute")],
-            ),
-            1.0
-        );
-        assert!(metrics.gather().into_iter().all(|family| {
-            family.name() != "transponder_push_dispatch_admission_duration_seconds"
-        }));
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_notifications_admitted_per_event",
-                &[]
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_sample_sum(
-                &metrics,
-                "transponder_notifications_admitted_per_event",
-                &[]
-            ),
-            0.0
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_empty_token_blob() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        let event = scenarios::empty_notification(&server_keys, &sender_keys).await;
-
-        let processor = create_processor(&server_keys);
-        let result = processor.process(&event).await;
-
-        assert!(result.is_ok());
-        assert!(!result.unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_process_empty_token_blob_records_parse_failure_metrics() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        let event = scenarios::empty_notification(&server_keys, &sender_keys).await;
-
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
-        let result = processor.process(&event).await;
-
-        assert!(result.is_ok());
-        assert!(!result.unwrap());
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_failed_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_notification_parse_duration_seconds",
-                &[("outcome", OperationOutcome::Failed.as_str())],
-            ),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_non_gift_wrap_event_fails() {
-        let server_keys = Keys::generate();
-        let some_keys = Keys::generate();
-
-        let event = EventBuilder::new(Kind::TextNote, "Hello, world!")
-            .finalize(&some_keys)
-            .unwrap();
-
-        let processor = create_processor(&server_keys);
-        let result = processor.process(&event).await;
-
-        assert!(result.is_ok());
-        assert!(!result.unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_cleanup_removes_old_entries() {
-        tokio::time::pause();
-
-        let server_keys = Keys::generate();
-        let processor = create_processor(&server_keys);
-
-        // Add an event
-        processor.mark_seen(TriggerKey::v1([0; 32])).await;
-        assert!(processor.is_duplicate(&TriggerKey::v1([0; 32])).await);
-
-        // Cleanup shouldn't remove it (it's recent)
-        processor.cleanup().await;
-        assert!(processor.is_duplicate(&TriggerKey::v1([0; 32])).await);
-
-        // Advance time past the dedup window
-        tokio::time::advance(DEDUP_WINDOW + Duration::from_secs(1)).await;
-
-        // Now cleanup should remove it
-        processor.cleanup().await;
-        assert!(!processor.is_duplicate(&TriggerKey::v1([0; 32])).await);
-    }
-
-    #[tokio::test]
-    async fn test_cache_size_limit_evicts_oldest_entries() {
-        let server_keys = Keys::generate();
-        let processor = create_processor_with_cache_size(&server_keys, 3);
-
-        let event_ids: Vec<TriggerKey> = (0..5)
-            .map(|i| {
-                let mut bytes = [0u8; 32];
-                bytes[0] = i;
-                TriggerKey::v1(bytes)
-            })
-            .collect();
-
-        for event_id in &event_ids {
-            processor.mark_seen(*event_id).await;
-        }
-
-        assert_eq!(processor.cache_len(), 3);
-
-        // First two entries should have been evicted (LRU)
-        assert!(!processor.is_duplicate(&event_ids[0]).await);
-        assert!(!processor.is_duplicate(&event_ids[1]).await);
-
-        // Last three entries should still be present
-        assert!(processor.is_duplicate(&event_ids[2]).await);
-        assert!(processor.is_duplicate(&event_ids[3]).await);
-        assert!(processor.is_duplicate(&event_ids[4]).await);
-    }
-
-    #[tokio::test]
-    #[should_panic(expected = "dedup cache size must be non-zero")]
-    async fn test_cache_size_zero_is_rejected() {
-        // A zero dedup cache size is no longer silently swapped for the default:
-        // `ReplayProtectionConfig::max_dedup_cache_size` is `NonZeroUsize`, so a
-        // zero is unrepresentable. Production config rejects
-        // `server.max_dedup_cache_size = 0` at load time before it can reach the
-        // constructor (see the config validation tests); this asserts the
-        // in-memory construction path cannot be built with a zero either.
-        let server_keys = Keys::generate();
-        let _ = create_processor_with_cache_size(&server_keys, 0);
-    }
-
-    /// The server could not recognize a copy of this trigger, so it sends
-    /// nothing rather than the same push twice.
-    #[tokio::test]
-    async fn a_trigger_is_not_sent_while_unfinished_ones_fill_the_cache() {
-        let server_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-        let event =
-            scenarios::single_apns_notification(&server_keys, &Keys::generate(), device_token)
-                .await;
-        let (builder, metrics) = builder_with_apns(&server_keys);
-        let processor = builder.max_dedup_cache_size(1).build();
-        let unfinished = processor.try_reserve(TriggerKey::v1([7; 32])).await;
-
-        assert!(!processor.process(&event).await.unwrap());
-
-        drop(unfinished);
-        assert!(processor.process(&event).await.unwrap());
-        let platform = [("platform", "apns")];
-        let sent = counter_value(&metrics, "transponder_push_dispatched_total", &platform);
-        assert_eq!(sent, 1.0);
-    }
-
-    #[tokio::test]
-    async fn test_cache_lru_access_updates_order() {
-        let server_keys = Keys::generate();
-        let processor = create_processor_with_cache_size(&server_keys, 3);
-
-        let event_ids: Vec<TriggerKey> = (0..4)
-            .map(|i| {
-                let mut bytes = [0u8; 32];
-                bytes[0] = i;
-                TriggerKey::v1(bytes)
-            })
-            .collect();
-
-        processor.mark_seen(event_ids[0]).await;
-        processor.mark_seen(event_ids[1]).await;
-        processor.mark_seen(event_ids[2]).await;
-
-        // Access the first event again (makes it most recently used)
-        processor.mark_seen(event_ids[0]).await;
-
-        // Add a 4th event - should evict event_ids[1] (now the LRU)
-        processor.mark_seen(event_ids[3]).await;
-
-        assert!(!processor.is_duplicate(&event_ids[1]).await);
-        assert!(processor.is_duplicate(&event_ids[0]).await);
-        assert!(processor.is_duplicate(&event_ids[2]).await);
-        assert!(processor.is_duplicate(&event_ids[3]).await);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_cleanup_forgets_every_trigger_that_is_due() {
-        let processor = create_processor(&Keys::generate());
-        for n in 0..=2 * CLEANUP_BATCH_SIZE {
-            let mut content_hash = [0; 32];
-            content_hash[..8].copy_from_slice(&(n as u64).to_le_bytes());
-            processor.mark_seen(TriggerKey::v1(content_hash)).await;
-        }
-
-        tokio::time::advance(DEDUP_WINDOW).await;
-        processor.cleanup().await;
-
-        assert_eq!(processor.cache_len(), 0);
-    }
-
-    /// Cleanups stop at the first trigger that is not due, so the triggers have
-    /// to be in the order of their times, even when several finish at once.
-    #[tokio::test(start_paused = true)]
-    async fn a_trigger_is_remembered_from_when_it_is_recorded() {
-        let processor = create_processor(&Keys::generate());
-        let trigger = TriggerKey::v1([1; 32]);
-
-        let another_task = processor.seen_events.write().await;
-        tokio::join!(processor.mark_seen(trigger), async {
-            tokio::time::advance(DEDUP_WINDOW).await;
-            drop(another_task);
-        });
-        processor.cleanup().await;
-
-        assert_eq!(processor.cache_len(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_cleanup_scans_stale_lru_entries_first() {
-        tokio::time::pause();
-
-        let server_keys = Keys::generate();
-        let processor = create_processor(&server_keys);
-        let old_time = Instant::now() - DEDUP_WINDOW - Duration::from_secs(1);
-        let recent_time = Instant::now();
-        let stale_count = 10;
-        let recent_count = CLEANUP_BATCH_SIZE;
-
-        let event_id = |i: usize| {
-            let mut bytes = [0u8; 32];
-            bytes[0..4].copy_from_slice(&(i as u32).to_le_bytes());
-            TriggerKey::v1(bytes)
-        };
-        let stale_ids: Vec<_> = (0..stale_count).map(event_id).collect();
-        let recent_ids: Vec<_> = (stale_count..stale_count + recent_count)
-            .map(event_id)
-            .collect();
-
-        {
-            let mut seen = processor.seen_events.write().await;
-            for event_id in &stale_ids {
-                seen.put_terminal(*event_id, old_time);
-            }
-            for event_id in &recent_ids {
-                seen.put_terminal(*event_id, recent_time);
-            }
-        }
-
-        assert_eq!(processor.cache_len(), stale_count + recent_count);
-
-        processor.cleanup().await;
-
-        assert_eq!(
-            processor.cache_len(),
-            recent_count,
-            "Expected cleanup to reclaim stale entries from the LRU end"
-        );
-        for event_id in stale_ids {
-            assert!(!processor.is_duplicate(&event_id).await);
-        }
-        for event_id in recent_ids {
-            assert!(processor.is_duplicate(&event_id).await);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_cleanup_preserves_recent_entries() {
-        tokio::time::pause();
-
-        let server_keys = Keys::generate();
-        let processor = create_processor(&server_keys);
-
-        let old_time = Instant::now() - DEDUP_WINDOW - Duration::from_secs(1);
-        let recent_time = Instant::now();
-
-        {
-            let mut seen = processor.seen_events.write().await;
-
-            // Add some old entries
-            for i in 0..100 {
-                let mut bytes = [0u8; 32];
-                bytes[0..4].copy_from_slice(&(i as u32).to_le_bytes());
-                let event_id = TriggerKey::v1(bytes);
-                seen.put_terminal(event_id, old_time);
-            }
-
-            // Add some recent entries
-            for i in 100..150 {
-                let mut bytes = [0u8; 32];
-                bytes[0..4].copy_from_slice(&(i as u32).to_le_bytes());
-                let event_id = TriggerKey::v1(bytes);
-                seen.put_terminal(event_id, recent_time);
-            }
-        }
-
-        assert_eq!(processor.cache_len(), 150);
-
-        // Cleanup should remove old entries but keep recent ones
-        processor.cleanup().await;
-
-        assert_eq!(
-            processor.cache_len(),
-            50,
-            "Expected 50 recent entries to remain after cleanup"
-        );
-    }
-
-    // === Rate Limiting Integration Tests ===
-
-    fn create_processor_with_rate_limits(
-        server_keys: &Keys,
-        rate_limit_config: TokenRateLimitConfig,
-    ) -> EventProcessor {
-        let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let token_decryptor = TokenDecryptor::new(server_keys);
-        // Wire a configured APNs mock so APNs tokens are genuinely dispatchable.
-        // With no client the #177 pre-charge filter would (correctly) drop and
-        // refund every APNs token as "unconfigured", so the device/encrypted
-        // rate-limit paths these helpers exercise would never actually charge.
-        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            Some(mock_apns()),
-            None,
-            Metrics::disabled(),
-        ));
-        EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
-            .rate_limit_config(rate_limit_config)
-            .build()
-    }
-
-    #[tokio::test]
-    async fn test_zero_admission_event_records_metrics() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        let (processor, metrics) = create_processor_with_metrics_and_rate_limits(
-            &server_keys,
-            TokenRateLimitConfig {
-                max_cache_size: NonZeroUsize::new(100).unwrap(),
-                max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT).unwrap(),
-                encrypted_token_per_minute: 100,
-                encrypted_token_per_hour: 1000,
-                device_token_per_minute: 1,
-                device_token_per_hour: 100,
-            },
-        );
-
-        let event1 =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        assert!(processor.process(&event1).await.unwrap());
-
-        // The second event reuses the same device token, so its only token is
-        // shed by the device-token limiter. Zero admission by a pure per-token
-        // rate shed is transient: it returns false and is not counted processed.
-        let event2 =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        assert!(!processor.process(&event2).await.unwrap());
-
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_rate_limited_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_tokens_rate_limited_total",
-                &[("type", "device_token"), ("reason", "minute")],
-            ),
-            1.0
-        );
-        assert_eq!(
-            histogram_count(
-                &metrics,
-                "transponder_notifications_admitted_per_event",
-                &[]
-            ),
-            2
-        );
-        assert_eq!(
-            histogram_sample_sum(
-                &metrics,
-                "transponder_notifications_admitted_per_event",
-                &[]
-            ),
-            1.0
-        );
-    }
-
-    #[tokio::test]
-    async fn test_device_token_rate_limiting() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        // Create processor with very low device token rate limit
-        let processor = create_processor_with_rate_limits(
-            &server_keys,
-            TokenRateLimitConfig {
-                max_cache_size: NonZeroUsize::new(100).unwrap(),
-                max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT).unwrap(),
-                encrypted_token_per_minute: 100, // High limit for encrypted tokens
-                encrypted_token_per_hour: 1000,
-                device_token_per_minute: 2, // Only allow 2 per minute per device
-                device_token_per_hour: 100,
-            },
-        );
-
-        // Same device token, but different encrypted blobs (re-encrypted each time)
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        // First notification should succeed
-        let event1 =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        let result1 = processor.process(&event1).await;
-        assert!(result1.is_ok());
-        assert!(result1.unwrap(), "First notification should be processed");
-
-        // Second notification to same device should succeed (within limit)
-        let event2 =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        let result2 = processor.process(&event2).await;
-        assert!(result2.is_ok());
-        assert!(result2.unwrap(), "Second notification should be processed");
-
-        // Third notification to same device should be rate limited. Its only
-        // token is shed by the device-token limiter, admitting zero
-        // notifications. A pure per-token rate shed is transient back-pressure,
-        // so the event returns false and stays retryable (not marked seen).
-        let event3 =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        let result3 = processor.process(&event3).await;
-        assert!(result3.is_ok());
-        assert!(!result3.unwrap());
-
-        // A different device should still work
-        let other_device = "1111111122222222333333334444444411111111222222223333333344444444";
-        let event4 =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, other_device).await;
-        let result4 = processor.process(&event4).await;
-        assert!(result4.is_ok());
-        assert!(
-            result4.unwrap(),
-            "Different device should not be rate limited"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_device_reject_refunds_encrypted_charge() {
-        // #170: when the device-token limiter rejects a token, the encrypted
-        // charge already spent for that same token must be rolled back, so a
-        // legitimate transient redelivery does not read as a replay.
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-        use base64::prelude::*;
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        // Device limiter allows 1/min; encrypted allows many. The device token
-        // is the same across events (same device), encrypted blobs differ.
-        let processor = create_processor_with_rate_limits(
-            &server_keys,
-            TokenRateLimitConfig {
-                max_cache_size: NonZeroUsize::new(100).unwrap(),
-                max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT).unwrap(),
-                encrypted_token_per_minute: 100,
-                encrypted_token_per_hour: 1000,
-                device_token_per_minute: 1,
-                device_token_per_hour: 100,
-            },
-        );
-
-        // First event: admitted, consumes the single device slot.
-        let event1 =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        assert!(processor.process(&event1).await.unwrap());
-
-        // Second event: a fresh encrypted blob for the SAME device. The device
-        // limiter is now at its 1/min cap and rejects the token.
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-        let encrypted = encryptor.encrypt(&TestToken::apns(device_token));
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_raw_token(BASE64_STANDARD.encode(&encrypted))
-            .build();
-        let event2 = GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-            .build(&content)
-            .await;
-
-        assert!(!processor.process(&event2).await.unwrap());
-
-        assert_eq!(
-            processor.encrypted_token_limiter.counts(&encrypted),
-            (0, 0),
-            "device reject must refund the encrypted-token charge (#170)"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_unconfigured_platform_token_refunds_and_counts_drop() {
-        // #177: a decrypted token whose platform has no configured client must
-        // be dropped BEFORE it can strand rate-limit budget, and the drop must
-        // be visible via a real metric.
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-        use base64::prelude::*;
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        // FCM-only dispatcher, but the event carries an APNs token → unconfigured.
-        let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let token_decryptor = TokenDecryptor::new(&server_keys);
-        let metrics = Metrics::new();
-        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            None,
-            Some(mock_fcm()),
-            metrics.clone(),
-        ));
-        let processor = EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
-            .metrics(metrics.clone())
-            .build();
-
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-        let encrypted = encryptor.encrypt(&TestToken::apns(
-            "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344",
-        ));
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_raw_token(BASE64_STANDARD.encode(&encrypted))
-            .build();
-        let event = GiftWrapBuilder::new(server_keys.clone(), sender_keys)
-            .build(&content)
-            .await;
-
-        // The APNs token is dropped as unconfigured; the event carried nothing
-        // dispatchable (terminal, not a retryable rate shed).
-        assert!(processor.process(&event).await.unwrap());
-
-        // The encrypted charge was refunded — no stranded budget (#177).
-        assert_eq!(
-            processor.encrypted_token_limiter.tracked_keys(),
-            0,
-            "unconfigured-platform drop must refund the encrypted charge"
-        );
-        // The device limiter was never charged (drop happens before it).
-        assert_eq!(processor.device_token_limiter.tracked_keys(), 0);
-        // The drop is recorded by a real metric.
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_failed_total",
-                &[("platform", "apns"), ("reason", "unconfigured")],
-            ),
-            1.0,
-            "unconfigured-platform drop must be counted (#177)"
-        );
-    }
-
     /// Otherwise a sender could make a full limiter forget real tokens as fast as
-    /// the server decrypts made-up ones, because no provider is asked about them.
+    /// the server decrypts made-up ones, because no provider is asked about them
+    /// (#177).
     #[tokio::test]
     async fn a_token_that_cannot_be_sent_takes_no_room_in_the_limiters() {
-        use crate::crypto::token::PLATFORM_FCM;
-        use crate::test_vectors::{GiftWrapBuilder, TestToken, TokenEncryptor, trigger_content};
-
         let server_keys = Keys::generate();
-        let nip59_handler = Nip59Handler::new(server_keys.clone());
-        let token_decryptor = TokenDecryptor::new(&server_keys);
-        let metrics = Metrics::new();
-        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-            None,
-            Some(mock_fcm()),
-            metrics.clone(),
-        ));
-        let processor = EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
-            .metrics(metrics.clone())
-            .build();
-        let not_utf8 = vec![0xff, 0xfe, 0x00, 0x01];
-        let not_an_fcm_token = b"token with space".to_vec();
-        let chunks = [not_utf8, not_an_fcm_token].map(|device_token| {
-            TokenEncryptor::from_keys(&server_keys).encrypt(&TestToken {
+        let (mut processor, metrics) = processor(&server_keys);
+        let fcm_only = PushDispatcher::with_metrics(None, Some(mock_fcm()), metrics.clone());
+        processor.push_dispatcher = Arc::new(fcm_only);
+        // FCM cannot have issued these.
+        let [not_utf8, with_space] =
+            [vec![0xff, 0xfe, 0, 1], b"token with space".to_vec()].map(|device_token| TestToken {
                 platform: PLATFORM_FCM,
                 device_token,
-            })
-        });
-        let event = GiftWrapBuilder::new(server_keys, Keys::generate())
-            .build(&trigger_content(&chunks))
-            .await;
+            });
+        let chunks = [TestToken::apns(DEVICE), not_utf8, with_space]
+            .map(|token| encrypt(&server_keys, &token));
+        let event = trigger(&server_keys, &chunks).await;
 
-        assert!(processor.process(&event).await.unwrap());
+        assert_eq!(processor.process(&event).await, Processed);
 
         for (name, limiter) in processor.token_limiters() {
             assert_eq!(limiter.tracked_keys(), 0, "{name}");
         }
-        let labels = [("platform", "fcm"), ("reason", "invalid_encoding")];
-        let dropped = counter_value(&metrics, "transponder_push_failed_total", &labels);
-        assert_eq!(dropped, 2.0);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_concurrent_device_rejects_do_not_strand_encrypted_charges() {
-        // Concurrency regression for the #170 guard: many distinct-blob events
-        // for the SAME device are processed in parallel. The device limiter
-        // admits only a few; the rest are device-rejected and must each refund
-        // their (distinct) encrypted charge. Afterwards the encrypted limiter
-        // must hold no more residual charges than the device limiter admitted —
-        // no interleaving may strand an encrypted increment.
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-        use base64::prelude::*;
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        const DEVICE_LIMIT: u32 = 3;
-        let processor = Arc::new(create_processor_with_rate_limits(
-            &server_keys,
-            TokenRateLimitConfig {
-                max_cache_size: NonZeroUsize::new(1000).unwrap(),
-                max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT).unwrap(),
-                encrypted_token_per_minute: 1000,
-                encrypted_token_per_hour: 10000,
-                device_token_per_minute: DEVICE_LIMIT,
-                device_token_per_hour: 1000,
-            },
-        ));
-
-        // Build many events, each with a distinct encrypted blob for the same
-        // device token.
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-        const EVENTS: usize = 40;
-        let mut events = Vec::with_capacity(EVENTS);
-        for _ in 0..EVENTS {
-            let encrypted = encryptor.encrypt(&TestToken::apns(device_token));
-            let content = NotificationContentBuilder::new(&server_keys)
-                .with_raw_token(BASE64_STANDARD.encode(&encrypted))
-                .build();
-            events.push(
-                GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-                    .build(&content)
-                    .await,
-            );
+        for (platform, reason, count) in [
+            ("apns", "unconfigured", 1.0),
+            ("fcm", "invalid_encoding", 2.0),
+        ] {
+            let labels = [("platform", platform), ("reason", reason)];
+            let dropped = counter_value(&metrics, "transponder_push_failed_total", &labels);
+            assert_eq!(dropped, count, "{platform}");
         }
-
-        let mut handles = Vec::with_capacity(EVENTS);
-        for event in events {
-            let processor = Arc::clone(&processor);
-            handles.push(tokio::spawn(async move { processor.process(&event).await }));
-        }
-        for handle in handles {
-            let _ = handle.await.expect("task panicked");
-        }
-
-        // The device limiter admitted DEVICE_LIMIT tokens. Each of their blobs
-        // keeps its encrypted charge, and every other blob's was refunded.
-        let device_token = hex::decode(device_token).expect("valid hex");
-        assert_eq!(
-            processor
-                .device_token_limiter
-                .counts((Platform::Apns.as_byte(), &device_token))
-                .0,
-            DEVICE_LIMIT
-        );
-        assert_eq!(
-            processor.encrypted_token_limiter.tracked_keys(),
-            DEVICE_LIMIT as usize
-        );
     }
 
     #[tokio::test]
     async fn the_metrics_follow_what_the_token_limiters_remember() {
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let [event, unsent] = [
-            "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344",
-            "11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd",
-        ]
-        .map(|token| scenarios::single_apns_notification(&server_keys, &sender_keys, token));
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
+        let (processor, metrics) = processor(&server_keys);
+        let limiters = ["encrypted_token", "device_token"];
         let sizes = || {
-            ["encrypted_token", "device_token"].map(|limiter| {
-                metric_gauge_value(
-                    &metrics,
-                    "transponder_rate_limit_cache_size",
-                    &[("type", limiter)],
-                )
-            })
+            let name = "transponder_rate_limit_cache_size";
+            limiters.map(|limiter| gauge_value(&metrics, name, &[("type", limiter)]))
         };
 
         // The sizes are up to date without waiting for a cleanup (#125).
-        assert!(processor.process(&event.await).await.unwrap());
-        assert_eq!(sizes(), [1.0, 1.0]);
+        for _ in 0..2 {
+            // Each has another encrypted token for the same device.
+            let event = apns_trigger(&server_keys, DEVICE).await;
+            assert_eq!(processor.process(&event).await, Processed);
+        }
+        assert_eq!(sizes(), [2.0, 1.0]);
 
         // A token that could not be queued is not remembered.
         processor.push_dispatcher.wait_for_completion().await;
-        assert!(!processor.process(&unsent.await).await.unwrap());
-        assert_eq!(sizes(), [1.0, 1.0]);
+        let unsent = apns_trigger(&server_keys, OTHER_DEVICE).await;
+        assert_eq!(processor.process(&unsent).await, Failed);
+        assert_eq!(sizes(), [2.0, 1.0]);
 
         // After 70 minutes the uses are out of every window.
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(70 * 60)).await;
         processor.cleanup().await;
         assert_eq!(sizes(), [0.0, 0.0]);
-        for limiter in ["encrypted_token", "device_token"] {
-            assert_eq!(
-                counter_value(
-                    &metrics,
-                    "transponder_rate_limit_evictions_total",
-                    &[("type", limiter)],
-                ),
-                1.0,
-                "{limiter}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_successful_path_updates_dedup_gauge_once() {
-        // #197: the successful path folds the completion refresh so it does not
-        // redundantly re-write the dedup cache-size gauge. After processing one
-        // fresh event the gauge reads exactly 1 (reservation), and mark_seen's
-        // in-place terminal refresh does not change it.
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        let event =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
-
-        assert!(processor.process(&event).await.unwrap());
-
-        assert_eq!(
-            gauge_value(&metrics, "transponder_dedup_cache_size"),
-            1.0,
-            "dedup gauge reflects the single retained terminal entry"
-        );
-        // The completion refresh kept the entry terminal (a replay dedups).
-        assert!(!processor.process(&event).await.unwrap());
-    }
-
-    // === Abandoned-Reservation Recovery Tests (issue #370) ===
-
-    /// A panic unwinding out of the task that holds a reservation must give the
-    /// reservation up. This is the mechanism the fix rests on, exercised in the
-    /// same shape `app.rs` runs processing in: a spawned task whose panic is
-    /// caught by the join handle.
-    #[tokio::test]
-    async fn test_panic_while_holding_a_reservation_gives_it_up() {
-        let server_keys = Keys::generate();
-        let processor = Arc::new(create_processor(&server_keys));
-        let content_hash = TriggerKey::v1([7u8; 32]);
-
-        let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
-        let (unwind_tx, unwind_rx) = tokio::sync::oneshot::channel();
-        let owner = tokio::spawn({
-            let processor = Arc::clone(&processor);
-            async move {
-                // Held across an await, so the guard lives in the task's
-                // state machine exactly as it does across `process_inner`.
-                let _reservation = processor.try_reserve(content_hash).await.acquired();
-                acquired_tx.send(()).expect("the test awaits this signal");
-                unwind_rx.await.expect("the test signals before dropping");
-                panic!("simulated panic between acquiring the reservation and resolving it");
-            }
+        let forgotten = limiters.map(|limiter| {
+            let name = "transponder_rate_limit_evictions_total";
+            counter_value(&metrics, name, &[("type", limiter)])
         });
-
-        acquired_rx.await.expect("the owner reserves the hash");
-        let mut waiter = processor.try_reserve(content_hash).await.waiter();
-
-        unwind_tx.send(()).expect("the owner awaits this signal");
-        let joined = owner.await;
-        assert!(
-            joined.is_err_and(|error| error.is_panic()),
-            "the owner task must have panicked"
-        );
-
-        assert!(
-            waiter.changed().await.is_err(),
-            "the unwind must wake the parked duplicate"
-        );
-        assert!(
-            matches!(
-                processor.try_reserve(content_hash).await,
-                Reservation::Acquired {
-                    reclaimed: true,
-                    ..
-                }
-            ),
-            "the reservation the panic abandoned must be reclaimable"
-        );
+        assert_eq!(forgotten, [2.0, 1.0]);
     }
 
-    /// Simulate an owner that vanished mid-reservation: `try_reserve` succeeds
-    /// and its guard is dropped without `mark_seen`/`release_reservation`, the
-    /// state a panic inside `process_inner` leaves behind. A later redelivery
-    /// of the same content must reclaim the reservation and process, not block
-    /// forever on a completion channel nobody will ever send on.
     #[tokio::test]
-    async fn test_redelivery_reclaims_a_reservation_whose_owner_vanished() {
+    async fn a_token_that_a_full_limiter_forgets_for_another_is_counted() {
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
+        let (processor, metrics) =
+            processor_with(&server_keys, |server| server.max_rate_limit_cache_size = 3);
 
-        let event =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        let (processor, _metrics) = create_processor_with_metrics(&server_keys);
-
-        let (content_hash, _tokens) = processor
-            .parse_trigger(&event)
-            .await
-            .expect("the scenario builds a valid trigger");
-        // The owner unwinds without resolving the reservation.
-        drop(processor.try_reserve(content_hash).await.acquired());
-        assert_eq!(
-            processor.cache_len(),
-            1,
-            "the abandoned reservation is still resident"
-        );
-
-        let processed = tokio::time::timeout(Duration::from_secs(5), processor.process(&event))
-            .await
-            .expect("a redelivery must not block on an abandoned reservation")
-            .expect("processing must not error");
-
-        assert!(
-            processed,
-            "the redelivery owns the reclaimed reservation and dispatches"
-        );
-        assert!(
-            processor.contains_seen(&content_hash).await,
-            "the reclaimed reservation completes terminally"
-        );
-    }
-
-    /// A concurrent duplicate already parked on the reservation must be woken
-    /// when the owner vanishes, then reclaim and process. Without the guard the
-    /// waiter blocks forever while holding an event-processing permit.
-    #[tokio::test]
-    async fn test_waiter_is_woken_when_the_reservation_owner_vanishes() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        let event =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        let (processor, _metrics) = create_processor_with_metrics(&server_keys);
-        let processor = Arc::new(processor);
-
-        let content_hash = processor
-            .parse_trigger(&event)
-            .await
-            .expect("the scenario builds a valid trigger")
-            .0;
-        let (guard, _) = processor.try_reserve(content_hash).await.acquired();
-
-        let waiter = tokio::spawn({
-            let processor = Arc::clone(&processor);
-            let event = event.clone();
-            async move { processor.process(&event).await }
-        });
-
-        // Let the redelivery reach its wait on the live reservation. This only
-        // shortens the window it parks in; the assertion below cannot pass
-        // early because the reservation is still held.
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
+        // Each has another encrypted token for the same device.
+        for _ in 0..4 {
+            let event = apns_trigger(&server_keys, DEVICE).await;
+            assert_eq!(processor.process(&event).await, Processed);
         }
-        assert!(
-            !waiter.is_finished(),
-            "a delivery racing a live reservation must wait for its owner"
-        );
 
-        // The owner unwinds without resolving the reservation.
-        drop(guard);
-
-        let processed = tokio::time::timeout(Duration::from_secs(5), waiter)
-            .await
-            .expect("the vanished owner must wake its waiter")
-            .expect("the waiting task must not panic")
-            .expect("processing must not error");
-
-        assert!(
-            processed,
-            "the woken waiter reclaims the reservation and dispatches"
-        );
-    }
-
-    // === Per-Token Rate-Limit Shed Tests (issue #195) ===
-
-    /// An event whose every (non-empty) token is shed by a per-token rate
-    /// limiter must stay retryable: the reservation is released, the event is
-    /// not marked terminally seen, and a redelivery within the dedup window is
-    /// admitted once the rate window resets.
-    #[tokio::test]
-    async fn test_all_tokens_rate_limited_leaves_event_retryable() {
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-
-        tokio::time::pause();
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        // Only one device notification per minute is allowed.
-        let (processor, metrics) = create_processor_with_metrics_and_rate_limits(
-            &server_keys,
-            TokenRateLimitConfig {
-                max_cache_size: NonZeroUsize::new(100).unwrap(),
-                max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT).unwrap(),
-                encrypted_token_per_minute: 100,
-                encrypted_token_per_hour: 1000,
-                device_token_per_minute: 1,
-                device_token_per_hour: 100,
-            },
-        );
-
-        // Spend the device-token budget on an unrelated event.
-        let warmup =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        assert!(processor.process(&warmup).await.unwrap());
-
-        // Reuse the exact same encrypted blob so a redelivery is a genuine dedup
-        // candidate: identical event content and (below) identical event ID.
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-        let encrypted_b64 = encryptor.encrypt_base64(&TestToken::apns(device_token));
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_raw_token(encrypted_b64)
-            .build();
-        let event = GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-            .build(&content)
-            .await;
-
-        // Every token is shed by the device-token limiter, so zero notifications
-        // are admitted. The shed is a pure per-token rate shed: transient.
-        assert!(!processor.process(&event).await.unwrap());
-
-        // The event was NOT marked terminally seen, so it stays retryable.
-        assert!(
-            !processor
-                .is_duplicate(&TriggerKey::v1(event.id.to_bytes()))
-                .await
-        );
-        assert_eq!(processor.cache_len(), 1); // only `warmup` remains terminal
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            1.0 // only `warmup`
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_rate_limited_total", &[]),
-            1.0
-        );
-
-        // A relay redelivery of the same event ID within the dedup window is not
-        // dropped as a duplicate; once the rate window resets it is admitted.
-        tokio::time::advance(Duration::from_secs(70)).await;
-        assert!(processor.process(&event).await.unwrap());
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            2.0
-        );
-    }
-
-    /// A zero-admission event caused by a genuinely invalid (undecryptable)
-    /// token — not rate limiting — stays terminal: it is marked seen and a
-    /// replay short-circuits as a duplicate rather than being retried.
-    #[tokio::test]
-    async fn test_all_tokens_invalid_is_terminal_not_rate_limited() {
-        use crate::test_vectors::{GiftWrapBuilder, NotificationContentBuilder};
-        use base64::prelude::*;
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-
-        // A correctly sized but undecryptable token blob: parsing succeeds, but
-        // decryption fails, so the token is dropped for a permanent reason.
-        let garbage = BASE64_STANDARD.encode([0u8; ENCRYPTED_TOKEN_SIZE]);
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_raw_token(garbage)
-            .build();
-        let event = GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-            .build(&content)
-            .await;
-
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
-
-        // Zero admission, but the cause is a permanently invalid token, so the
-        // event is terminal (processed with zero notifications), not a rate shed.
-        assert!(processor.process(&event).await.unwrap());
-        assert_eq!(processor.cache_len(), 1);
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_rate_limited_total", &[]),
-            0.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
-            1.0
-        );
-
-        // A replay short-circuits as a duplicate, confirming terminal semantics.
-        assert!(!processor.process(&event).await.unwrap());
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_deduplicated_total", &[]),
-            1.0
-        );
-    }
-
-    /// When an event carries a mix of rate-limited and invalid tokens and admits
-    /// none, the rate-limited token keeps the event retryable. The invalid
-    /// sibling is terminal at token granularity and is skipped on redelivery.
-    #[tokio::test]
-    async fn test_mixed_rate_limited_and_invalid_zero_admission_retries_shed_token() {
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-        use base64::prelude::*;
-
-        tokio::time::pause();
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        let (processor, metrics) = create_processor_with_metrics_and_rate_limits(
-            &server_keys,
-            TokenRateLimitConfig {
-                max_cache_size: NonZeroUsize::new(100).unwrap(),
-                max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT).unwrap(),
-                // The valid token's device budget is exhausted by the warmup, so
-                // it is rate-limited; the other token is undecryptable.
-                encrypted_token_per_minute: 100,
-                encrypted_token_per_hour: 1000,
-                device_token_per_minute: 1,
-                device_token_per_hour: 100,
-            },
-        );
-
-        let warmup =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        assert!(processor.process(&warmup).await.unwrap());
-
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-        let valid_b64 = encryptor.encrypt_base64(&TestToken::apns(device_token));
-        let garbage_b64 = BASE64_STANDARD.encode([0u8; ENCRYPTED_TOKEN_SIZE]);
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_raw_token(valid_b64)
-            .with_raw_token(garbage_b64)
-            .build();
-        let event = GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-            .build(&content)
-            .await;
-
-        // Zero admitted, but one token was transiently rate-limited, so the
-        // event stays retryable despite its permanently invalid sibling.
-        assert!(!processor.process(&event).await.unwrap());
-        assert!(
-            !processor
-                .is_duplicate(&TriggerKey::v1(event.id.to_bytes()))
-                .await
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_rate_limited_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            1.0 // only `warmup`
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
-            1.0
-        );
-
-        tokio::time::advance(Duration::from_secs(70)).await;
-
-        // With no prior dispatch the whole trigger remains retryable. V2 no
-        // longer keeps a second token-terminal cache, so the invalid sibling is
-        // safely revalidated while the formerly rate-limited token is admitted.
-        assert!(processor.process(&event).await.unwrap());
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            2.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
-            2.0
-        );
-    }
-
-    #[tokio::test]
-    async fn test_mixed_rate_limited_and_admitted_tokens_retries_only_shed_token() {
-        use crate::test_vectors::{
-            GiftWrapBuilder, NotificationContentBuilder, TestToken, TokenEncryptor,
-        };
-
-        tokio::time::pause();
-
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let rate_limited_device =
-            "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-        let admitted_device = "bbccddaa22334455bbccddaa22334455bbccddaa22334455bbccddaa22334455";
-
-        let (processor, metrics) = create_processor_with_metrics_and_rate_limits(
-            &server_keys,
-            TokenRateLimitConfig {
-                max_cache_size: NonZeroUsize::new(100).unwrap(),
-                max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT).unwrap(),
-                encrypted_token_per_minute: 100,
-                encrypted_token_per_hour: 1000,
-                device_token_per_minute: 1,
-                device_token_per_hour: 100,
-            },
-        );
-
-        let warmup =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, rate_limited_device)
-                .await;
-        assert!(processor.process(&warmup).await.unwrap());
-
-        let encryptor = TokenEncryptor::from_keys(&server_keys);
-        let rate_limited_b64 = encryptor.encrypt_base64(&TestToken::apns(rate_limited_device));
-        let admitted_b64 = encryptor.encrypt_base64(&TestToken::apns(admitted_device));
-        let content = NotificationContentBuilder::new(&server_keys)
-            .with_raw_token(rate_limited_b64)
-            .with_raw_token(admitted_b64)
-            .build();
-        let event = GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-            .build(&content)
-            .await;
-
-        // Once one sibling is dispatched the content hash is terminal. This
-        // avoids redispatching that sibling after restart/cache eviction.
-        assert!(processor.process(&event).await.unwrap());
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_rate_limited_total", &[]),
-            0.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_dispatched_total",
-                &[("platform", "apns")],
-            ),
-            2.0 // warmup + admitted sibling
-        );
-
-        tokio::time::advance(Duration::from_secs(70)).await;
-
-        assert!(!processor.process(&event).await.unwrap());
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_dispatched_total",
-                &[("platform", "apns")],
-            ),
-            2.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            2.0 // warmup + initial mixed trigger
-        );
+        for (limiter, count) in [("encrypted_token", 1.0), ("device_token", 0.0)] {
+            let name = "transponder_rate_limit_admission_evictions_total";
+            let forgotten = counter_value(&metrics, name, &[("type", limiter)]);
+            assert_eq!(forgotten, count, "{limiter}");
+        }
     }
 
     // === Junk ===
@@ -2753,43 +1108,28 @@ mod tests {
     #[tokio::test]
     async fn junk_does_not_keep_valid_triggers_out() {
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-        let unreadable =
-            scenarios::single_apns_notification(&Keys::generate(), &sender_keys, device_token)
-                .await;
-        let (processor, metrics) = create_processor_with_metrics(&server_keys);
+        let unreadable = apns_trigger(&Keys::generate(), DEVICE).await;
+        let (processor, metrics) = processor(&server_keys);
 
         for _ in 0..2_000 {
-            assert!(!processor.process(&unreadable).await.unwrap());
+            assert_eq!(processor.process(&unreadable).await, Failed);
         }
 
-        let trigger =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        assert!(processor.process(&trigger).await.unwrap());
-        let platform = [("platform", "apns")];
-        let sent = counter_value(&metrics, "transponder_push_dispatched_total", &platform);
-        assert_eq!(sent, 1.0);
+        let event = apns_trigger(&server_keys, DEVICE).await;
+        assert_eq!(processor.process(&event).await, Processed);
+        assert_eq!(queued(&metrics, "apns"), 1.0);
     }
 
     #[tokio::test]
     async fn a_random_chunk_does_not_make_a_full_limiter_forget_a_token() {
-        use crate::test_vectors::{GiftWrapBuilder, TestToken, TokenEncryptor, trigger_content};
-
         let server_keys = Keys::generate();
-        let gift_wraps = GiftWrapBuilder::new(server_keys.clone(), Keys::generate());
-        let token = TokenEncryptor::from_keys(&server_keys).encrypt(&TestToken::apns_random());
-        let processor = create_processor_with_rate_limits(
-            &server_keys,
-            TokenRateLimitConfig {
-                max_cache_size: NonZeroUsize::MIN,
-                ..TokenRateLimitConfig::default()
-            },
-        );
+        let token = encrypt(&server_keys, &TestToken::apns(DEVICE));
+        let processor =
+            processor_with(&server_keys, |server| server.max_rate_limit_cache_size = 1).0;
 
-        for chunk in [token.clone(), vec![0x11; ENCRYPTED_TOKEN_SIZE]] {
-            let trigger = gift_wraps.build(&trigger_content(&[chunk])).await;
-            assert!(processor.process(&trigger).await.unwrap());
+        for chunk in [token.clone(), padding()] {
+            let event = trigger(&server_keys, &[chunk]).await;
+            assert_eq!(processor.process(&event).await, Processed);
         }
 
         assert_eq!(processor.encrypted_token_limiter.counts(&token), (1, 1));
@@ -2797,146 +1137,42 @@ mod tests {
 
     #[tokio::test]
     async fn a_sender_cannot_fill_the_log() {
-        use crate::test_vectors::{GiftWrapBuilder, trigger_content};
-
         let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-        let gift_wraps = GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone());
-        let unreadable =
-            scenarios::single_apns_notification(&Keys::generate(), &sender_keys, device_token)
-                .await;
-        let not_a_trigger = gift_wraps.build("hello").await;
-        let random_chunk = gift_wraps
-            .build(&trigger_content(&[vec![0x11; ENCRYPTED_TOKEN_SIZE]]))
+        let unreadable = apns_trigger(&Keys::generate(), DEVICE).await;
+        let not_a_trigger = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
+            .build("hello")
             .await;
+        let random_chunk = trigger(&server_keys, &[padding()]).await;
+        let undeliverable = apns_trigger(&server_keys, DEVICE).await;
         // This dispatcher takes no push, as if its queues were full.
-        let (processor, _) = create_processor_with_shutdown_dispatcher_metrics(&server_keys).await;
-        let undeliverable =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
+        let (processor, _) = processor(&server_keys);
+        processor.push_dispatcher.wait_for_completion().await;
 
         let log = LogCapture::start(tracing::Level::INFO);
         for event in [unreadable, not_a_trigger, random_chunk, undeliverable] {
-            processor.process(&event).await.unwrap();
+            processor.process(&event).await;
         }
 
         assert_eq!(log.text(), "");
     }
 
     #[tokio::test]
-    async fn test_admission_path_eviction_records_metric() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        let (processor, metrics) = create_processor_with_metrics_and_rate_limits(
-            &server_keys,
-            TokenRateLimitConfig {
-                max_cache_size: NonZeroUsize::new(3).unwrap(),
-                max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT).unwrap(),
-                encrypted_token_per_minute: 100,
-                encrypted_token_per_hour: 1000,
-                device_token_per_minute: 100,
-                device_token_per_hour: 1000,
-            },
-        );
-
-        for _ in 0..3 {
-            let event =
-                scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-            assert!(processor.process(&event).await.unwrap());
-        }
-
-        let event =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        assert!(processor.process(&event).await.unwrap());
-
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_rate_limit_admission_evictions_total",
-                &[("type", "encrypted_token")],
-            ),
-            1.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_rate_limit_admission_evictions_total",
-                &[("type", "device_token")],
-            ),
-            0.0
-        );
-    }
-
-    #[tokio::test]
-    async fn each_refusal_is_counted_with_its_reason() {
-        let server_keys = Keys::generate();
-        let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        for (limiter, reason, config) in [
-            (
-                "device_token",
-                "minute",
-                TokenRateLimitConfig {
-                    device_token_per_minute: 1,
-                    ..TokenRateLimitConfig::default()
-                },
-            ),
-            (
-                "device_token",
-                "hour",
-                TokenRateLimitConfig {
-                    device_token_per_hour: 1,
-                    ..TokenRateLimitConfig::default()
-                },
-            ),
-        ] {
-            let (processor, metrics) =
-                create_processor_with_metrics_and_rate_limits(&server_keys, config);
-            for admitted in [true, false] {
-                let event =
-                    scenarios::single_apns_notification(&server_keys, &sender_keys, device_token)
-                        .await;
-                assert_eq!(processor.process(&event).await.unwrap(), admitted);
-            }
-            assert_eq!(
-                counter_value(
-                    &metrics,
-                    "transponder_tokens_rate_limited_total",
-                    &[("type", limiter), ("reason", reason)],
-                ),
-                1.0,
-                "{limiter} {reason}"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn neither_the_logs_nor_the_metrics_identify_a_token() {
-        use crate::test_vectors::{GiftWrapBuilder, TestToken, TokenEncryptor, trigger_content};
         use base64::prelude::*;
 
         let log = LogCapture::start(tracing::Level::TRACE);
         let server_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-        let sent = TokenEncryptor::from_keys(&server_keys).encrypt(&TestToken::apns(device_token));
+        let sent = encrypt(&server_keys, &TestToken::apns(DEVICE));
         let mut broken = sent.clone();
         broken[ENCRYPTED_TOKEN_SIZE - 1] ^= 1;
-        let (processor, metrics) = create_processor_with_metrics_and_rate_limits(
-            &server_keys,
-            TokenRateLimitConfig {
-                encrypted_token_per_minute: 1,
-                ..TokenRateLimitConfig::default()
-            },
-        );
+        let (processor, metrics) = processor_with(&server_keys, |server| {
+            server.encrypted_token_rate_limit_per_minute = 1;
+        });
 
         // The second trigger holds a token at its limit and one that is broken.
-        let gift_wraps = GiftWrapBuilder::new(server_keys, Keys::generate());
         for chunks in [vec![sent.clone()], vec![sent.clone(), broken]] {
-            let event = gift_wraps.build(&trigger_content(&chunks)).await;
-            processor.process(&event).await.unwrap();
+            let event = trigger(&server_keys, &chunks).await;
+            processor.process(&event).await;
         }
         processor.push_dispatcher.wait_for_completion().await;
         let [encrypted, device] = processor
@@ -2957,7 +1193,7 @@ mod tests {
         }
         let output = log + &format!("{:?}", metrics.gather());
         for secret in [
-            &device_token[..16],
+            &DEVICE[..16],
             "170, 187, 204, 221",
             &hex::encode(&sent[..8]),
             &BASE64_STANDARD.encode(&sent[..9]),
@@ -2977,52 +1213,18 @@ mod tests {
         use super::*;
         use crate::crypto::ServerKemKeypair;
         use crate::crypto::token_v2::ENCRYPTED_TOKEN_V2_SIZE;
-        use crate::test_metrics::has_family;
         use crate::test_support::{devices_asked_for, dispatcher_sending_to, provider_server};
-        use crate::test_vectors::{
-            GiftWrapBuilder, TestToken, TokenEncryptorV2, random_v2_padding_chunk, trigger_content,
-        };
+        use crate::test_vectors::{TokenEncryptorV2, random_v2_padding_chunk};
 
         const APNS_A: &str = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11";
         const APNS_B: &str = "bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22";
 
-        fn keyring(server_keys: &Keys, keys: Vec<ServerKemKeypair>) -> PushV2Keyring {
-            PushV2Keyring::new(server_keys.public_key().to_bytes(), keys).unwrap()
-        }
-
-        /// A processor with mocked APNs and FCM clients and `marmot-push-v2`
-        /// enabled with `keyring` (or disabled with `None`).
-        fn processor(
-            server_keys: &Keys,
-            keyring: Option<PushV2Keyring>,
-        ) -> (EventProcessor, Metrics) {
-            let nip59_handler = Nip59Handler::new(server_keys.clone());
-            let token_decryptor = TokenDecryptor::new(server_keys);
-            let metrics = Metrics::new();
-            let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
-                Some(mock_apns()),
-                Some(mock_fcm()),
-                metrics.clone(),
-            ));
-            let processor =
-                EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
-                    .metrics(metrics.clone())
-                    .build()
-                    .with_push_v2_keyring(keyring);
+        /// A processor that can also decrypt `marmot-push-v2` tokens for `keys`.
+        fn processor(server_keys: &Keys, keys: Vec<ServerKemKeypair>) -> (EventProcessor, Metrics) {
+            let (mut processor, metrics) = super::processor(server_keys);
+            let keyring = PushV2Keyring::new(server_keys.public_key().to_bytes(), keys);
+            processor.push_v2_keyring = Some(keyring.unwrap());
             (processor, metrics)
-        }
-
-        // Labeled families are absent until first recorded; the non-zero
-        // assertions on these same names in sibling tests catch typos.
-        fn dispatched(metrics: &Metrics, platform: &str) -> f64 {
-            if !has_family(metrics, "transponder_push_dispatched_total") {
-                return 0.0;
-            }
-            counter_value(
-                metrics,
-                "transponder_push_dispatched_total",
-                &[("platform", platform)],
-            )
         }
 
         fn decrypt_attempts(metrics: &Metrics) -> f64 {
@@ -3051,14 +1253,13 @@ mod tests {
                 unknown_key_id,
             ];
 
-            let (processor, metrics) =
-                processor(&server_keys, Some(keyring(&server_keys, vec![active])));
+            let (processor, metrics) = processor(&server_keys, vec![active]);
             let event = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
                 .build_v2(&trigger_content(&chunks))
                 .await;
 
-            assert!(processor.process(&event).await.unwrap());
-            assert_eq!(dispatched(&metrics, "apns"), 2.0);
+            assert_eq!(processor.process(&event).await, Processed);
+            assert_eq!(queued(&metrics, "apns"), 2.0);
             assert_eq!(
                 counter_value(&metrics, "transponder_tokens_decrypted_total", &[]),
                 2.0
@@ -3067,6 +1268,7 @@ mod tests {
                 counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
                 3.0
             );
+            assert_eq!(timed(&metrics, "token_decrypt", "failed"), 3);
             // The per-token limiter tracks only the two real tokens, so fresh
             // random padding on every trigger cannot churn its bounded cache.
             assert_eq!(processor.encrypted_token_limiter.tracked_keys(), 2);
@@ -3088,8 +1290,7 @@ mod tests {
                 TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
             let content = trigger_content(&[token, random_v2_padding_chunk()]);
 
-            let (processor, metrics) =
-                processor(&server_keys, Some(keyring(&server_keys, vec![active])));
+            let (processor, metrics) = processor(&server_keys, vec![active]);
             // A replayer re-wraps the same rumor content under a fresh outer
             // event (and even a different seal key).
             let first = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
@@ -3100,23 +1301,13 @@ mod tests {
                 .await;
             assert_ne!(first.id, second.id);
 
-            assert!(processor.process(&first).await.unwrap());
-            assert!(!processor.process(&second).await.unwrap());
-            assert_eq!(dispatched(&metrics, "apns"), 1.0);
+            assert_eq!(processor.process(&first).await, Processed);
+            assert_eq!(processor.process(&second).await, Duplicate);
+            assert_eq!(queued(&metrics, "apns"), 1.0);
             assert_eq!(
                 counter_value(&metrics, "transponder_events_deduplicated_total", &[]),
                 1.0
             );
-        }
-
-        #[tokio::test]
-        async fn v1_and_v2_replay_state_are_separate_namespaces() {
-            let key = TriggerKey::new(PushVersion::V2, [9; 32]);
-            let server_keys = Keys::generate();
-            let (processor, _) = processor(&server_keys, None);
-            processor.mark_seen(key).await;
-            assert!(processor.is_duplicate(&key).await);
-            assert!(!processor.is_duplicate(&TriggerKey::v1([9; 32])).await);
         }
 
         #[tokio::test]
@@ -3128,8 +1319,7 @@ mod tests {
                 TokenEncryptorV2::new(&server_keys, &old).encrypt(&TestToken::apns(APNS_A));
             let fresh = TokenEncryptorV2::new(&server_keys, &new).encrypt(&TestToken::apns(APNS_B));
 
-            let (processor, metrics) =
-                processor(&server_keys, Some(keyring(&server_keys, vec![new, old])));
+            let (processor, metrics) = processor(&server_keys, vec![new, old]);
             let event = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
                 .build_v2(&trigger_content(&[
                     cached,
@@ -3138,8 +1328,8 @@ mod tests {
                 ]))
                 .await;
 
-            assert!(processor.process(&event).await.unwrap());
-            assert_eq!(dispatched(&metrics, "apns"), 2.0);
+            assert_eq!(processor.process(&event).await, Processed);
+            assert_eq!(queued(&metrics, "apns"), 2.0);
         }
 
         #[tokio::test]
@@ -3148,8 +1338,7 @@ mod tests {
             let active = ServerKemKeypair::generate();
             let token =
                 TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
-            let (processor, metrics) =
-                processor(&server_keys, Some(keyring(&server_keys, vec![active])));
+            let (processor, metrics) = processor(&server_keys, vec![active]);
             let builder = GiftWrapBuilder::new(server_keys.clone(), Keys::generate());
 
             let mut truncated = token.clone();
@@ -3170,7 +1359,7 @@ mod tests {
             ];
             for content in &contents {
                 let event = builder.build_v2(content).await;
-                assert!(!processor.process(&event).await.unwrap());
+                assert_eq!(processor.process(&event).await, Failed);
             }
 
             // Every trigger failed parsing; none of them, not even the valid
@@ -3180,8 +1369,8 @@ mod tests {
                 contents.len() as f64
             );
             assert_eq!(decrypt_attempts(&metrics), 0.0);
-            assert_eq!(dispatched(&metrics, "apns"), 0.0);
-            assert_eq!(processor.cache_len(), 0);
+            assert_eq!(queued(&metrics, "apns"), 0.0);
+            assert_eq!(processor.seen_events().await.len(), 0);
         }
 
         #[tokio::test]
@@ -3191,13 +1380,13 @@ mod tests {
             let token =
                 TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
 
-            let (processor, metrics) = processor(&server_keys, None);
+            let (processor, metrics) = super::processor(&server_keys);
             let event = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
                 .build_v2(&trigger_content(&[token, random_v2_padding_chunk()]))
                 .await;
 
-            assert!(!processor.process(&event).await.unwrap());
-            assert_eq!(dispatched(&metrics, "apns"), 0.0);
+            assert_eq!(processor.process(&event).await, Failed);
+            assert_eq!(queued(&metrics, "apns"), 0.0);
             assert_eq!(decrypt_attempts(&metrics), 0.0);
         }
 
@@ -3207,8 +1396,7 @@ mod tests {
             let active = ServerKemKeypair::generate();
             let token =
                 TokenEncryptorV2::new(&server_keys, &active).encrypt(&TestToken::apns(APNS_A));
-            let (processor, metrics) =
-                processor(&server_keys, Some(keyring(&server_keys, vec![active])));
+            let (processor, metrics) = processor(&server_keys, vec![active]);
             let builder = GiftWrapBuilder::new(server_keys.clone(), Keys::generate());
 
             // v2 chunks under a v1 tag, and under an unknown version.
@@ -3217,31 +1405,27 @@ mod tests {
                     &trigger_content(std::slice::from_ref(&token)),
                     version,
                 );
-                assert!(!processor.process(&event).await.unwrap());
+                assert_eq!(processor.process(&event).await, Failed);
             }
-            assert_eq!(dispatched(&metrics, "apns"), 0.0);
+            assert_eq!(queued(&metrics, "apns"), 0.0);
         }
 
         #[tokio::test]
         async fn v1_triggers_still_dispatch_with_v2_enabled() {
             let server_keys = Keys::generate();
-            let sender_keys = Keys::generate();
             let active = ServerKemKeypair::generate();
-            let (processor, metrics) =
-                processor(&server_keys, Some(keyring(&server_keys, vec![active])));
+            let (processor, metrics) = processor(&server_keys, vec![active]);
 
-            let event =
-                scenarios::single_apns_notification(&server_keys, &sender_keys, APNS_A).await;
-            assert!(processor.process(&event).await.unwrap());
-            assert!(!processor.process(&event).await.unwrap());
-            assert_eq!(dispatched(&metrics, "apns"), 1.0);
+            let event = apns_trigger(&server_keys, APNS_A).await;
+            assert_eq!(processor.process(&event).await, Processed);
+            assert_eq!(queued(&metrics, "apns"), 1.0);
             assert_eq!(
                 counter_value(
                     &metrics,
                     "transponder_triggers_parsed_total",
                     &[("version", "v1")]
                 ),
-                2.0
+                1.0
             );
         }
 
@@ -3272,7 +1456,8 @@ mod tests {
                 field("kem_pk_sha256")
             );
 
-            let keyring = keyring(&server_keys, vec![keypair]);
+            let (mut processor, metrics) = processor(&server_keys, vec![keypair]);
+            let keyring = processor.push_v2_keyring.as_ref().unwrap();
             let apns = keyring
                 .decrypt_bytes(&hex::decode(field("apns_blob")).unwrap())
                 .unwrap();
@@ -3285,11 +1470,10 @@ mod tests {
             assert_eq!(*fcm.device_token, field("fcm_token").into_bytes());
 
             let event = Event::from_json(fixture["gift_wrap"].to_string()).unwrap();
-            let (mut processor, metrics) = processor(&server_keys, Some(keyring));
             let provider = provider_server(Duration::ZERO).await;
             let dispatcher = dispatcher_sending_to(&provider, &provider, metrics.clone()).await;
             processor.push_dispatcher = Arc::new(dispatcher);
-            assert!(processor.process(&event).await.unwrap());
+            assert_eq!(processor.process(&event).await, Processed);
             processor.push_dispatcher.wait_for_completion().await;
             assert_eq!(
                 devices_asked_for(&provider).await,

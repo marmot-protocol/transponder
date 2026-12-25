@@ -42,9 +42,8 @@ pub struct Metrics {
     /// Total number of per-event processing tasks that panicked.
     pub event_processing_panicked_total: IntCounter,
 
-    /// Total number of events whose every carried token was shed purely by the
-    /// per-token rate limiters, admitting zero notifications. This is transient
-    /// back-pressure: the event is left retryable and is not counted as processed.
+    /// Total number of events that sent nothing and had a rate limited token.
+    /// Such an event is processed again if a relay delivers it again.
     pub events_rate_limited_total: IntCounter,
 
     /// Current number of events actively being processed.
@@ -174,17 +173,16 @@ pub struct Metrics {
     pub server_info: IntGaugeVec,
 }
 
-/// Fixed set of outcome label values used by the event-level processing histogram.
+/// How processing an event ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventOutcome {
-    /// Event processing failed.
+    /// The event could not be used, or no provider's queue took its pushes.
     Failed,
-    /// Event was processed successfully.
+    /// Its pushes were queued, or it had only tokens that can never be used.
     Processed,
-    /// Event was skipped because it was already seen.
+    /// Its trigger was processed before.
     Duplicate,
-    /// Every token the event carried was shed by the per-token rate limiters,
-    /// so no notification was admitted. Transient: the event stays retryable.
+    /// Nothing was queued, and at least one of its tokens was rate limited.
     RateLimited,
 }
 
@@ -210,6 +208,15 @@ pub enum OperationOutcome {
 }
 
 impl OperationOutcome {
+    /// The outcome of an operation that returned `result`.
+    #[must_use]
+    pub const fn of<T, E>(result: &Result<T, E>) -> Self {
+        match result {
+            Ok(_) => Self::Success,
+            Err(_) => Self::Failed,
+        }
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -298,8 +305,7 @@ impl Metrics {
             )),
             events_rate_limited_total: definitions.add(IntCounter::new(
                 "transponder_events_rate_limited_total",
-                "Total number of events whose every carried token was shed purely by \
-                 the per-token rate limiters, admitting zero notifications",
+                "Total number of events that sent nothing and had a rate limited token",
             )),
             events_in_flight: definitions.add(IntGauge::new(
                 "transponder_events_in_flight",
@@ -623,28 +629,23 @@ impl Metrics {
         self.events_received_total.inc();
     }
 
-    /// Record a successfully processed event.
-    pub fn record_event_processed(&self) {
+    /// Record how processing an event ended, and how long it took.
+    pub fn record_event_outcome(&self, outcome: EventOutcome, duration_secs: f64) {
         if !self.enabled {
             return;
         }
-        self.events_processed_total.inc();
-    }
-
-    /// Record a deduplicated event.
-    pub fn record_event_deduplicated(&self) {
-        if !self.enabled {
-            return;
-        }
-        self.events_deduplicated_total.inc();
-    }
-
-    /// Record a failed event.
-    pub fn record_event_failed(&self) {
-        if !self.enabled {
-            return;
-        }
-        self.events_failed_total.inc();
+        let total = match outcome {
+            EventOutcome::Failed => &self.events_failed_total,
+            EventOutcome::Processed => &self.events_processed_total,
+            EventOutcome::Duplicate => &self.events_deduplicated_total,
+            EventOutcome::RateLimited => &self.events_rate_limited_total,
+        };
+        total.inc();
+        observe_label_value(
+            &self.event_processing_duration_seconds,
+            outcome.as_str(),
+            duration_secs,
+        );
     }
 
     /// Record a panic in a per-event processing task.
@@ -653,15 +654,6 @@ impl Metrics {
             return;
         }
         self.event_processing_panicked_total.inc();
-    }
-
-    /// Record an event whose every token was shed by the per-token rate
-    /// limiters, admitting zero notifications.
-    pub fn record_event_rate_limited(&self) {
-        if !self.enabled {
-            return;
-        }
-        self.events_rate_limited_total.inc();
     }
 
     /// Increment the number of in-flight events.
@@ -678,18 +670,6 @@ impl Metrics {
             return;
         }
         self.events_in_flight.dec();
-    }
-
-    /// Observe end-to-end event processing duration.
-    pub fn observe_event_processing_duration(&self, outcome: EventOutcome, duration_secs: f64) {
-        if !self.enabled {
-            return;
-        }
-        observe_label_value(
-            &self.event_processing_duration_seconds,
-            outcome.as_str(),
-            duration_secs,
-        );
     }
 
     /// Observe gift-wrap unwrap duration.
@@ -811,27 +791,16 @@ impl Metrics {
             .inc();
     }
 
-    /// Record a successful token decryption.
-    pub fn record_token_decrypted(&self) {
+    /// Record how decrypting a token ended, and how long it took.
+    pub fn record_token_decryption(&self, outcome: OperationOutcome, duration_secs: f64) {
         if !self.enabled {
             return;
         }
-        self.tokens_decrypted_total.inc();
-    }
-
-    /// Record a failed token decryption.
-    pub fn record_token_decryption_failed(&self) {
-        if !self.enabled {
-            return;
-        }
-        self.tokens_decryption_failed_total.inc();
-    }
-
-    /// Observe per-token decryption duration.
-    pub fn observe_token_decrypt_duration(&self, outcome: OperationOutcome, duration_secs: f64) {
-        if !self.enabled {
-            return;
-        }
+        let total = match outcome {
+            OperationOutcome::Success => &self.tokens_decrypted_total,
+            OperationOutcome::Failed => &self.tokens_decryption_failed_total,
+        };
+        total.inc();
         observe_label_value(
             &self.token_decrypt_duration_seconds,
             outcome.as_str(),
@@ -1070,92 +1039,6 @@ mod tests {
                 .with_label_values(&[OperationOutcome::Success.as_str()])
                 .get_sample_count(),
             0
-        );
-    }
-
-    #[test]
-    fn test_event_metrics() {
-        let metrics = Metrics::new();
-
-        metrics.record_event_received();
-        metrics.record_event_processed();
-        metrics.record_event_deduplicated();
-        metrics.record_event_failed();
-        metrics.record_event_rate_limited();
-        metrics.record_event_processing_panic();
-        metrics.inc_events_in_flight();
-        metrics.observe_event_processing_duration(EventOutcome::Processed, 0.01);
-        metrics.observe_gift_wrap_unwrap_duration(OperationOutcome::Success, 0.005);
-        metrics.observe_notification_parse_duration(OperationOutcome::Success, 0.001);
-        metrics.observe_tokens_per_event(3);
-        metrics.observe_notification_content_size_bytes(512);
-        metrics.dec_events_in_flight();
-
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_received_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_processed_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_deduplicated_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_failed_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_rate_limited_total", &[]),
-            1.0
-        );
-        let panicked = "transponder_event_processing_panicked_total";
-        assert_eq!(counter_value(&metrics, panicked, &[]), 1.0);
-        assert_eq!(
-            gauge_value(&metrics, "transponder_events_in_flight", &[]),
-            0.0
-        );
-        assert_eq!(
-            histogram_sample_count(
-                &metrics,
-                "transponder_event_processing_duration_seconds",
-                &[("outcome", EventOutcome::Processed.as_str())],
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_sample_count(
-                &metrics,
-                "transponder_gift_wrap_unwrap_duration_seconds",
-                &[("outcome", OperationOutcome::Success.as_str())],
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_sample_count(
-                &metrics,
-                "transponder_notification_parse_duration_seconds",
-                &[("outcome", OperationOutcome::Success.as_str())],
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_sample_count(&metrics, "transponder_tokens_per_event", &[]),
-            1
-        );
-        assert_eq!(
-            histogram_sample_sum(&metrics, "transponder_tokens_per_event", &[]),
-            3.0
-        );
-        assert_eq!(
-            histogram_sample_count(&metrics, "transponder_notification_content_size_bytes", &[]),
-            1
-        );
-        assert_eq!(
-            histogram_sample_sum(&metrics, "transponder_notification_content_size_bytes", &[]),
-            512.0
         );
     }
 
@@ -1424,41 +1307,6 @@ mod tests {
         assert_eq!(
             counter_value(&metrics, "transponder_dedup_cache_evictions_total", &[]),
             100.0
-        );
-    }
-
-    #[test]
-    fn test_token_metrics() {
-        let metrics = Metrics::new();
-
-        metrics.record_token_decrypted();
-        metrics.record_token_decryption_failed();
-        metrics.observe_token_decrypt_duration(OperationOutcome::Success, 0.0005);
-        metrics.observe_token_decrypt_duration(OperationOutcome::Failed, 0.0007);
-
-        assert_eq!(
-            counter_value(&metrics, "transponder_tokens_decrypted_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            histogram_sample_count(
-                &metrics,
-                "transponder_token_decrypt_duration_seconds",
-                &[("outcome", OperationOutcome::Success.as_str())],
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_sample_count(
-                &metrics,
-                "transponder_token_decrypt_duration_seconds",
-                &[("outcome", OperationOutcome::Failed.as_str())],
-            ),
-            1
         );
     }
 

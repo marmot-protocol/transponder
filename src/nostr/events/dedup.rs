@@ -8,9 +8,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::crypto::PushVersion;
-use crate::defaults::DEFAULT_DEDUP_RETENTION_SECS;
 
-pub(crate) const DEDUP_WINDOW: Duration = Duration::from_secs(DEFAULT_DEDUP_RETENTION_SECS);
 /// Most entries that [`SeenEventStore::remove_expired`] removes in one call.
 pub(crate) const CLEANUP_BATCH_SIZE: usize = 1000;
 
@@ -152,13 +150,6 @@ impl SeenEventStore {
         self.entries.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn contains_terminal(&self, content_hash: &TriggerKey) -> bool {
-        self.entries
-            .peek(content_hash)
-            .is_some_and(|entry| matches!(entry.state, EntryState::Terminal))
-    }
-
     pub(crate) fn reserve(&mut self, content_hash: TriggerKey, now: Instant) -> Reservation {
         let resident = self
             .entries
@@ -254,44 +245,27 @@ impl SeenEventStore {
     /// Give up a reservation without recording a terminal outcome.
     ///
     /// Only the reservation's own owner calls this, so the resident entry is
-    /// its reservation; the state check keeps a stray call from deleting
-    /// terminal replay state. Waiters are woken by the owner dropping its
+    /// its reservation. Waiters are woken by the owner dropping its
     /// [`ReservationGuard`], not here.
     pub(crate) fn release(&mut self, content_hash: &TriggerKey) {
-        if self
-            .entries
-            .peek(content_hash)
-            .is_some_and(|entry| matches!(entry.state, EntryState::InFlight(_)))
-        {
-            self.entries.pop(content_hash);
-        }
+        self.entries.pop(content_hash);
     }
 
     /// Complete a reservation, recording a terminal outcome for the hash.
     ///
-    /// Returns `true` when the entry was absent and could be inserted. Returns
-    /// `false` when the entry already existed or every slot is still in flight.
     /// Concurrent duplicates are woken when the owner drops its
     /// [`ReservationGuard`]; they then re-reserve and see this terminal state.
-    pub(crate) fn mark_terminal(&mut self, content_hash: TriggerKey, now: Instant) -> bool {
-        if let Some(entry) = self.entries.peek_mut(&content_hash) {
-            entry.state = EntryState::Terminal;
-            entry.seen_at = now;
-            self.entries.promote(&content_hash);
-            false
-        } else {
-            if !self.make_room_without_evicting_live_reservation() {
-                return false;
-            }
-            self.entries.put(
-                content_hash,
-                SeenTrigger {
-                    seen_at: now,
-                    state: EntryState::Terminal,
-                },
-            );
-            true
-        }
+    ///
+    /// # Panics
+    ///
+    /// Panics without a reservation. It cannot get lost, because nothing removes
+    /// a live one.
+    pub(crate) fn mark_terminal(&mut self, content_hash: &TriggerKey, now: Instant) {
+        // This also makes it the entry to be evicted last.
+        let entry = self.entries.get_mut(content_hash);
+        let entry = entry.expect("a live reservation is never removed");
+        entry.state = EntryState::Terminal;
+        entry.seen_at = now;
     }
 
     /// Remove up to [`CLEANUP_BATCH_SIZE`] entries older than `retention`, and
@@ -316,27 +290,6 @@ impl SeenEventStore {
             self.entries.pop(content_hash);
         }
         expired.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn put_terminal(&mut self, content_hash: TriggerKey, seen_at: Instant) {
-        self.entries.put(
-            content_hash,
-            SeenTrigger {
-                seen_at,
-                state: EntryState::Terminal,
-            },
-        );
-    }
-
-    /// Insert a reservation whose owner stays alive while the guard is held.
-    #[cfg(test)]
-    pub(crate) fn put_reservation(
-        &mut self,
-        content_hash: TriggerKey,
-        seen_at: Instant,
-    ) -> ReservationGuard {
-        self.install_reservation(content_hash, seen_at)
     }
 }
 
@@ -363,6 +316,8 @@ impl Reservation {
 mod tests {
     use super::*;
 
+    const RETENTION: Duration = Duration::from_secs(300);
+
     fn hash(byte: u8) -> TriggerKey {
         TriggerKey::v1([byte; 32])
     }
@@ -372,6 +327,12 @@ mod tests {
         let (guard, reclaimed) = store.reserve(content_hash, Instant::now()).acquired();
         assert!(!reclaimed, "expected a fresh reservation");
         guard
+    }
+
+    /// Record a trigger as processed.
+    fn remember(store: &mut SeenEventStore, content_hash: TriggerKey) {
+        let _owner = acquire(store, content_hash);
+        store.mark_terminal(&content_hash, Instant::now());
     }
 
     #[tokio::test]
@@ -399,7 +360,7 @@ mod tests {
         let owner = acquire(&mut store, key);
         let mut waiter = store.reserve(key, Instant::now()).waiter();
 
-        store.mark_terminal(key, Instant::now());
+        store.mark_terminal(&key, Instant::now());
         drop(owner);
         assert!(waiter.changed().await.is_err(), "the channel closes");
         assert!(matches!(
@@ -455,11 +416,11 @@ mod tests {
         let reserved_at = Instant::now();
 
         // The live one is older, and must not keep the cleanup from the other.
-        let _owner = store.put_reservation(live, reserved_at);
-        drop(store.put_reservation(abandoned, reserved_at));
+        let _owner = store.reserve(live, reserved_at).acquired();
+        drop(store.reserve(abandoned, reserved_at));
 
-        let now = reserved_at + DEDUP_WINDOW;
-        assert_eq!(store.remove_expired(now, DEDUP_WINDOW), 1);
+        let now = reserved_at + RETENTION;
+        assert_eq!(store.remove_expired(now, RETENTION), 1);
         assert!(
             matches!(store.reserve(live, now), Reservation::Wait(_)),
             "cleanup reclaims abandoned reservations and never live ones"
@@ -475,7 +436,7 @@ mod tests {
 
         let owner = acquire(&mut store, in_flight);
         let mut waiter = store.reserve(in_flight, Instant::now()).waiter();
-        assert!(store.mark_terminal(terminal, Instant::now()));
+        remember(&mut store, terminal);
 
         let _newcomer_owner = acquire(&mut store, newcomer);
         assert!(
@@ -483,7 +444,7 @@ mod tests {
             "the in-flight owner's completion channel must remain open"
         );
 
-        store.mark_terminal(in_flight, Instant::now());
+        store.mark_terminal(&in_flight, Instant::now());
         drop(owner);
         assert!(waiter.changed().await.is_err(), "the channel closes");
         assert!(matches!(
@@ -504,10 +465,6 @@ mod tests {
             store.reserve(hash(3), Instant::now()),
             Reservation::AtCapacity
         ));
-        assert!(
-            !store.mark_terminal(hash(4), Instant::now()),
-            "terminal fallback must not evict an in-flight owner"
-        );
         assert!(matches!(
             store.reserve(first, Instant::now()),
             Reservation::Wait(_)
@@ -515,18 +472,26 @@ mod tests {
     }
 
     #[test]
-    fn test_only_store_helpers_cover_reservation_and_terminal_state() {
-        let now = Instant::now();
+    fn a_full_store_forgets_the_trigger_that_finished_first() {
         let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
+        // The first one to start is the last one to finish.
+        let _slow = acquire(&mut store, hash(1));
+        remember(&mut store, hash(2));
+        store.mark_terminal(&hash(1), Instant::now());
 
-        let _owner = store.put_reservation(hash(1), now);
-        store.put_terminal(hash(2), now);
+        let _newcomer = acquire(&mut store, hash(3));
 
-        assert!(matches!(store.reserve(hash(1), now), Reservation::Wait(_)));
         assert!(matches!(
-            store.reserve(hash(2), now),
+            store.reserve(hash(1), Instant::now()),
             Reservation::Duplicate
         ));
-        assert!(store.contains_terminal(&hash(2)));
+    }
+
+    #[test]
+    fn the_versions_have_separate_replay_state() {
+        let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
+        remember(&mut store, TriggerKey::new(PushVersion::V2, [9; 32]));
+
+        let _v1 = acquire(&mut store, TriggerKey::new(PushVersion::V1, [9; 32]));
     }
 }

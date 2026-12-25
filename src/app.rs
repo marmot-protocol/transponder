@@ -13,7 +13,6 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, error, info, warn};
 
 use crate::config::AppConfig;
-use crate::crypto::{Nip59Handler, TokenDecryptor};
 use crate::keys::{load_push_v2_keyring, load_server_keys};
 use crate::metrics::Metrics;
 use crate::nostr::client::RelayClient;
@@ -47,14 +46,14 @@ const INBOX_RELAY_PUBLISH_RETRY_MAX_DELAY: Duration = Duration::from_secs(30 * 6
 /// While that many are in progress, no event leaves the queue. The queue fills,
 /// and relays are read more slowly.
 ///
-/// Each event has a task in `event_tasks`, so that [`tear_down`] can wait for
-/// those in progress. Their notifications are still sent (#84, #173).
+/// Each event has a task in `event_tasks`, so a panic ends the processing of only
+/// that event, and [`tear_down`] can wait for those in progress. Their
+/// notifications are still sent (#84, #173).
 async fn handle_events(
     mut events: mpsc::Receiver<Event>,
     processor: Arc<EventProcessor>,
     event_tasks: TaskTracker,
     max_concurrent: usize,
-    metrics: Metrics,
 ) -> Result<Infallible> {
     let permits = Arc::new(Semaphore::new(max_concurrent));
     loop {
@@ -62,27 +61,9 @@ async fn handle_events(
         let event = events.recv().await.context("Relay event queue closed")?;
 
         let processor = processor.clone();
-        let task_metrics = metrics.clone();
         event_tasks.spawn(async move {
-            // Observe panics through the JoinError while keeping one malformed
-            // event isolated from the receive loop.
-            let result = tokio::spawn(async move {
-                // Hold the permit for the lifetime of processing.
-                let _permit = permit;
-                processor.process(&event).await
-            })
-            .await;
-            match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => debug!(error = %e, "Event processing error"),
-                Err(error) if error.is_panic() => {
-                    task_metrics.record_event_processing_panic();
-                    error!("Event processing task panicked");
-                }
-                Err(error) => {
-                    debug!(error = %error, "Event processing task cancelled");
-                }
-            }
+            let _permit = permit;
+            processor.process(&event).await;
         });
     }
 }
@@ -247,9 +228,6 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         "Server public key"
     );
 
-    // Initialize crypto handlers
-    let nip59_handler = Nip59Handler::new(keys.clone());
-    let token_decryptor = TokenDecryptor::new(&keys);
     let push_v2_keyring = load_push_v2_keyring(&mut config.server, &keys)?;
     match &push_v2_keyring {
         Some(keyring) => info!(
@@ -270,24 +248,13 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         warn!("No push services configured - notifications will not be sent");
     }
 
-    // Create the event processor with configured replay protection and rate
-    // limiting.
-    let rate_limit_config =
-        crate::nostr::events::TokenRateLimitConfig::from_server_config(&config.server);
-    let replay_config =
-        crate::nostr::events::ReplayProtectionConfig::from_server_config(&config.server);
-    let event_processor = Arc::new(
-        EventProcessor::with_replay_config(
-            nip59_handler,
-            token_decryptor,
-            push_dispatcher.clone(),
-            rate_limit_config,
-            replay_config,
-            metrics.clone(),
-        )
-        .context("Failed to initialize event replay protection")?
-        .with_push_v2_keyring(push_v2_keyring),
-    );
+    let event_processor = Arc::new(EventProcessor::new(
+        &config.server,
+        &keys,
+        push_v2_keyring,
+        push_dispatcher.clone(),
+        metrics.clone(),
+    ));
 
     // Initialize relay client
     let (relay_client, events) = RelayClient::with_metrics_and_shutdown_trigger(
@@ -325,7 +292,6 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         event_processor.clone(),
         event_tasks.clone(),
         config.server.max_concurrent_event_processing,
-        metrics,
     ));
     tasks.spawn(clean_up(event_processor));
     tasks.spawn(run_relays(relay_client.clone(), keys.public_key()));
@@ -352,13 +318,15 @@ mod tests {
     use super::*;
     use crate::crypto::{Platform, TokenPayload};
     use crate::defaults::DEFAULT_DEDUP_RETENTION_SECS;
-    use crate::nostr::events::EventProcessorBuilder;
-    use crate::test_support::{mock_apns, test_relay_config};
+    use crate::test_support::{default_server_config, mock_apns, test_relay_config};
+    use crate::test_vectors::apns_trigger;
     use nostr_sdk::local_relay::{LocalRelay, MockRelay};
     use std::io::Write;
     use tempfile::NamedTempFile;
     use tokio::net::TcpListener;
+    use tokio::task::yield_now;
     use tokio::time::timeout;
+    use tokio_test::assert_pending;
 
     fn startup_test_config(private_key: &str, health_bind_address: &str) -> AppConfig {
         let mut file = NamedTempFile::new().unwrap();
@@ -504,24 +472,14 @@ mod tests {
 
     fn test_event_processor_with_keys() -> (Arc<EventProcessor>, Keys) {
         let keys = Keys::generate();
-        let nip59_handler = Nip59Handler::new(keys.clone());
-        let token_decryptor = TokenDecryptor::new(&keys);
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-        (
-            Arc::new(
-                EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher).build(),
-            ),
-            keys,
-        )
-    }
-
-    async fn test_event(server_keys: &Keys) -> Event {
-        crate::test_vectors::scenarios::single_apns_notification(
-            server_keys,
-            &Keys::generate(),
-            "deadbeef12345678deadbeef12345678deadbeef12345678deadbeef12345678",
-        )
-        .await
+        let processor = EventProcessor::new(
+            &default_server_config(),
+            &keys,
+            None,
+            Arc::new(PushDispatcher::new(None, None)),
+            Metrics::disabled(),
+        );
+        (Arc::new(processor), keys)
     }
 
     #[tokio::test]
@@ -529,7 +487,10 @@ mod tests {
         let (processor, server_keys) = test_event_processor_with_keys();
         let (queue, events) = mpsc::channel(3);
         for _ in 0..3 {
-            queue.send(test_event(&server_keys).await).await.unwrap();
+            queue
+                .send(apns_trigger(&server_keys, "aabbccdd").await)
+                .await
+                .unwrap();
         }
         let event_tasks = TaskTracker::new();
         let mut handling = tokio_test::task::spawn(handle_events(
@@ -537,28 +498,31 @@ mod tests {
             processor.clone(),
             event_tasks.clone(),
             2,
-            Metrics::disabled(),
         ));
 
-        // The tasks it starts cannot run before this test waits for something.
-        tokio_test::assert_pending!(handling.poll());
+        // While this test has the remembered triggers, no event can be finished.
+        let seen_events = processor.seen_events().await;
+        assert_pending!(handling.poll());
+        yield_now().await;
+        assert_pending!(handling.poll());
         assert_eq!(event_tasks.len(), 2);
 
-        // Then the third event gets its turn.
+        // Then the third gets its turn.
+        drop(seen_events);
         drop(queue);
         let error = timeout(Duration::from_secs(5), handling).await.unwrap();
         assert_eq!(error.unwrap_err().to_string(), "Relay event queue closed");
         event_tasks.close();
         event_tasks.wait().await;
-        assert_eq!(processor.cache_len(), 3);
+        assert_eq!(processor.seen_events().await.len(), 3);
     }
 
     #[tokio::test(start_paused = true)]
     async fn processed_events_are_forgotten_after_a_while() {
         let (processor, server_keys) = test_event_processor_with_keys();
-        let event = test_event(&server_keys).await;
-        processor.process(&event).await.unwrap();
-        assert_eq!(processor.cache_len(), 1);
+        let event = apns_trigger(&server_keys, "aabbccdd").await;
+        processor.process(&event).await;
+        assert_eq!(processor.seen_events().await.len(), 1);
 
         // The cleanup itself never ends.
         let retention = Duration::from_secs(DEFAULT_DEDUP_RETENTION_SECS);
@@ -567,7 +531,7 @@ mod tests {
             clean_up(processor.clone()),
         )
         .await;
-        assert_eq!(processor.cache_len(), 0);
+        assert_eq!(processor.seen_events().await.len(), 0);
     }
 
     #[tokio::test]
@@ -652,7 +616,7 @@ mod tests {
         let event_tasks = TaskTracker::new();
         let event_in_progress = event_tasks.spawn(async move {
             sleep(Duration::from_millis(50)).await;
-            event_loop.is_finished() && dispatcher.dispatch(vec![push]).is_ok()
+            event_loop.is_finished() && dispatcher.dispatch(vec![push]).admitted == 1
         });
         let relay_client = RelayClient::new(Keys::generate(), test_relay_config(vec![]));
         let relay_client = Arc::new(relay_client.await.unwrap());
@@ -661,6 +625,6 @@ mod tests {
 
         assert!(event_in_progress.await.unwrap());
         // The queues are closed by now.
-        assert!(push_dispatcher.dispatch(vec![late_push]).is_err());
+        assert_eq!(push_dispatcher.dispatch(vec![late_push]).admitted, 0);
     }
 }

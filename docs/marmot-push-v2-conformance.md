@@ -76,7 +76,7 @@ retained keys. MDK hosts pin the key with
   padding, wrong `kem_id`, unknown `server_key_id`), re-wrapped replay,
   grace-retained keys, length rejection with zero decrypt attempts, v2
   disabled, unknown versions, and v1 regression with v2 enabled
-- `nostr::events::processor::tests::push_v2::mdk_built_trigger_dispatches_both_tokens`:
+- `nostr::events::processor::tests::push_v2::mdk_built_trigger_reaches_both_devices`:
   a trigger built end to end by MDK's v2 sender (`encrypted_push_token_v2`,
   `padded_notification_trigger_chunks_v2`, `build_notification_rumor_v2`, and
   the NIP-59 wrap), stored in `src/crypto/fixtures/mdk_push_v2_interop.json`,
