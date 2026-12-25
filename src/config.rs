@@ -9,10 +9,10 @@
 //! is rejected. Overrides that contain no nonempty entries are ignored,
 //! preserving any file-configured relay list.
 //!
-//! Prefixed variables that are malformed or map to an unknown config key are
-//! ignored rather than treated as errors, so ambient service-discovery
-//! variables injected by Kubernetes and Docker (e.g. `TRANSPONDER_SERVICE_HOST`,
-//! `TRANSPONDER_PORT_8080_TCP`) do not abort startup.
+//! The section structs are the only list of settings: an unknown key in one of
+//! their sections is an error, in the file and in the environment. Variables that
+//! Kubernetes adds for services (e.g. `TRANSPONDER_METRICS_PORT_9090_TCP`) are
+//! ignored. So are variables that name no section, with a warning at startup.
 //!
 //! Defaults live in exactly one place: the serde `default_*` functions on the
 //! section structs (backed by the shared `DEFAULT_*` consts). The `config`
@@ -31,7 +31,6 @@
 use config::{Config, ConfigBuilder, File, FileFormat, builder::DefaultState};
 use serde::{Deserialize, Deserializer};
 use std::{env, ffi::OsString, fs, net::SocketAddr, path::Path};
-use tracing::debug;
 use zeroize::Zeroizing;
 
 use crate::defaults::{
@@ -741,15 +740,18 @@ where
 {
     let mut sensitive = SensitiveConfigValues::default();
 
-    for (key, value) in env_iter {
-        let Some((env_key, config_key)) = env_var_to_config_key(key)? else {
+    for (name, value) in env_iter {
+        // A name that is not valid Unicode is none of ours.
+        let Ok(name) = name.into_string() else {
             continue;
         };
+        let Some((section, key)) = section_and_key(&name) else {
+            continue;
+        };
+        let config_key = format!("{section}.{key}");
 
         let value = value.into_string().map_err(|_| {
-            config::ConfigError::Message(format!(
-                "env variable {env_key} contains non-Unicode data"
-            ))
+            config::ConfigError::Message(format!("env variable {name} contains non-Unicode data"))
         })?;
 
         if config_key == PRIVATE_KEY_CONFIG_KEY {
@@ -769,18 +771,33 @@ where
             continue;
         }
 
-        builder = if is_string_list_key(&config_key) {
-            let relays = parse_string_list_env(&env_key, &value)?;
+        let setting = if is_string_list_key(&config_key) {
+            let relays = parse_string_list_env(&name, &value)?;
             // A deployment variable with no relay entries is an unset optional
             // override, including separator-only values. Preserve any
             // file-configured relay list instead of clearing it.
             if relays.is_empty() {
                 continue;
             }
-            builder.set_override(&config_key, relays)?
+            config::Value::from(relays)
         } else {
-            builder.set_override(&config_key, value)?
+            config::Value::from(value.as_str())
         };
+
+        // Try the override on its own, so that an error can name the variable. As
+        // a map, because the crate would read `relays.clearnet[0]` as a path.
+        let fits = base_config_builder()?
+            .set_override(section, config::Map::from([(key, setting.clone())]))
+            .and_then(|builder| builder.build()?.try_deserialize::<AppConfig>());
+        if let Err(error) = fits {
+            if is_service_discovery(&name, &value) {
+                continue;
+            }
+            return Err(
+                config::ConfigError::Message(format!("env variable {name}: {error}")).into(),
+            );
+        }
+        builder = builder.set_override(&config_key, setting)?;
     }
 
     Ok((builder, sensitive))
@@ -888,104 +905,46 @@ fn line_col_for_byte_offset(input: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
-// Preserve underscores in field names by splitting only once after the section.
-//
-// Prefixed variables that are malformed (no second underscore, empty section or
-// field) or map to an unsupported config key are ambient rather than genuine
-// overrides: Kubernetes and Docker auto-inject service-discovery variables such
-// as `TRANSPONDER_SERVICE_HOST`, `TRANSPONDER_PORT`, and
-// `TRANSPONDER_PORT_8080_TCP` that share the service-name prefix. Skipping them
-// (returning `Ok(None)`) keeps those deployments from aborting startup, while a
-// typo in a real override key just falls back to its default instead of failing
-// loudly. The variable name is logged at debug for troubleshooting; the value is
-// never logged because an override value can be a secret (e.g. the private key).
-fn env_var_to_config_key(
-    key: OsString,
-) -> std::result::Result<Option<(String, String)>, config::ConfigError> {
-    let key = match key.into_string() {
-        Ok(key) => key,
-        Err(_) => return Ok(None),
-    };
+/// Split a `TRANSPONDER_<SECTION>_<KEY>` variable into its section and key, or
+/// return `None` when it names no section.
+fn section_and_key(name: &str) -> Option<(String, String)> {
+    // Only the first underscore separates the two, so that keys keep theirs.
+    let (section, key) = name.strip_prefix(ENV_PREFIX)?.split_once('_')?;
+    let section = section.to_ascii_lowercase();
+    CONFIG_SECTIONS
+        .contains(&section.as_str())
+        .then(|| (section, key.to_ascii_lowercase()))
+}
 
-    let Some(remainder) = key.strip_prefix(ENV_PREFIX) else {
-        return Ok(None);
-    };
-    let Some((section, field)) = remainder.split_once('_') else {
-        debug!("ignoring ambient prefixed env variable {key}: no {ENV_PREFIX}<SECTION>_<KEY> form");
-        return Ok(None);
-    };
-    if section.is_empty() || field.is_empty() {
-        debug!("ignoring ambient prefixed env variable {key}: empty section or field");
-        return Ok(None);
-    }
+/// Whether Kubernetes added this variable. It adds several for each service, for
+/// example `TRANSPONDER_METRICS_PORT_9090_TCP` for one named "transponder-metrics".
+fn is_service_discovery(name: &str, value: &str) -> bool {
+    let is_numbered = |(_, port): (&str, &str)| port.starts_with(|c: char| c.is_ascii_digit());
+    name.ends_with("_SERVICE_HOST")
+        || name.contains("_SERVICE_PORT")
+        || name.rsplit_once("_PORT_").is_some_and(is_numbered)
+        // This one holds a URL. A plain number there was meant to be a setting.
+        || (name.ends_with("_PORT") && value.contains("://"))
+}
 
-    let config_key = format!(
-        "{}.{}",
-        section.to_ascii_lowercase(),
-        field.to_ascii_lowercase()
-    );
-
-    if !is_supported_config_key(&config_key) {
-        debug!(
-            "ignoring ambient prefixed env variable {key}: unsupported config key `{config_key}`"
-        );
-        return Ok(None);
-    }
-
-    Ok(Some((key, config_key)))
+/// Names of the `TRANSPONDER_*` variables that belong to no configuration
+/// section, for startup to report once logging runs.
+#[must_use]
+pub fn unused_env_vars(env_iter: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<String> {
+    env_iter
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
+        .filter(|(name, value)| {
+            name.starts_with(ENV_PREFIX)
+                && section_and_key(name).is_none()
+                && !is_service_discovery(name, &value.to_string_lossy())
+        })
+        .map(|(name, _)| name)
+        .collect()
 }
 
 fn is_string_list_key(config_key: &str) -> bool {
     matches!(config_key, "relays.clearnet" | "relays.onion")
-}
-
-fn is_supported_config_key(config_key: &str) -> bool {
-    is_string_list_key(config_key)
-        || matches!(
-            config_key,
-            "server.private_key"
-                | "server.private_key_file"
-                | "server.push_v2_kem_keys"
-                | "server.push_v2_kem_keys_file"
-                | "server.shutdown_timeout_secs"
-                | "server.max_dedup_cache_size"
-                | "server.dedup_retention_secs"
-                | "server.max_rate_limit_cache_size"
-                | "server.max_tokens_per_event"
-                | "server.encrypted_token_rate_limit_per_minute"
-                | "server.encrypted_token_rate_limit_per_hour"
-                | "server.device_token_rate_limit_per_minute"
-                | "server.device_token_rate_limit_per_hour"
-                | "server.max_concurrent_event_processing"
-                | "server.global_unwrap_rate_limit_per_minute"
-                | "server.global_unwrap_rate_limit_per_hour"
-                | "relays.allow_unencrypted_clearnet_relays"
-                | "relays.reconnect_interval_secs"
-                | "relays.max_reconnect_attempts"
-                | "relays.connection_timeout_secs"
-                | "relays.tor_data_dir"
-                | "apns.enabled"
-                | "apns.key_id"
-                | "apns.team_id"
-                | "apns.private_key_path"
-                | "apns.environment"
-                | "apns.bundle_id"
-                | "apns.payload_mode"
-                | "apns.alert_title"
-                | "apns.alert_body"
-                | "apns.collapse_id"
-                | "fcm.enabled"
-                | "fcm.service_account_path"
-                | "fcm.project_id"
-                | "health.enabled"
-                | "health.bind_address"
-                | "metrics.enabled"
-                | "logging.level"
-                | "logging.format"
-                | "glitchtip.dsn"
-                | "glitchtip.environment"
-                | "glitchtip.traces_sample_rate"
-        )
 }
 
 fn parse_string_list_env(
@@ -1920,10 +1879,12 @@ mod tests {
             "#,
         );
 
-        let error = load_with_test_env(file.path(), &[]).unwrap_err();
+        let env = [("TRANSPONDER_LOGGING_LEVEL", "debug")];
+        let error = load_with_test_env(file.path(), &env).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("unknown field"), "{message}");
         assert!(message.contains("max_token_per_event"), "{message}");
+        assert!(!message.contains("env variable"), "{message}");
     }
 
     #[test]
@@ -2142,18 +2103,37 @@ mod tests {
     }
 
     #[test]
-    fn test_from_env_ignores_unknown_prefixed_variable() {
-        // A typo like `PRVATE` maps to an unsupported config key; it is skipped
-        // (falling back to defaults) instead of failing to load.
-        let config = from_test_env(&[("TRANSPONDER_SERVER_PRVATE_KEY", "value")]).unwrap();
-        assert_eq!(config.server.private_key.as_str(), "");
+    fn an_env_variable_that_names_no_setting_stops_startup() {
+        let in_every_section = CONFIG_SECTIONS
+            .iter()
+            .map(|section| format!("TRANSPONDER_{}_NO_SUCH_SETTING", section.to_uppercase()));
+        // Close to what Kubernetes adds, and to the path syntax of the config crate.
+        let look_alikes = [
+            "TRANSPONDER_HEALTH_PORT",
+            "TRANSPONDER_HEALTH_PORT_NUMBER",
+            "TRANSPONDER_RELAYS_CLEARNET[0]",
+        ];
+        for name in in_every_section.chain(look_alikes.map(str::to_owned)) {
+            let error = from_test_env(&[(&name, "a-mistyped-secret")]).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(&name), "{message}");
+            assert!(message.contains("unknown field"), "{message}");
+            assert!(!message.contains("a-mistyped-secret"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_bad_env_value_is_reported_with_its_variable() {
+        let name = "TRANSPONDER_SERVER_SHUTDOWN_TIMEOUT_SECS";
+        let error = from_test_env(&[(name, "soon")]).unwrap_err();
+        assert!(error.to_string().contains(name), "{error}");
     }
 
     #[test]
     fn test_from_env_ignores_ambient_service_discovery_variables() {
-        // Kubernetes and Docker auto-inject service-discovery variables that
-        // share the `TRANSPONDER_` prefix. They must be ignored, while a genuine
-        // override in the same env set still applies.
+        // Kubernetes auto-injects service-discovery variables that share the
+        // `TRANSPONDER_` prefix. They must be ignored, while a genuine override
+        // in the same env set still applies.
         let config = from_test_env(&[
             ("TRANSPONDER_SERVICE_HOST", "10.0.0.1"),
             ("TRANSPONDER_SERVICE_PORT", "8080"),
@@ -2161,7 +2141,15 @@ mod tests {
             ("TRANSPONDER_PORT_8080_TCP", "tcp://10.0.0.1:8080"),
             ("TRANSPONDER_PORT_8080_TCP_PROTO", "tcp"),
             ("TRANSPONDER_PORT_8080_TCP_ADDR", "10.0.0.1"),
-            ("TRANSPONDER_SERVER_PRVATE_KEY", "typo-should-be-ignored"),
+            // A service named "transponder-metrics" shares a section's name.
+            ("TRANSPONDER_METRICS_SERVICE_HOST", "10.0.0.2"),
+            ("TRANSPONDER_METRICS_SERVICE_PORT", "9090"),
+            ("TRANSPONDER_METRICS_SERVICE_PORT_HTTP", "9090"),
+            ("TRANSPONDER_METRICS_PORT", "tcp://10.0.0.2:9090"),
+            ("TRANSPONDER_METRICS_PORT_9090_TCP", "tcp://10.0.0.2:9090"),
+            ("TRANSPONDER_METRICS_PORT_9090_TCP_PROTO", "tcp"),
+            ("TRANSPONDER_METRICS_PORT_9090_TCP_PORT", "9090"),
+            ("TRANSPONDER_METRICS_PORT_9090_TCP_ADDR", "10.0.0.2"),
             ("TRANSPONDER_SERVER_PRIVATE_KEY", "real-private-key"),
         ])
         .unwrap();
@@ -2170,6 +2158,28 @@ mod tests {
         assert_eq!(config.server.private_key.as_str(), "real-private-key");
         // Ambient variables did not bleed into unrelated config.
         assert_eq!(config.health.bind_address, "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn variables_without_a_section_are_reported() {
+        let unused = unused_env_vars(env_pairs(&[
+            ("TRANSPONDER_RELAY_CLEARNET", "wss://relay.example.com"),
+            ("TRANSPONDER_LOG_LEVEL", "debug"),
+            ("TRANSPONDER_VERBOSE", "1"),
+            // Settings, service discovery and other programs' variables.
+            ("TRANSPONDER_LOGGING_LEVEL", "debug"),
+            ("TRANSPONDER_SERVICE_HOST", "10.0.0.1"),
+            ("TRANSPONDER_PORT", "tcp://10.0.0.1:8080"),
+            ("LOG_LEVEL", "debug"),
+        ]));
+        assert_eq!(
+            unused,
+            [
+                "TRANSPONDER_RELAY_CLEARNET",
+                "TRANSPONDER_LOG_LEVEL",
+                "TRANSPONDER_VERBOSE"
+            ]
+        );
     }
 
     #[test]

@@ -231,8 +231,8 @@ APNs supports three payload modes:
 ## Common Tasks
 
 ### Adding a new configuration option
-1. Add field to appropriate struct in `config.rs`
-2. Add default value in `AppConfig::load()` and `AppConfig::from_env()`
+1. Add field to appropriate struct in `config.rs`. The structs are the only list of settings, for the file and the environment
+2. Give it a serde default (`#[serde(default = "...")]`)
 3. Add to `config/default.toml`
 4. Update README.md configuration reference
 
