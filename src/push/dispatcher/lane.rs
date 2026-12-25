@@ -45,6 +45,14 @@ const MAX_PUSHES: usize = 10_000;
 /// next message sends another one.
 const MAX_AGE: Duration = Duration::from_secs(300);
 
+/// How long a push is valid, also counted from when the lane accepts it. If the
+/// device is offline, the provider keeps the push for the rest of this time.
+///
+/// That is long enough for a phone that was off overnight. Without a limit, APNs
+/// would keep the push for up to 30 days and FCM for four weeks, and as long as
+/// they do, they show that someone wrote to this device.
+const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// How long the log is quiet about a failing provider after a warning.
 const WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -208,8 +216,7 @@ async fn send<P: Provider>(
 ) {
     let _panics = CountPanic(&lane.metrics);
     let platform = lane.platform.label();
-    let deadline = accepted + MAX_AGE;
-    let result = lane.deliver(&*provider, &token, deadline, &shutdown).await;
+    let result = lane.deliver(&*provider, &token, accepted, &shutdown).await;
     let duration = accepted.elapsed().as_secs_f64();
     lane.metrics.observe_push_duration(platform, duration);
     match result {
@@ -225,18 +232,20 @@ async fn send<P: Provider>(
 }
 
 impl LaneState {
-    /// Send a push, and send it again after failures that may pass. After the
-    /// `deadline` no more tries start.
+    /// Send a push, and send it again after failures that may pass. No try starts
+    /// once it is too old.
     ///
     /// If it does not get through, returns the reason as the metrics name it.
     async fn deliver<P: Provider>(
         &self,
         provider: &P,
         token: &str,
-        deadline: Instant,
+        accepted: Instant,
         shutdown: &CancellationToken,
     ) -> std::result::Result<(), &'static str> {
         let platform = self.platform.label();
+        let deadline = accepted + MAX_AGE;
+        let expires_at = accepted + LIFETIME;
         let mut backoff = Backoff::default();
         let mut signed_in_again = false;
         // The kind of failure that is the reason for another try.
@@ -255,7 +264,7 @@ impl LaneState {
                 self.metrics.record_push_retry(platform, kind);
             }
             // Boxed, because thousands of pushes may wait for their turn.
-            let result = Box::pin(provider.send(token)).await;
+            let result = Box::pin(provider.send(token, expires_at)).await;
             drop(request);
 
             let failure = match result {
@@ -378,7 +387,10 @@ mod tests {
     /// A provider whose requests the test answers. Dropping one makes it panic.
     struct FakeProvider(mpsc::UnboundedSender<Request>);
 
-    type Request = oneshot::Sender<SendAttemptResult>;
+    struct Request {
+        expires_at: Instant,
+        answer: oneshot::Sender<SendAttemptResult>,
+    }
 
     impl Provider for FakeProvider {
         const PLATFORM: Platform = Platform::Apns;
@@ -387,10 +399,10 @@ mod tests {
             Some(Zeroizing::new(hex::encode(device_token)))
         }
 
-        async fn send(&self, _device_token: &str) -> SendAttemptResult {
-            let (request, answer) = oneshot::channel();
-            self.0.send(request).unwrap();
-            answer.await.expect("the test dropped the request")
+        async fn send(&self, _device_token: &str, expires_at: Instant) -> SendAttemptResult {
+            let (answer, result) = oneshot::channel();
+            self.0.send(Request { expires_at, answer }).unwrap();
+            result.await.expect("the test dropped the request")
         }
     }
 
@@ -485,7 +497,7 @@ mod tests {
             let requests = self.requests().await;
             let count = requests.len();
             for request in requests {
-                request.send(answer()).unwrap();
+                request.answer.send(answer()).unwrap();
             }
             sleep(Duration::from_millis(1)).await;
             count
@@ -662,6 +674,7 @@ mod tests {
     async fn a_push_is_sent_again_until_it_would_be_too_old() {
         let mut lane = TestLane::open();
         let start = Instant::now();
+        let a_day_later = start + Duration::from_secs(86_400);
         lane.queue(1).unwrap();
         lane.tasks.close();
 
@@ -671,7 +684,9 @@ mod tests {
                 () = lane.tasks.wait() => break,
                 Some(request) = lane.requests.recv() => {
                     tries.push(start.elapsed());
-                    request.send(unavailable()).unwrap();
+                    // Another try does not make the push valid for longer.
+                    assert_eq!(request.expires_at, a_day_later);
+                    request.answer.send(unavailable()).unwrap();
                 }
             }
         }
@@ -711,7 +726,7 @@ mod tests {
 
         // For these it would be their turn, but they are too old by now.
         for request in in_progress {
-            request.send(expired_credentials()).unwrap();
+            request.answer.send(expired_credentials()).unwrap();
         }
         assert!(lane.requests().await.is_empty());
     }
@@ -801,7 +816,10 @@ mod tests {
 
         lane.queue(1).unwrap();
         let request = lane.requests().await.remove(0);
-        request.send(SendAttemptResult::Permanent(error)).unwrap();
+        request
+            .answer
+            .send(SendAttemptResult::Permanent(error))
+            .unwrap();
         assert!(lane.requests().await.is_empty());
 
         let log = log.text();
@@ -833,7 +851,7 @@ mod tests {
 
         // These wait for another try, and make room for the last three.
         for request in requests {
-            request.send(try_again_in_a_minute()).unwrap();
+            request.answer.send(try_again_in_a_minute()).unwrap();
         }
         let requests = lane.requests().await;
         assert_eq!(
@@ -842,7 +860,7 @@ mod tests {
         );
 
         for request in requests {
-            request.send(sent()).unwrap();
+            request.answer.send(sent()).unwrap();
         }
         sleep(Duration::from_secs(120)).await;
         assert_eq!(lane.answer(sent).await, MAX_CONCURRENT_PUSHES);
@@ -903,7 +921,7 @@ mod tests {
         lane.shut_down();
         assert!(lane.requests().await.is_empty(), "it is not its turn");
         for request in in_progress {
-            request.send(sent()).unwrap();
+            request.answer.send(sent()).unwrap();
         }
 
         assert_eq!(lane.answer(sent).await, 1);

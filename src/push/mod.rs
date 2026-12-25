@@ -11,9 +11,10 @@ pub use dispatcher::PushDispatcher;
 pub use fcm::FcmClient;
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::crypto::Platform;
@@ -66,8 +67,13 @@ pub(crate) trait Provider: Send + Sync + 'static {
 
     /// Try once to send a push to a device.
     ///
-    /// `device_token` comes from [`Self::encode_token`].
-    fn send(&self, device_token: &str) -> impl Future<Output = SendAttemptResult> + Send;
+    /// `device_token` comes from [`Self::encode_token`]. A service that cannot
+    /// reach the device may keep trying until `expires_at`.
+    fn send(
+        &self,
+        device_token: &str,
+        expires_at: Instant,
+    ) -> impl Future<Output = SendAttemptResult> + Send;
 }
 
 #[derive(Debug)]
@@ -135,6 +141,14 @@ async fn parse_bounded_error_body<T: DeserializeOwned>(response: reqwest::Respon
         .ok()
 }
 
+/// Unix time in whole seconds. A clock from before 1970 counts as 1970; no TLS
+/// connection opens with it anyway.
+#[must_use]
+fn unix_seconds(time: SystemTime) -> u64 {
+    let since_1970 = time.duration_since(UNIX_EPOCH);
+    since_1970.unwrap_or_default().as_secs()
+}
+
 /// Compute the `iat`/`exp` claims for a provider auth JWT from the current Unix
 /// time `now_secs`.
 ///
@@ -151,14 +165,13 @@ fn auth_jwt_iat_exp(now_secs: u64, max_lifetime_secs: u64) -> (u64, u64) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
-
     use super::*;
     use crate::metrics::Metrics;
+    use crate::test_support::{mock_apns, mock_fcm};
     use serde::Deserialize;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
-    use wiremock::matchers::method;
+    use wiremock::matchers::{any, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -233,6 +246,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_provider_learns_when_a_push_expires() {
+        let server = MockServer::start().await;
+        let accept = Mock::given(any()).respond_with(ResponseTemplate::new(200));
+        accept.mount(&server).await;
+        let expiry = SystemTime::now() + Duration::from_secs(3600);
+        let mut apns = mock_apns();
+        apns.test_base_url = Some(server.uri());
+        apns.seed_token("token", expiry).await;
+        let mut fcm = mock_fcm();
+        fcm.test_fcm_api_base_url = Some(server.uri());
+        fcm.seed_token("token", expiry).await;
+
+        let expires_at = Instant::now() + Duration::from_secs(600);
+        apns.send("aabbcc", expires_at).await;
+        fcm.send("aabbcc", expires_at).await;
+
+        // APNs wants a point in time, and FCM the time that is left.
+        let requests = server.received_requests().await.unwrap();
+        let apns = requests[0].headers["apns-expiration"].to_str().unwrap();
+        let apns = apns.parse::<u64>().unwrap() - unix_seconds(SystemTime::now());
+        let fcm: serde_json::Value = requests[1].body_json().unwrap();
+        let fcm = fcm["message"]["android"]["ttl"].as_str().unwrap();
+        let fcm = fcm.strip_suffix('s').unwrap().parse().unwrap();
+        for seconds_left in [apns, fcm] {
+            assert!((540..=600).contains(&seconds_left), "{seconds_left}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_provider_that_does_not_answer_is_given_up() {
         let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = provider.local_addr().unwrap();
@@ -253,7 +295,13 @@ mod tests {
         for (scheme, was_sent) in [("http", true), ("https", false)] {
             apns.test_base_url = Some(format!("{scheme}://{address}"));
             fcm.test_fcm_api_base_url = Some(format!("{scheme}://{address}"));
-            let pushes = async { tokio::join!(apns.send("aabbcc"), fcm.send("aabbcc")) };
+            let pushes = async {
+                let expires_at = Instant::now();
+                tokio::join!(
+                    apns.send("aabbcc", expires_at),
+                    fcm.send("aabbcc", expires_at)
+                )
+            };
             // With a paused clock, the timeouts pass at once. It must not stop
             // before both have sent something, or connecting could time out.
             let pause = async {

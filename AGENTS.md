@@ -144,6 +144,7 @@ src/
 - Each push is a task until it ends. It has no request in progress while it waits for another try, so failed pushes do not hold up new ones
 - A lane knows its provider only through the `Provider` trait (push/mod.rs): how it writes a device token, and how to try once to send a push. The rest is the same code for every provider
 - The lane sends a failed push again until it is five minutes old, counted from when the lane accepted it. Clients only say what kind of failure it was, and push/retry.rs how long to wait. What the provider may already have is never sent again
+- A push is valid for 24 hours from when the lane accepted it. Every try tells the provider this same moment, so another try does not make it last longer
 - Every failed try counts against readiness at once, unless the provider only throttles the server or asks it to sign in again. If only pushes that were given up counted, an outage would show minutes late
 - Logs at most one warning a minute about failed pushes for each provider
 - Batch admission is atomic per lane; a full lane rejects only its own share, and the processor refunds those tokens' rate-limit charges
