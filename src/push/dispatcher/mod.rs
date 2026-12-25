@@ -350,12 +350,27 @@ mod tests {
     async fn answers_are_counted_and_logged_without_the_device_token() {
         let secret = "deadbeefdeadbeef";
         let server = MockServer::start().await;
-        // Every token says with which status its push is answered.
+        // Every token says with which status its push is answered. FCM could
+        // repeat the token wherever it sends text.
         let answer = move |request: &wiremock::Request| {
             let body = String::from_utf8_lossy(&request.body);
-            let request = format!("{}{body}", request.url.path());
-            let status = &request[request.find(secret).unwrap() - 4..][..4];
-            ResponseTemplate::new(status.parse::<u16>().unwrap())
+            let text = format!("{}{body}", request.url.path()).to_lowercase();
+            let token = &text[text.find(secret).unwrap() - 4..][..4 + secret.len()];
+            let status = token[..4].parse::<u16>().unwrap();
+            // Capital letters make it look like a code.
+            let code = token.to_uppercase();
+            let google = "type.googleapis.com/google";
+            let error = serde_json::json!({
+                "code": status,
+                "status": if status == 400 { "INVALID_ARGUMENT" } else { &text },
+                "message": text,
+                "details": [
+                    { "@type": "other", "errorCode": code, "reason": code },
+                    { "@type": format!("{google}.firebase.fcm.v1.FcmError"), "errorCode": token },
+                    { "@type": format!("{google}.rpc.ErrorInfo"), "reason": token },
+                ],
+            });
+            ResponseTemplate::new(status).set_body_json(serde_json::json!({ "error": error }))
         };
         Mock::given(any()).respond_with(answer).mount(&server).await;
         let metrics = Metrics::new().unwrap();
@@ -366,7 +381,7 @@ mod tests {
         for status in [200, 400, 403, 404, 408, 410, 429, 503] {
             let token = format!("{status:04}{secret}");
             tokens.push(apns(&hex::decode(&token).unwrap()));
-            tokens.push(fcm(token.as_bytes()));
+            tokens.push(fcm(token.to_uppercase().as_bytes()));
         }
         dispatcher.dispatch_tokens(&tokens).unwrap();
         dispatcher.wait_for_completion().await;
@@ -377,7 +392,7 @@ mod tests {
         );
         let log = log.text();
         assert!(log.contains("Sending APNs notification"), "{log}");
-        assert!(!log.contains(secret), "{log}");
+        assert!(!log.to_lowercase().contains(secret), "{log}");
 
         for platform in ["apns", "fcm"] {
             let sent = "transponder_push_success_total";
