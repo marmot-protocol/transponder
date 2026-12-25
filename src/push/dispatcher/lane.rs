@@ -4,11 +4,16 @@
 //! provider that cannot keep up does not use up the server's memory: one on the
 //! requests in progress, and one on all pushes, which also counts those that
 //! wait for their turn or for another try.
+//!
+//! A push that fails is sent again until it gets through or is too old. It waits
+//! longer each time, and takes up no request while it does.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, trace, warn};
@@ -21,7 +26,7 @@ use crate::crypto::Platform;
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::push::Provider;
-use crate::push::retry::{BackoffPermit, PushSendOutcome};
+use crate::push::retry::{Backoff, SendAttemptResult};
 
 /// Maximum concurrent outbound push requests per provider.
 pub(super) const MAX_CONCURRENT_PUSHES: usize = 100;
@@ -31,6 +36,17 @@ pub(super) const MAX_CONCURRENT_PUSHES: usize = 100;
 /// Each of them takes up memory and holds a decrypted device token, also while
 /// it waits for another try (#160). What does not fit is rejected.
 const MAX_PUSHES: usize = 10_000;
+
+/// How old a push can get before the lane does not try to send it anymore. That
+/// counts from when the lane accepts it, so all its waits are included.
+///
+/// Google asks senders to "set a maximum interval for dropping requests that are
+/// no longer timely". A push only tells an app to look for messages, and the
+/// next message sends another one.
+const MAX_AGE: Duration = Duration::from_secs(300);
+
+/// How long the log is quiet about a failing provider after a warning.
+const WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 /// One provider's part of the dispatcher.
 pub(super) struct Lane {
@@ -52,8 +68,9 @@ struct LaneState {
     /// Limits the pushes, each of which holds a permit until it ends.
     places: Arc<Semaphore>,
     /// Limits the requests in progress.
-    requests: Arc<Semaphore>,
+    requests: Semaphore,
     metrics: Metrics,
+    last_warning: Mutex<Option<Instant>>,
 }
 
 impl Lane {
@@ -77,8 +94,9 @@ impl Lane {
             platform: P::PLATFORM,
             health: DeliveryHealth::default(),
             places: Arc::new(Semaphore::new(MAX_PUSHES)),
-            requests: Arc::new(Semaphore::new(MAX_CONCURRENT_PUSHES)),
+            requests: Semaphore::new(MAX_CONCURRENT_PUSHES),
             metrics: metrics.clone(),
+            last_warning: Mutex::new(None),
         });
         let start = {
             let (provider, tasks) = (Arc::new(provider), tasks.clone());
@@ -86,7 +104,8 @@ impl Lane {
             move |token, place| {
                 let (provider, state, shutdown) =
                     (provider.clone(), state.clone(), shutdown.clone());
-                tasks.spawn(send(provider, state, token, place, shutdown));
+                let accepted = Instant::now();
+                tasks.spawn(send(provider, state, token, place, accepted, shutdown));
             }
         };
         Self {
@@ -184,48 +203,133 @@ async fn send<P: Provider>(
     lane: Arc<LaneState>,
     token: Zeroizing<String>,
     _place: OwnedSemaphorePermit,
+    accepted: Instant,
     shutdown: CancellationToken,
 ) {
     let _panics = CountPanic(&lane.metrics);
-    let mut permit = BackoffPermit::acquire(lane.requests.clone(), shutdown).await;
-    // Boxed, because thousands of pushes may wait for their turn.
-    let result = Box::pin(provider.send(token, Some(&mut permit))).await;
-    lane.record(result);
+    let platform = lane.platform.label();
+    let deadline = accepted + MAX_AGE;
+    let result = lane.deliver(&*provider, &token, deadline, &shutdown).await;
+    let duration = accepted.elapsed().as_secs_f64();
+    lane.metrics.observe_push_duration(platform, duration);
+    match result {
+        Ok(()) => {
+            trace!(platform, "push notification sent");
+            lane.metrics.record_push_success(platform);
+        }
+        Err(reason) => {
+            trace!(platform, reason, "push notification failed");
+            lane.metrics.record_push_failed(platform, reason);
+        }
+    }
 }
 
 impl LaneState {
-    /// Record how a push ended, and what that says about the provider.
-    fn record(&self, result: Result<PushSendOutcome>) {
+    /// Send a push, and send it again after failures that may pass. After the
+    /// `deadline` no more tries start.
+    ///
+    /// If it does not get through, returns the reason as the metrics name it.
+    async fn deliver<P: Provider>(
+        &self,
+        provider: &P,
+        token: &str,
+        deadline: Instant,
+        shutdown: &CancellationToken,
+    ) -> std::result::Result<(), &'static str> {
         let platform = self.platform.label();
-        let reason = match result {
-            Ok(PushSendOutcome::Sent) => {
-                self.health.record_processed();
-                trace!(platform, "push notification sent");
-                self.metrics.record_push_success(platform);
-                return;
+        let mut backoff = Backoff::default();
+        let mut signed_in_again = false;
+        // The kind of failure that is the reason for another try.
+        let mut failed_by = None;
+        loop {
+            let request = tokio::select! {
+                biased;
+                () = sleep_until(deadline) => {
+                    self.log_failure("too old before its turn came");
+                    return Err("expired");
+                }
+                request = self.requests.acquire() => request,
+            };
+            let request = request.expect("the semaphore is never closed");
+            if let Some(kind) = failed_by {
+                self.metrics.record_push_retry(platform, kind);
             }
-            // The provider let the server in and looked at the push.
-            Ok(PushSendOutcome::InvalidToken) => {
-                self.health.record_processed();
-                "invalid_token"
-            }
-            // The provider is reachable, so this is no outage.
-            Ok(PushSendOutcome::Throttled) => "throttled",
-            Ok(PushSendOutcome::RetriesExhausted) => {
+            // Boxed, because thousands of pushes may wait for their turn.
+            let result = Box::pin(provider.send(token)).await;
+            drop(request);
+
+            let failure = match result {
+                SendAttemptResult::Success(true) => {
+                    self.health.record_processed();
+                    return Ok(());
+                }
+                // The provider let the server in and looked at the push.
+                SendAttemptResult::Success(false) => {
+                    self.health.record_processed();
+                    return Err("invalid_token");
+                }
+                // There is nothing to wait for (#85).
+                SendAttemptResult::AuthRejected(error) if !signed_in_again => {
+                    self.log_failure(&error.to_string());
+                    failed_by = Some("provider");
+                    signed_in_again = true;
+                    continue;
+                }
+                // This includes credentials the provider does not accept.
+                SendAttemptResult::AuthRejected(error) | SendAttemptResult::Permanent(error) => {
+                    self.health.record_hard_failure();
+                    // The URL of an APNs request contains the device token
+                    // (#172). The client has removed it already. This makes sure
+                    // of it.
+                    self.log_failure(&error.redact_transport_url().to_string());
+                    return Err("error");
+                }
+                SendAttemptResult::Retriable(failure) => failure,
+            };
+
+            self.log_failure(&failure.error);
+            let reason = if failure.is_throttled() {
+                // The provider is reachable, so this is no outage.
+                "throttled"
+            } else {
                 self.health.record_hard_failure();
                 "retries_exhausted"
+            };
+            let wait = backoff.next(&failure);
+            if wait >= deadline.saturating_duration_since(Instant::now()) {
+                return Err(reason);
             }
-            // This includes credentials the provider does not accept.
-            Err(error) => {
-                self.health.record_hard_failure();
-                // The URL of an APNs request contains the device token (#172).
-                // The client has removed it already. This makes sure of it.
-                debug!(platform, error = %error.redact_transport_url(), "push send error");
-                "error"
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return Err(reason),
+                () = sleep(wait) => {}
             }
-        };
-        trace!(platform, reason, "push notification failed");
-        self.metrics.record_push_failed(platform, reason);
+            failed_by = Some(failure.status.map_or("transport", |_| "provider"));
+        }
+    }
+
+    /// Log why a try failed, but only once a minute as a warning. While a
+    /// provider fails, every push does, and anyone can cause pushes.
+    fn log_failure(&self, error: &str) {
+        let platform = self.platform.label();
+        if self.may_warn() {
+            warn!(
+                platform,
+                error, "Push failed (at most one such warning a minute)"
+            );
+        } else {
+            debug!(platform, error, "Push failed");
+        }
+    }
+
+    fn may_warn(&self) -> bool {
+        let last_warning = self.last_warning.lock();
+        let mut last_warning = last_warning.unwrap_or_else(PoisonError::into_inner);
+        let may_warn = last_warning.is_none_or(|last| last.elapsed() >= WARNING_INTERVAL);
+        if may_warn {
+            *last_warning = Some(Instant::now());
+        }
+        may_warn
     }
 }
 
@@ -261,14 +365,14 @@ impl Lane {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
+    use reqwest::{ResponseBuilderExt, StatusCode};
     use tokio::sync::{mpsc, oneshot};
-    use tokio::time::sleep;
 
     use super::*;
-    use crate::push::retry::{RetryConfig, SendAttemptResult, with_retry};
-    use crate::test_metrics::{counter_value, gauge_value};
+    use crate::push::retry::TemporaryFailure;
+    use crate::test_metrics::{
+        counter_value, gauge_value, histogram_sample_count, histogram_sample_sum,
+    };
     use crate::test_support::LogCapture;
 
     /// A provider whose requests the test answers. Dropping one makes it panic.
@@ -283,18 +387,10 @@ mod tests {
             Some(Zeroizing::new(hex::encode(device_token)))
         }
 
-        async fn send(
-            &self,
-            _device_token: Zeroizing<String>,
-            permit: Option<&mut BackoffPermit>,
-        ) -> Result<PushSendOutcome> {
-            let request = || async {
-                let (request, answer) = oneshot::channel();
-                self.0.send(request).unwrap();
-                answer.await.expect("the test dropped the request")
-            };
-            let config = RetryConfig::fcm();
-            with_retry(&config, "APNs", request, permit, Metrics::disabled()).await
+        async fn send(&self, _device_token: &str) -> SendAttemptResult {
+            let (request, answer) = oneshot::channel();
+            self.0.send(request).unwrap();
+            answer.await.expect("the test dropped the request")
         }
     }
 
@@ -306,19 +402,37 @@ mod tests {
         SendAttemptResult::Success(false)
     }
 
+    fn try_again(status: StatusCode, retry_after: Option<u64>) -> SendAttemptResult {
+        SendAttemptResult::Retriable(TemporaryFailure {
+            status: Some(status),
+            retry_after: retry_after.map(Duration::from_secs),
+            error: status.to_string(),
+        })
+    }
+
     fn try_again_in_a_minute() -> SendAttemptResult {
-        SendAttemptResult::Retriable {
-            status_code: 503,
-            retry_after: Some(Duration::from_secs(60)),
-        }
+        try_again(StatusCode::SERVICE_UNAVAILABLE, Some(60))
     }
 
     /// A push is not worth waiting that long, so it is given up.
-    fn try_again_in_an_hour(status_code: u16) -> SendAttemptResult {
-        SendAttemptResult::Retriable {
-            status_code,
-            retry_after: Some(Duration::from_secs(3600)),
-        }
+    fn try_again_in_an_hour() -> SendAttemptResult {
+        try_again(StatusCode::SERVICE_UNAVAILABLE, Some(3600))
+    }
+
+    fn throttled_for_an_hour() -> SendAttemptResult {
+        try_again(StatusCode::TOO_MANY_REQUESTS, Some(3600))
+    }
+
+    fn unavailable() -> SendAttemptResult {
+        try_again(StatusCode::SERVICE_UNAVAILABLE, None)
+    }
+
+    fn no_connection() -> SendAttemptResult {
+        SendAttemptResult::Retriable(TemporaryFailure {
+            status: None,
+            retry_after: None,
+            error: "no connection".to_string(),
+        })
     }
 
     fn wrong_credentials() -> SendAttemptResult {
@@ -341,7 +455,7 @@ mod tests {
     impl TestLane {
         fn open() -> Self {
             let (sender, requests) = mpsc::unbounded_channel();
-            let metrics = Metrics::new().unwrap();
+            let metrics = Metrics::new();
             let (tasks, shutdown) = (TaskTracker::new(), CancellationToken::new());
             Self {
                 lane: Lane::open(FakeProvider(sender), &tasks, &shutdown, &metrics),
@@ -396,6 +510,12 @@ mod tests {
         fn failed(&self, reason: &str) -> f64 {
             let labels = [("platform", "apns"), ("reason", reason)];
             counter_value(&self.metrics, "transponder_push_failed_total", &labels)
+        }
+
+        /// How many more tries pushes got because of failures of this kind.
+        fn retried(&self, kind: &str) -> f64 {
+            let labels = [("platform", "apns"), ("kind", kind)];
+            counter_value(&self.metrics, "transponder_push_retries_total", &labels)
         }
 
         /// How many pushes the queue did not take.
@@ -498,8 +618,8 @@ mod tests {
         for answer in [
             sent,
             invalid_token,
-            || try_again_in_an_hour(429),
-            || try_again_in_an_hour(503),
+            throttled_for_an_hour,
+            try_again_in_an_hour,
             wrong_credentials,
         ] {
             lane.queue(1).unwrap();
@@ -520,6 +640,94 @@ mod tests {
         assert_eq!(counter_value(&lane.metrics, panics, &[]), 0.0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_push_gets_through_after_failures_that_pass() {
+        let mut lane = TestLane::open();
+        lane.queue(1).unwrap();
+
+        assert_eq!(lane.answer(no_connection).await, 1);
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(lane.answer(unavailable).await, 1);
+        sleep(Duration::from_secs(13)).await;
+        assert_eq!(lane.answer(sent).await, 1);
+
+        assert!(lane.tasks.is_empty(), "the push should have ended");
+        assert_eq!(lane.retried("transport"), 1.0);
+        assert_eq!(lane.retried("provider"), 1.0);
+        let sent = "transponder_push_success_total";
+        assert_eq!(counter_value(&lane.metrics, sent, &[]), 1.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_push_is_sent_again_until_it_would_be_too_old() {
+        let mut lane = TestLane::open();
+        let start = Instant::now();
+        lane.queue(1).unwrap();
+        lane.tasks.close();
+
+        let mut tries = Vec::new();
+        loop {
+            tokio::select! {
+                () = lane.tasks.wait() => break,
+                Some(request) = lane.requests.recv() => {
+                    tries.push(start.elapsed());
+                    request.send(unavailable()).unwrap();
+                }
+            }
+        }
+
+        // The next one would come after 310 seconds or more.
+        let earliest = [0, 10, 30, 70, 150].map(Duration::from_secs);
+        assert_eq!(tries.len(), earliest.len(), "{tries:?}");
+        assert!(tries.iter().zip(&earliest).all(|(at, least)| at >= least));
+        assert_eq!(tries.last(), Some(&start.elapsed()), "it should end here");
+
+        // It is still one push.
+        assert_eq!(lane.retried("provider"), 4.0);
+        assert_eq!(lane.failed("retries_exhausted"), 1.0);
+        let duration = "transponder_push_request_duration_seconds";
+        assert_eq!(histogram_sample_count(&lane.metrics, duration, &[]), 1);
+        assert_eq!(
+            histogram_sample_sum(&lane.metrics, duration, &[]),
+            start.elapsed().as_secs_f64()
+        );
+    }
+
+    /// The provider answers so slowly that its turn does not come in time.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_that_is_too_old_gives_up_its_place_in_line() {
+        let mut lane = TestLane::open();
+        lane.queue(1).unwrap();
+        lane.answer(expired_credentials).await;
+        lane.answer(try_again_in_a_minute).await;
+        lane.queue(MAX_CONCURRENT_PUSHES).unwrap();
+        let in_progress = lane.requests().await;
+
+        sleep(MAX_AGE).await;
+
+        assert_eq!(lane.failed("expired"), 1.0);
+        assert_eq!(lane.gauges(), [0, 0], "only the requests should be left");
+        assert_eq!(lane.retried("provider"), 1.0, "it had only two tries");
+
+        // For these it would be their turn, but they are too old by now.
+        for request in in_progress {
+            request.send(expired_credentials()).unwrap();
+        }
+        assert!(lane.requests().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_push_gets_older_from_when_it_is_accepted() {
+        let mut lane = TestLane::open();
+        lane.queue(1).unwrap();
+        // The push has not run yet when this returns.
+        tokio::time::advance(MAX_AGE - Duration::from_secs(10)).await;
+
+        assert_eq!(lane.answer(unavailable).await, 1);
+
+        assert!(lane.tasks.is_empty(), "it is too old for another try");
+    }
+
     /// The client signs in again first, so there is nothing to wait for (#85).
     #[tokio::test(start_paused = true)]
     async fn a_push_with_expired_credentials_is_sent_once_more() {
@@ -530,6 +738,7 @@ mod tests {
             assert_eq!(lane.answer(expired_credentials).await, 1);
             assert_eq!(lane.answer(second_answer).await, 1);
         }
+        assert_eq!(lane.retried("provider"), 2.0);
         assert_eq!(lane.failed("error"), 1.0);
     }
 
@@ -538,15 +747,18 @@ mod tests {
         let mut lane = TestLane::open();
         assert!(lane.lane.is_delivering());
 
-        let outcomes: [(fn() -> SendAttemptResult, bool); 6] = [
-            (|| try_again_in_an_hour(503), false),
+        let outcomes: [(fn() -> SendAttemptResult, bool); 8] = [
+            // It counts at once, although these pushes get another try.
+            (try_again_in_a_minute, false),
             (sent, true),
-            (wrong_credentials, false),
+            (no_connection, false),
+            (sent, true),
             // A provider that asks to wait may or may not deliver.
-            (|| try_again_in_an_hour(429), false),
+            (throttled_for_an_hour, true),
+            (wrong_credentials, false),
+            (throttled_for_an_hour, false),
             // It processed the request, or it would not know that.
             (invalid_token, true),
-            (|| try_again_in_an_hour(429), true),
         ];
         for (step, (answer, is_delivering)) in outcomes.into_iter().enumerate() {
             let pushes = DELIVERY_FAILURE_STREAK_THRESHOLD as usize + 1;
@@ -556,17 +768,44 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_failed_push_is_logged_without_the_url_that_contains_the_token() {
-        let request = reqwest::Client::new().post("http://127.0.0.1:9/3/device/aabbcc");
-        let error = Error::Http(request.send().await.unwrap_err());
-        assert!(error.to_string().contains("aabbcc"));
+    /// Anyone can cause pushes, and would decide how much is logged.
+    #[tokio::test(start_paused = true)]
+    async fn failures_are_a_warning_only_once_a_minute() {
+        let mut lane = TestLane::open();
+        let log = LogCapture::start(tracing::Level::INFO);
 
+        for warnings in 1..=2 {
+            for _ in 0..3 {
+                lane.queue(1).unwrap();
+                lane.answer(try_again_in_an_hour).await;
+            }
+            let log = log.text();
+            assert_eq!(log.matches("WARN").count(), warnings, "{log}");
+            let error = "503 Service Unavailable";
+            assert_eq!(log.matches(error).count(), warnings, "{log}");
+
+            sleep(WARNING_INTERVAL).await;
+        }
+    }
+
+    /// The URL of an APNs request contains the device token (#172).
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_push_is_logged_without_the_url_that_contains_the_token() {
+        let url = "https://api.push.apple.com/3/device/aabbcc";
+        let answer = axum::http::Response::builder().url(url.parse().unwrap());
+        let answer = reqwest::Response::from(answer.status(500).body("").unwrap());
+        let error = Error::Http(answer.error_for_status().unwrap_err());
+        assert!(error.to_string().contains("aabbcc"));
+        let mut lane = TestLane::open();
         let log = LogCapture::start(tracing::Level::TRACE);
-        TestLane::open().lane.state.record(Err(error));
+
+        lane.queue(1).unwrap();
+        let request = lane.requests().await.remove(0);
+        request.send(SendAttemptResult::Permanent(error)).unwrap();
+        assert!(lane.requests().await.is_empty());
 
         let log = log.text();
-        assert!(log.contains("push send error"), "{log}");
+        assert!(log.contains("500 Internal Server Error"), "{log}");
         assert!(!log.contains("aabbcc"), "{log}");
     }
 

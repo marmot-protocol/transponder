@@ -500,7 +500,7 @@ The default bind address is `127.0.0.1:8080` so these unauthenticated endpoints 
 }
 ```
 
-Readiness probes are side-effect-free: they read a cached relay-status snapshot maintained by a background refresher instead of enumerating the relay pool per request. `relays_subscribed` is true only when at least one relay's live gift-wrap subscription has reached EOSE: a relay can stay connected after closing the subscription (for example `rate-limited`), and it delivers no triggers until Transponder re-subscribes. The `*_delivering` fields expose a passive per-provider signal derived from real send outcomes - a provider is reported as not delivering (and `/ready` returns 503) once its bounded failure score crosses the threshold. Authentication rejections, permanent errors, and exhausted retries increase the score; successful sends and definitive invalid-token responses decay it. Senders choose the device tokens, so an error about a token never increases the score. A server set up for the wrong app or Firebase project therefore stays ready; it shows as `invalid_token` push failures and as warnings in the log. Bounding the score keeps recovery time independent of outage duration. The signal never probes the providers, so with zero push traffic it retains its last observed state.
+Readiness probes are side-effect-free: they read a cached relay-status snapshot maintained by a background refresher instead of enumerating the relay pool per request. `relays_subscribed` is true only when at least one relay's live gift-wrap subscription has reached EOSE: a relay can stay connected after closing the subscription (for example `rate-limited`), and it delivers no triggers until Transponder re-subscribes. The `*_delivering` fields expose a passive per-provider signal derived from real send outcomes - a provider is reported as not delivering (and `/ready` returns 503) once its bounded failure score crosses the threshold. Every failed try increases the score, also when the push [is tried again](#failed-pushes) and gets through later; successful sends and definitive invalid-token responses decay it. A provider that only throttles the server (`429`), or asks it to sign in again, leaves it as it is. Senders choose the device tokens, so an error about a token never increases the score. A server set up for the wrong app or Firebase project therefore stays ready; it shows as `invalid_token` push failures and as warnings in the log. Bounding the score keeps recovery time independent of outage duration. The signal never probes the providers, so with zero push traffic it retains its last observed state.
 
 ## Metrics
 
@@ -562,10 +562,18 @@ A full limiter forgets the token unused for longest to make room for a new one, 
 | `transponder_push_concurrency_limit` | Gauge | `platform` | Maximum number of concurrent outbound push requests for the provider |
 | `transponder_push_queue_rejected_total` | Counter | - | Notifications rejected before admission because the push queue was full or the server was shutting down |
 | `transponder_push_dispatch_admission_duration_seconds` | Histogram | `outcome` | Time spent admitting notifications into the push dispatcher |
-| `transponder_push_retries_total` | Counter | `platform` | Push retry attempts |
-| `transponder_push_request_duration_seconds` | Histogram | `platform` | Push request duration |
+| `transponder_push_retries_total` | Counter | `platform`, `kind` | Further tries to send a push |
+| `transponder_push_request_duration_seconds` | Histogram | `platform` | Time from accepting a push to its end, including all waits |
 | `transponder_push_response_status_total` | Counter | `platform`, `status` | Push responses by HTTP status |
 | `transponder_auth_token_refreshes_total` | Counter | `service` | Auth token refreshes (JWT/OAuth) |
+
+Label values: `kind` = `transport` (there was no connection) or `provider` (the provider answered with an error). `reason` says why a push failed:
+
+- `invalid_token`: The device token is no longer in use, or belongs to another app.
+- `error`: The provider rejected the push for good, or did not answer.
+- `throttled`, `retries_exhausted`: The push [was given up](#failed-pushes) after the provider got too many requests, or after another failure.
+- `expired`: The push got too old before its turn came.
+- `invalid_encoding`, `unconfigured`: The push was never queued. Its provider cannot have issued the token, or is not configured.
 
 #### Relay Connections
 
@@ -644,6 +652,20 @@ Nostr Relays (ClearNet/Tor)
   APNs      FCM
 ```
 
+### Failed Pushes
+
+When APNs or FCM cannot take a push, Transponder tries again until the push is five minutes old. A push only tells an app to look for new messages, so it is not worth sending later than that.
+
+| What went wrong | Wait before the second try |
+|---|---|
+| No connection to the provider | 1 second |
+| An error on the provider's side (`408`, `425` or `5xx`) | 10 seconds |
+| Too many requests (`429`) | 60 seconds, unless the provider names a time |
+
+This wait at least doubles with every further try. If the provider asks for a longer one (`Retry-After`), that one counts instead. Transponder also adds up to a quarter at random, so that pushes that failed together do not come back together.
+
+A push is not sent again if the provider rejects it for good. The same goes for a request that got no answer: the provider may have taken the push, and the device could show it twice.
+
 ## Security Considerations
 
 ### Credential Management
@@ -698,6 +720,7 @@ To ignore repeated triggers and to limit rates, the server remembers a little ab
 - The key of the hashes is random, never leaves the process, and is a different one for each limiter and after every restart. Without it, a hash cannot be matched to a token.
 - The use counts say how many uses fell into each 10 seconds of the last minute of use and each 10 minutes of its last hour. The limits need this much: with coarser counts, a device that reached a limit would stay blocked for longer.
 - A cleanup runs every minute. It removes everything that is due, whatever the other traffic is.
+- A push that waits to be sent is held with its device token, but without anything about the trigger it came from. It waits [five minutes at most](#failed-pushes), and a last try can take another minute.
 
 ### Logging Security
 

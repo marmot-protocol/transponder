@@ -431,13 +431,7 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
     // landed there, so no separate load-time warning is needed here.
 
     // Initialize metrics (always present; recording gated by `enabled`).
-    let metrics = Metrics::new()
-        .map(|metrics| metrics.with_enabled(config.metrics.enabled))
-        .map_err(|error| {
-            error!(error = %error, "Failed to initialize metrics");
-            error
-        })
-        .context("Failed to initialize metrics")?;
+    let metrics = Metrics::new().with_enabled(config.metrics.enabled);
     if metrics.is_enabled() {
         metrics.init_server_info(env!("CARGO_PKG_VERSION"));
         info!("Metrics initialized");
@@ -1629,7 +1623,7 @@ mod tests {
 
         let mock = MockRelay::run().await.unwrap();
         let relay_url = mock.url().await;
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let relay_client = Arc::new(
             RelayClient::with_metrics(
                 Keys::generate(),

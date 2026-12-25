@@ -3,10 +3,10 @@
 //! Uses service account credentials for OAuth2 authentication.
 
 use std::sync::Once;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use reqwest::Client;
+use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, trace, warn};
 use zeroize::Zeroizing;
@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::push::Provider;
 use crate::push::auth::{AuthTokenGenerator, MintedToken, TokenAcquisitionError, TokenCache};
-use crate::push::retry::{self, BackoffPermit, PushSendOutcome, RetryConfig, SendAttemptResult};
+use crate::push::retry::{SendAttemptResult, TemporaryFailure};
 
 /// FCM OAuth2 token endpoint.
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -187,42 +187,23 @@ fn fcm_error_codes(error: &FcmError) -> String {
     codes.collect::<Vec<_>>().join(" ")
 }
 
-/// Classify an OAuth token HTTP-error response for retry handling.
+/// Read an answer to the OAuth token request that is not a success.
 ///
-/// A `408`, `425`, `429`, or `5xx` from the token endpoint is transient
-/// (retriable); every other status is a permanent OAuth rejection carrying
-/// only the status text (never the body — see [`oauth_failure_message`]).
-fn oauth_error_from_status(
-    status: reqwest::StatusCode,
-    retry_after: Option<Duration>,
-) -> TokenAcquisitionError {
-    if matches!(
-        status,
-        reqwest::StatusCode::REQUEST_TIMEOUT
-            | reqwest::StatusCode::TOO_EARLY
-            | reqwest::StatusCode::TOO_MANY_REQUESTS
-    ) || status.is_server_error()
-    {
-        TokenAcquisitionError::Retriable {
-            status_code: status.as_u16(),
-            retry_after,
-        }
-    } else {
-        TokenAcquisitionError::permanent(Error::Fcm(oauth_failure_message(status)))
+/// The error only names the status. Google's error bodies can repeat parts of
+/// the signed assertion, which must not reach the log.
+fn oauth_error_from_response(response: &Response) -> TokenAcquisitionError {
+    match TemporaryFailure::from_response(response) {
+        Some(failure) => temporary_oauth_error(failure),
+        None => TokenAcquisitionError::permanent(Error::Fcm(format!(
+            "OAuth token request failed: {}",
+            response.status()
+        ))),
     }
 }
 
-/// Classify an OAuth token transport failure as a retriable acquisition error.
-///
-/// The URL is stripped before logging: while the OAuth endpoint URL carries no
-/// device token, keeping the redaction uniform avoids leaking a hijacked
-/// `token_uri` and mirrors the send-path posture (issue #172).
-fn oauth_error_from_transport(err: reqwest::Error) -> TokenAcquisitionError {
-    debug!(error = %err.without_url(), "FCM OAuth token transport error");
-    TokenAcquisitionError::Retriable {
-        status_code: 0,
-        retry_after: None,
-    }
+fn temporary_oauth_error(failure: TemporaryFailure) -> TokenAcquisitionError {
+    let error = format!("OAuth token request failed: {}", failure.error);
+    TokenAcquisitionError::Retriable(TemporaryFailure { error, ..failure })
 }
 
 /// Maximum bytes read from the OAuth token success body before parsing.
@@ -343,13 +324,10 @@ impl AuthTokenGenerator for FcmTokenGenerator {
             .form(&request)
             .send()
             .await
-            .map_err(oauth_error_from_transport)?;
+            .map_err(|error| temporary_oauth_error(TemporaryFailure::without_answer(error)))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let retry_after = retry::retry_after_from_headers(response.headers());
-            debug!(status = %status, "FCM OAuth token request failed");
-            return Err(oauth_error_from_status(status, retry_after));
+            return Err(oauth_error_from_response(&response));
         }
 
         // Bounded, zeroizing read of the success body (issue #154).
@@ -357,16 +335,19 @@ impl AuthTokenGenerator for FcmTokenGenerator {
             match crate::push::parse_bounded_json_body(response, MAX_OAUTH_BODY_BYTES).await {
                 Ok(token_response) => token_response,
                 Err(crate::push::BoundedJsonBodyError::Read(error)) => {
-                    return Err(oauth_error_from_transport(error));
+                    return Err(temporary_oauth_error(TemporaryFailure::without_answer(
+                        error,
+                    )));
                 }
                 Err(
                     crate::push::BoundedJsonBodyError::TooLarge
                     | crate::push::BoundedJsonBodyError::Parse,
                 ) => {
-                    return Err(TokenAcquisitionError::Retriable {
-                        status_code: 200,
+                    return Err(temporary_oauth_error(TemporaryFailure {
+                        status: Some(StatusCode::OK),
                         retry_after: None,
-                    });
+                        error: "the answer holds no usable token".to_string(),
+                    }));
                 }
             };
 
@@ -396,10 +377,6 @@ pub struct FcmClient {
     /// Test-only override for the FCM v1 API base URL (scheme + host + port).
     #[cfg(test)]
     pub(crate) test_fcm_api_base_url: Option<String>,
-    /// Test-only override for [`RetryConfig::fcm`], so tests that exercise
-    /// retries for other contracts need not wait out production backoff.
-    #[cfg(test)]
-    pub(crate) test_retry_config: Option<RetryConfig>,
 }
 
 impl FcmClient {
@@ -458,8 +435,6 @@ impl FcmClient {
             other_platform_warning: Once::new(),
             #[cfg(test)]
             test_fcm_api_base_url: None,
-            #[cfg(test)]
-            test_retry_config: None,
         })
     }
 
@@ -495,14 +470,12 @@ impl FcmClient {
 
     /// Build the outbound request from a pre-built `FcmRequest` template.
     ///
-    /// The template (built once in `send_once`, outside the transport-retry
-    /// closure) borrows the device token from its zeroizing buffer via
+    /// The template borrows the device token from its zeroizing buffer via
     /// `FcmMessage<'a>` rather than copying it into an owned `String`
-    /// (issue #126/#198); a transport retry reuses the same template instead of
-    /// rebuilding the map/struct/token copy per attempt. reqwest still
-    /// serializes the token into a non-zeroized body buffer it owns; that
-    /// residual copy is the accepted #126 posture — the token cannot be
-    /// zeroized in the serialized HTTP body without reimplementing the client.
+    /// (issue #126). reqwest still serializes the token into a non-zeroized body
+    /// buffer it owns; that residual copy is the accepted #126 posture — the
+    /// token cannot be zeroized in the serialized HTTP body without
+    /// reimplementing the client.
     fn build_request(
         &self,
         url: &str,
@@ -594,29 +567,23 @@ impl FcmClient {
                 SendAttemptResult::Success(false)
             }
             (_, 401) => {
-                // Evict the rejected credential and ask the retry engine to
-                // retry once with a freshly minted one (issue #85).
+                // Evict the rejected credential and ask for one more try with a
+                // freshly minted one (issue #85).
                 self.token_cache
                     .invalidate_if_matches(access_token, Duration::ZERO)
                     .await;
-                debug!("FCM authentication error; will retry once with a fresh token");
                 SendAttemptResult::AuthRejected(Error::Fcm("Authentication error".to_string()))
             }
             (_, 403) => {
                 // Project or service-account authorization failure: a
                 // provider-wide configuration outage.
                 let codes = fcm_error_codes(error);
-                warn!(codes, "FCM permission denied");
                 SendAttemptResult::Permanent(Error::Fcm(format!(
                     "FCM permission denied: {codes} (check Cloud Messaging API enablement / service-account IAM)"
                 )))
             }
             _ => {
                 let codes = fcm_error_codes(error);
-                warn!(
-                    codes,
-                    "FCM rejected request (configuration or request error)"
-                );
                 SendAttemptResult::Permanent(Error::Fcm(format!("Bad request: {codes}")))
             }
         }
@@ -632,98 +599,24 @@ impl FcmClient {
         self.metrics
             .record_push_response_status("fcm", status.as_u16());
 
+        if let Some(failure) = TemporaryFailure::from_response(&response) {
+            return SendAttemptResult::Retriable(failure);
+        }
         match status.as_u16() {
             200 => {
                 debug!(status = status.as_u16(), "FCM notification accepted");
                 SendAttemptResult::Success(true)
             }
             400 | 401 | 403 | 404 => self.handle_rejection(response, access_token).await,
-            408 => {
-                // Request timeout - retriable. Honor Retry-After if present.
-                let retry_after = retry::retry_after_from_headers(response.headers());
-                debug!(status = %status, "FCM request timeout (retriable)");
-                SendAttemptResult::Retriable {
-                    status_code: 408,
-                    retry_after,
-                }
-            }
-            429 => {
-                // Rate limited - retriable
-                let retry_after = retry::retry_after_from_headers(response.headers());
-                SendAttemptResult::Retriable {
-                    status_code: 429,
-                    retry_after,
-                }
-            }
-            500..=599 => {
-                // Server error - retriable. FCM documents that
-                // 503 SERVICE_UNAVAILABLE responses include a Retry-After the
-                // caller is expected to honor, so reuse the same extraction.
-                let retry_after = retry::retry_after_from_headers(response.headers());
-                debug!(status = %status, "FCM server error (retriable)");
-                SendAttemptResult::Retriable {
-                    status_code: status.as_u16(),
-                    retry_after,
-                }
-            }
             _ => {
                 // Unknown statuses are provider/protocol errors, not evidence
                 // that the device token is dead. Keep them out of the
                 // invalid-token path so operators do not prune live tokens.
-                warn!(status = %status, "FCM unexpected response");
                 SendAttemptResult::Permanent(Error::Fcm(format!(
                     "Unexpected FCM response status: {status}"
                 )))
             }
         }
-    }
-
-    /// Send a single push notification attempt (one `with_retry` iteration).
-    ///
-    /// Builds the request template once, before the transport-retry closure,
-    /// so a transport retry reuses it rather than rebuilding the map/struct and
-    /// re-copying the device token per attempt (issue #198). Returns a
-    /// `SendAttemptResult` indicating success, a retriable error, an auth
-    /// rejection, or a permanent error.
-    async fn send_once(&self, device_token: &Zeroizing<String>) -> SendAttemptResult {
-        let project_id = match self.project_id() {
-            Ok(id) => id,
-            Err(e) => return SendAttemptResult::Permanent(e),
-        };
-        let url = self.fcm_messages_send_url(project_id);
-
-        let access_token = match self.get_access_token().await {
-            Ok(t) => t,
-            Err(e) => return e.into_send_attempt(),
-        };
-
-        // Build the request body template once, outside the transport-retry
-        // closure (issue #198). It borrows the device token from its zeroizing
-        // buffer (issue #126).
-        let request = Self::build_message(device_token.as_str());
-
-        let transport_retry = RetryConfig::transport();
-        let response = match retry::with_transport_retry(
-            &transport_retry,
-            "FCM",
-            || async {
-                self.build_request(&url, access_token.as_str(), &request)
-                    .send()
-                    .await
-                    // FCM's URL does not embed the device token (it lives in
-                    // the JSON body), but strip any URL uniformly with APNs so
-                    // transport errors never carry a target into logs (#172).
-                    .map_err(|e| Error::from(e).redact_transport_url())
-            },
-            &self.metrics,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => return SendAttemptResult::Permanent(e),
-        };
-
-        self.handle_response(response, access_token.as_str()).await
     }
 
     /// Check if the client is properly configured.
@@ -747,41 +640,21 @@ impl Provider for FcmClient {
     }
 
     /// Send a silent push notification.
-    ///
-    /// Retries transient failures (408, 429, 5xx) with exponential backoff
-    /// under [`RetryConfig::fcm`]: it honors `Retry-After`, waits at least 60
-    /// seconds after a `429` without one and at least 10 seconds before any
-    /// other retry, and drops the push once a retry would land past
-    /// [`retry::FCM_DELIVERY_DEADLINE`].
-    async fn send(
-        &self,
-        device_token: Zeroizing<String>,
-        permit: Option<&mut BackoffPermit>,
-    ) -> Result<PushSendOutcome> {
-        // Record one duration sample per logical push, across all retries, so
-        // push_request_duration_seconds counts notifications rather than HTTP
-        // attempts (issue #168). Per-attempt HTTP status stays in
-        // handle_response.
-        #[cfg(test)]
-        let retry_config = self
-            .test_retry_config
-            .clone()
-            .unwrap_or_else(RetryConfig::fcm);
-        #[cfg(not(test))]
-        let retry_config = RetryConfig::fcm();
-        let start = Instant::now();
-        let result = retry::with_retry(
-            &retry_config,
-            "FCM",
-            || self.send_once(&device_token),
-            permit,
-            self.metrics.clone(),
-        )
-        .await;
-        self.metrics
-            .observe_push_duration("fcm", start.elapsed().as_secs_f64());
-
-        result
+    async fn send(&self, device_token: &str) -> SendAttemptResult {
+        let url = match self.project_id() {
+            Ok(project_id) => self.fcm_messages_send_url(project_id),
+            Err(error) => return SendAttemptResult::Permanent(error),
+        };
+        let access_token = match self.get_access_token().await {
+            Ok(token) => token,
+            Err(error) => return error.into_send_attempt(),
+        };
+        let message = Self::build_message(device_token);
+        let request = self.build_request(&url, &access_token, &message);
+        match request.send().await {
+            Ok(response) => self.handle_response(response, &access_token).await,
+            Err(error) => SendAttemptResult::without_answer(error),
+        }
     }
 }
 
@@ -799,16 +672,6 @@ fn is_valid_fcm_token(token: &str) -> bool {
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
-}
-
-/// Build the bounded, non-sensitive error message for a failed OAuth token
-/// request.
-///
-/// Only the HTTP status is included. The raw provider body is intentionally
-/// omitted because Google OAuth error responses can echo assertion/JWT-related
-/// material, and embedding it verbatim risks leaking auth context into logs.
-fn oauth_failure_message(status: reqwest::StatusCode) -> String {
-    format!("OAuth token request failed: {status}")
 }
 
 fn validate_project_id(project_id: &str) -> Result<&str> {
@@ -866,8 +729,6 @@ impl FcmClient {
             other_project_warning: Once::new(),
             other_platform_warning: Once::new(),
             test_fcm_api_base_url: None,
-            #[cfg(test)]
-            test_retry_config: None,
         }
     }
 
@@ -897,18 +758,11 @@ impl FcmClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_metrics::{counter_value, histogram_sample_count};
     use crate::test_support::LogCapture;
     use wiremock::matchers::{body_partial_json, header, method, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const FCM_ERROR_DETAIL_TYPE: &str = "type.googleapis.com/google.firebase.fcm.v1.FcmError";
-
-    /// Production FCM backoff waits 10-60s; tests of other contracts use the
-    /// shared 100 ms curve instead. FCM retry timing is covered in `retry`.
-    fn fast_retry_config() -> RetryConfig {
-        RetryConfig::default()
-    }
 
     fn zeroizing_token(token: &str) -> Zeroizing<String> {
         Zeroizing::new(token.to_owned())
@@ -1016,61 +870,6 @@ mod tests {
 
         assert_borrowed_token(request.message.token);
         assert_eq!(request.message.token, "device-token-123");
-    }
-
-    #[test]
-    fn test_oauth_failure_message_omits_body_and_stays_bounded() {
-        // A hostile/buggy token endpoint could echo a huge body containing
-        // assertion/JWT material. The propagated error must contain only the
-        // status, never the body, and must not grow with the body size.
-        let status = reqwest::StatusCode::BAD_REQUEST;
-        let message = oauth_failure_message(status);
-
-        assert_eq!(message, "OAuth token request failed: 400 Bad Request");
-
-        // Independent of any provider body, the message length is a
-        // small constant bounded by the status text.
-        let secret = "leaked-assertion-jwt-".repeat(100_000);
-        assert!(!message.contains(&secret));
-        assert!(!message.contains("leaked-assertion-jwt"));
-        assert!(message.len() < 128);
-    }
-
-    #[tokio::test]
-    async fn test_oauth_failure_does_not_propagate_or_buffer_raw_body() {
-        // Regression: the OAuth failure path must not read the body nor embed
-        // raw provider content into the error. Drive a real response with an
-        // oversized, secret-bearing body through the same status-only error
-        // construction the failure path uses, then drop the response body
-        // unread.
-        let mock_server = MockServer::start().await;
-
-        let secret = "assertion-jwt-secret-".repeat(100_000);
-        let huge_body =
-            format!("{{\"error\":\"invalid_grant\",\"error_description\":\"{secret}\"}}");
-        assert!(huge_body.len() > 1_000_000);
-
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(400).set_body_string(huge_body.clone()))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let response = Client::new().post(mock_server.uri()).send().await.unwrap();
-
-        let status = response.status();
-        drop(response);
-        let error = Error::Fcm(oauth_failure_message(status));
-
-        let rendered = error.to_string();
-        assert!(rendered.contains("OAuth token request failed"));
-        assert!(rendered.contains("400"));
-        // No raw provider body leaks into the error, and it stays bounded
-        // regardless of the (huge) upstream body.
-        assert!(!rendered.contains(&secret));
-        assert!(!rendered.contains("assertion-jwt-secret"));
-        assert!(!rendered.contains("invalid_grant"));
-        assert!(rendered.len() < 128);
     }
 
     #[test]
@@ -1253,125 +1052,6 @@ mod tests {
         assert_eq!(response.status(), 404);
     }
 
-    #[tokio::test]
-    async fn test_handle_response_records_per_attempt_status_not_duration() {
-        // Metric layering (issue #168): handle_response records only the
-        // per-attempt response-status counter; the per-logical-push duration
-        // is recorded once in send(), so no duration sample comes from here.
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/v1/projects/.+/messages:send"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let metrics = Metrics::new().unwrap();
-        let config = FcmConfig {
-            enabled: true,
-            service_account_path: String::new(),
-            project_id: "test-project".to_string(),
-        };
-        let mut client = FcmClient::mock(config, false);
-        client.metrics = metrics.clone();
-
-        let response = Client::new()
-            .post(format!(
-                "{}/v1/projects/test-project/messages:send",
-                mock_server.uri()
-            ))
-            .send()
-            .await
-            .unwrap();
-
-        let result = client.handle_response(response, "test-access-token").await;
-
-        assert!(matches!(result, SendAttemptResult::Success(true)));
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_response_status_total",
-                &[("platform", "fcm"), ("status", "200")]
-            ),
-            1.0
-        );
-        assert!(
-            !metrics
-                .gather()
-                .iter()
-                .any(|family| family.name() == "transponder_push_request_duration_seconds"),
-            "handle_response must not observe the per-push duration histogram"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_send_records_one_duration_sample_per_logical_push_across_retries() {
-        // A logical push that succeeds after one 429 retry records exactly one
-        // duration sample (issue #168) and two per-attempt status counts.
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/v1/projects/.+/messages:send"))
-            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({
-                "error": { "code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED" }
-            })))
-            .up_to_n_times(1)
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/v1/projects/.+/messages:send"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let metrics = Metrics::new().unwrap();
-        let config = FcmConfig {
-            enabled: true,
-            service_account_path: String::new(),
-            project_id: "test-project".to_string(),
-        };
-        let mut client = FcmClient::mock(config, true);
-        client.metrics = metrics.clone();
-        client.test_fcm_api_base_url = Some(mock_server.uri());
-        client.test_retry_config = Some(fast_retry_config());
-        client
-            .seed_token("cached", SystemTime::now() + Duration::from_secs(3600))
-            .await;
-
-        let outcome = client
-            .send(zeroizing_token("device-token-123"), None)
-            .await
-            .unwrap();
-
-        assert_eq!(outcome, PushSendOutcome::Sent);
-        assert_eq!(
-            histogram_sample_count(
-                &metrics,
-                "transponder_push_request_duration_seconds",
-                &[("platform", "fcm")]
-            ),
-            1,
-            "duration must be sampled once per logical push, not per attempt"
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_response_status_total",
-                &[("platform", "fcm"), ("status", "429")]
-            ),
-            1.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_response_status_total",
-                &[("platform", "fcm"), ("status", "200")]
-            ),
-            1.0
-        );
-    }
-
     /// Drive `handle_response` against a mock server returning `status_code`
     /// with the given FCM error body, returning the classified result.
     async fn fcm_error_result_with_body(
@@ -1419,81 +1099,6 @@ mod tests {
             }),
         )
         .await
-    }
-
-    /// Drive `handle_response` against a mock server returning `status_code`
-    /// with an optional `retry-after` header, returning the classified result.
-    async fn fcm_status_result(status_code: u16, retry_after: Option<&str>) -> SendAttemptResult {
-        let mock_server = MockServer::start().await;
-        let mut template =
-            ResponseTemplate::new(status_code).set_body_string("Service Unavailable");
-        if let Some(value) = retry_after {
-            template = template.insert_header("retry-after", value);
-        }
-        Mock::given(method("POST"))
-            .and(path_regex(r"/v1/projects/.+/messages:send"))
-            .respond_with(template)
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let config = FcmConfig {
-            enabled: true,
-            service_account_path: String::new(),
-            project_id: "test-project".to_string(),
-        };
-        let client = FcmClient::mock(config, false);
-
-        let response = Client::new()
-            .post(format!(
-                "{}/v1/projects/test-project/messages:send",
-                mock_server.uri()
-            ))
-            .send()
-            .await
-            .unwrap();
-
-        client.handle_response(response, "test-access-token").await
-    }
-
-    #[tokio::test]
-    async fn test_handle_response_503_honors_retry_after_header() {
-        // FCM documents that 503 SERVICE_UNAVAILABLE responses include a
-        // Retry-After the caller is expected to honor.
-        let result = fcm_status_result(503, Some("120")).await;
-        assert!(matches!(
-            result,
-            SendAttemptResult::Retriable {
-                status_code: 503,
-                retry_after: Some(delay),
-            } if delay == Duration::from_secs(120)
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_handle_response_500_without_retry_after_is_retriable_without_hint() {
-        // A 5xx without a Retry-After stays retriable but carries no hint,
-        // preserving the default exponential-backoff behavior.
-        let result = fcm_status_result(500, None).await;
-        assert!(matches!(
-            result,
-            SendAttemptResult::Retriable {
-                status_code: 500,
-                retry_after: None,
-            }
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_handle_response_408_is_retriable() {
-        let result = fcm_status_result(408, None).await;
-        assert!(matches!(
-            result,
-            SendAttemptResult::Retriable {
-                status_code: 408,
-                retry_after: None,
-            }
-        ));
     }
 
     #[tokio::test]
@@ -1685,7 +1290,7 @@ mod tests {
     async fn test_handle_response_unexpected_status_is_permanent_error() {
         // Unknown statuses should surface as provider errors rather than being
         // counted as invalid device tokens.
-        let result = fcm_status_result(418, None).await;
+        let result = fcm_error_result(418, "").await;
         assert!(matches!(
             result,
             SendAttemptResult::Permanent(Error::Fcm(ref message))
@@ -2202,6 +1807,13 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("No project ID"));
     }
 
+    fn permanent_error(result: SendAttemptResult) -> String {
+        let SendAttemptResult::Permanent(error) = result else {
+            panic!("expected a permanent error, got {result:?}");
+        };
+        error.to_string()
+    }
+
     #[tokio::test]
     async fn test_send_without_project_id() {
         let config = FcmConfig {
@@ -2217,11 +1829,8 @@ mod tests {
             .seed_token("test-token", SystemTime::now() + Duration::from_secs(3600))
             .await;
 
-        let result = client
-            .send(zeroizing_token("test-device-token"), None)
-            .await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("No project ID"));
+        let error = permanent_error(client.send("test-device-token").await);
+        assert!(error.contains("No project ID"), "{error}");
     }
 
     #[tokio::test]
@@ -2234,16 +1843,8 @@ mod tests {
 
         let client = FcmClient::mock(config, false);
 
-        let result = client
-            .send(zeroizing_token("test-device-token"), None)
-            .await;
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Invalid FCM project ID")
-        );
+        let error = permanent_error(client.send("test-device-token").await);
+        assert!(error.contains("Invalid FCM project ID"), "{error}");
     }
 
     #[tokio::test]
@@ -2257,16 +1858,8 @@ mod tests {
         let mut client = FcmClient::mock(config, true);
         client.set_service_account_project_id("x/../../admin/v1");
 
-        let result = client
-            .send(zeroizing_token("test-device-token"), None)
-            .await;
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Invalid FCM project ID")
-        );
+        let error = permanent_error(client.send("test-device-token").await);
+        assert!(error.contains("Invalid FCM project ID"), "{error}");
     }
 
     #[tokio::test]
@@ -2280,16 +1873,8 @@ mod tests {
         // Client without service account - will fail to get access token
         let client = FcmClient::mock(config, false);
 
-        let result = client
-            .send(zeroizing_token("test-device-token"), None)
-            .await;
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("No service account")
-        );
+        let error = permanent_error(client.send("test-device-token").await);
+        assert!(error.contains("No service account"), "{error}");
     }
 
     #[test]
@@ -2623,51 +2208,7 @@ LTP/MQIxLydQxT4+jx2NBu0=
             other_project_warning: Once::new(),
             other_platform_warning: Once::new(),
             test_fcm_api_base_url: None,
-            #[cfg(test)]
-            test_retry_config: None,
         }
-    }
-
-    #[test]
-    fn test_oauth_token_http_status_classifies_transient_failures_as_retriable() {
-        for status_code in [408_u16, 425, 429, 500, 503] {
-            let status = reqwest::StatusCode::from_u16(status_code).unwrap();
-            let failure = oauth_error_from_status(status, None);
-            assert!(
-                matches!(
-                    failure,
-                    TokenAcquisitionError::Retriable {
-                        status_code: code,
-                        retry_after: None,
-                    } if code == status_code
-                ),
-                "status {status_code} should be retriable"
-            );
-        }
-    }
-
-    #[test]
-    fn test_oauth_token_http_status_classifies_permanent_oauth_failures() {
-        let status = reqwest::StatusCode::BAD_REQUEST;
-        let failure = oauth_error_from_status(status, None);
-        assert!(matches!(
-            failure,
-            TokenAcquisitionError::Permanent(Error::Fcm(ref message))
-                if message == "OAuth token request failed: 400 Bad Request"
-        ));
-    }
-
-    #[test]
-    fn test_oauth_token_http_status_honors_retry_after_for_503() {
-        let status = reqwest::StatusCode::SERVICE_UNAVAILABLE;
-        let failure = oauth_error_from_status(status, Some(Duration::from_secs(30)));
-        assert!(matches!(
-            failure,
-            TokenAcquisitionError::Retriable {
-                status_code: 503,
-                retry_after: Some(delay),
-            } if delay == Duration::from_secs(30)
-        ));
     }
 
     #[tokio::test]
@@ -2675,7 +2216,7 @@ LTP/MQIxLydQxT4+jx2NBu0=
         let mock_server = MockServer::start().await;
 
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(503).set_body_string("Service Unavailable"))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "30"))
             .expect(1)
             .mount(&mock_server)
             .await;
@@ -2683,14 +2224,20 @@ LTP/MQIxLydQxT4+jx2NBu0=
         let mut client = mock_client_with_rsa_service_account("test-project");
         client.set_test_oauth_token_url(mock_server.uri());
 
-        let result = client.get_access_token().await;
-        assert!(matches!(
-            result,
-            Err(TokenAcquisitionError::Retriable {
-                status_code: 503,
-                ..
-            })
-        ));
+        // The push that needs the token fails for the same reason.
+        let result = client.send("device-token").await;
+        let SendAttemptResult::Retriable(failure) = result else {
+            panic!("expected a temporary failure, got {result:?}");
+        };
+        let error = "OAuth token request failed: 503 Service Unavailable";
+        assert_eq!(
+            failure,
+            TemporaryFailure {
+                status: Some(StatusCode::SERVICE_UNAVAILABLE),
+                retry_after: Some(Duration::from_secs(30)),
+                error: error.to_string(),
+            }
+        );
     }
 
     #[tokio::test]
@@ -2909,10 +2456,8 @@ LTP/MQIxLydQxT4+jx2NBu0=
             let result = generator.mint().await;
             assert!(matches!(
                 result,
-                Err(TokenAcquisitionError::Retriable {
-                    status_code: 200,
-                    retry_after: None
-                })
+                Err(TokenAcquisitionError::Retriable(failure))
+                    if failure.status == Some(StatusCode::OK)
             ));
         }
     }
@@ -2941,10 +2486,7 @@ LTP/MQIxLydQxT4+jx2NBu0=
 
         assert!(matches!(
             result,
-            Err(TokenAcquisitionError::Retriable {
-                status_code: 0,
-                retry_after: None
-            })
+            Err(TokenAcquisitionError::Retriable(failure)) if failure.status.is_none()
         ));
     }
 
@@ -2960,10 +2502,7 @@ LTP/MQIxLydQxT4+jx2NBu0=
         let result = client.get_access_token().await;
         assert!(matches!(
             result,
-            Err(TokenAcquisitionError::Retriable {
-                status_code: 0,
-                retry_after: None,
-            })
+            Err(TokenAcquisitionError::Retriable(failure)) if failure.status.is_none()
         ));
     }
 
@@ -2983,81 +2522,11 @@ LTP/MQIxLydQxT4+jx2NBu0=
         let mut client = mock_client_with_rsa_service_account("test-project");
         client.set_test_oauth_token_url(mock_server.uri());
 
-        let result = client.get_access_token().await;
-        let TokenAcquisitionError::Permanent(Error::Fcm(message)) = result.unwrap_err() else {
-            panic!("expected permanent OAuth failure");
-        };
-        assert_eq!(message, "OAuth token request failed: 400 Bad Request");
-        assert!(!message.contains("invalid_grant"));
-        assert!(!message.contains(&secret));
-    }
-
-    #[tokio::test]
-    async fn test_send_retries_transient_oauth_failure_then_succeeds() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/v1/projects/.+/messages:send"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "name": "projects/test-project/messages/123456"
-            })))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(503).set_body_string("Service Unavailable"))
-            .expect(1)
-            .up_to_n_times(1)
-            .mount(&mock_server)
-            .await;
-
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "mock-access-token",
-                "expires_in": 3600,
-                "token_type": "Bearer"
-            })))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let mut client = mock_client_with_rsa_service_account("test-project");
-        client.set_test_oauth_token_url(mock_server.uri());
-        client.test_fcm_api_base_url = Some(mock_server.uri());
-        client.test_retry_config = Some(fast_retry_config());
-
-        let result = client.send(zeroizing_token("device-token-123"), None).await;
-        assert!(
-            result.is_ok(),
-            "expected success after OAuth retry: {result:?}"
+        // The push that needs the token fails for the same reason.
+        let error = permanent_error(client.send("device-token").await);
+        assert_eq!(
+            error,
+            "FCM error: OAuth token request failed: 400 Bad Request"
         );
-        assert_eq!(result.unwrap(), PushSendOutcome::Sent);
-    }
-
-    #[tokio::test]
-    async fn test_send_does_not_retry_permanent_oauth_failure() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                "error": "invalid_grant",
-                "error_description": "Invalid JWT Signature."
-            })))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let mut client = mock_client_with_rsa_service_account("test-project");
-        client.set_test_oauth_token_url(mock_server.uri());
-        client.test_fcm_api_base_url = Some(mock_server.uri());
-
-        let result = client.send(zeroizing_token("device-token-123"), None).await;
-        assert!(result.is_err(), "expected permanent OAuth failure");
-        let message = result.unwrap_err().to_string();
-        assert!(message.contains("OAuth token request failed"));
-        assert!(message.contains("400"));
-        assert!(!message.contains("invalid_grant"));
-        assert!(!message.contains("Invalid JWT Signature"));
     }
 }

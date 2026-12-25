@@ -899,7 +899,7 @@ mod tests {
             secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                 .expect("valid secret key");
         let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let metrics = Metrics::new().expect("metrics");
+        let metrics = Metrics::new();
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             Some(mock_apns()),
             None,
@@ -929,7 +929,7 @@ mod tests {
             secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                 .expect("valid secret key");
         let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let metrics = Metrics::new().expect("metrics");
+        let metrics = Metrics::new();
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             Some(mock_apns()),
             None,
@@ -1478,7 +1478,7 @@ mod tests {
             secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                 .expect("valid secret key");
         let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let metrics = Metrics::new().expect("metrics");
+        let metrics = Metrics::new();
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             Some(mock_apns()),
             Some(mock_fcm()),
@@ -2159,7 +2159,7 @@ mod tests {
             secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                 .expect("valid secret key");
         let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let metrics = Metrics::new().expect("metrics");
+        let metrics = Metrics::new();
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             None,
             Some(mock_fcm()),
@@ -2217,7 +2217,7 @@ mod tests {
             secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                 .expect("valid secret key");
         let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-        let metrics = Metrics::new().expect("metrics");
+        let metrics = Metrics::new();
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             None,
             Some(mock_fcm()),
@@ -3073,7 +3073,7 @@ mod tests {
                 secp256k1::SecretKey::from_slice(&server_keys.secret_key().to_secret_bytes())
                     .expect("valid secret key");
             let token_decryptor = TokenDecryptor::new(&mut secp_secret_key);
-            let metrics = Metrics::new().expect("metrics");
+            let metrics = Metrics::new();
             let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
                 Some(mock_apns()),
                 Some(mock_fcm()),

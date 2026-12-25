@@ -1,610 +1,111 @@
-//! Retry logic with exponential backoff for push notifications.
-//!
-//! Implements retry behavior for transient failures (429 rate limiting, 5xx server errors)
-//! with configurable exponential backoff and optional Retry-After header support.
+//! Whether a push that failed gets another try, and when.
 
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::sleep;
-use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use reqwest::{Response, StatusCode};
 
 use crate::error::Error;
-use crate::metrics::Metrics;
 
-/// Holds the dispatcher concurrency permit and the semaphore it came from, so
-/// that `with_retry` can release the in-flight slot during a backoff sleep and
-/// re-acquire it before the next attempt. This prevents sleeping retries from
-/// occupying concurrency slots that represent actual in-flight requests.
-pub struct BackoffPermit {
-    semaphore: Arc<Semaphore>,
-    permit: Option<OwnedSemaphorePermit>,
-    shutdown: CancellationToken,
-}
-
-impl BackoffPermit {
-    /// Wait for a concurrency permit of `semaphore`, which is never closed.
-    ///
-    /// Backoff sleeps are abandoned as soon as `shutdown` is cancelled.
-    /// Provider backoff can last minutes (FCM asks for at least 60 seconds
-    /// after a `429`), far longer than the graceful-shutdown timeout. The
-    /// dispatcher cancels this token when it starts to shut down, so a parked
-    /// retry is shed immediately instead of holding the drain open until its
-    /// sleep ends.
-    #[must_use]
-    pub async fn acquire(semaphore: Arc<Semaphore>, shutdown: CancellationToken) -> Self {
-        let mut permit = Self {
-            semaphore,
-            permit: None,
-            shutdown,
-        };
-        permit.reacquire().await;
-        permit
-    }
-
-    /// Sleep for `duration`, returning `false` if shutdown interrupted it.
-    async fn sleep_unless_shutdown(&self, duration: Duration) -> bool {
-        tokio::select! {
-            biased;
-            () = self.shutdown.cancelled() => false,
-            () = sleep(duration) => true,
-        }
-    }
-
-    /// Release the held permit (frees the in-flight slot for the sleep window).
-    fn release(&mut self) {
-        self.permit = None;
-    }
-
-    /// Re-acquire a permit before the next attempt. Awaits if all slots are busy.
-    async fn reacquire(&mut self) {
-        let permit = self.semaphore.clone().acquire_owned().await;
-        self.permit = Some(permit.expect("the semaphore is never closed"));
-    }
-}
-
-/// Default maximum number of retry attempts.
-pub const DEFAULT_MAX_RETRIES: u32 = 3;
-
-/// Maximum number of transport (connect-error) retry attempts.
-///
-/// Transport retries only cover pre-delivery `reqwest` connect failures (see
-/// [`with_transport_retry`]), so a single extra attempt is enough to ride out a
-/// transient connection blip without meaningfully extending worst-case
-/// permit-hold time. Kept intentionally smaller than [`DEFAULT_MAX_RETRIES`]
-/// and shared by every push provider so their connect-retry budgets stay
-/// consistent (see issue #99).
-pub const TRANSPORT_MAX_RETRIES: u32 = 1;
-
-/// Default initial backoff duration.
-pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
-
-/// Maximum backoff duration cap.
-pub const MAX_BACKOFF: Duration = Duration::from_secs(10);
-
-/// Cumulative upper bound on honored provider-supplied `Retry-After` base
-/// delay per logical push.
-///
-/// The header is provider/network-controlled input. Without a cumulative
-/// ceiling, a misbehaving or compromised endpoint could pin a send task —
-/// which holds a decrypted device token and an in-flight guard that blocks
-/// graceful-shutdown drain — across multiple retry sleeps for an arbitrary
-/// duration (issue #244). 60 seconds comfortably covers genuine provider
-/// backpressure (APNs/FCM hints are typically single-digit seconds) while
-/// bounding provider-controlled residency per logical push. Additive jitter is
-/// separate and bounded by `MAX_RETRY_JITTER` per retry. Deliberately larger
-/// than [`MAX_BACKOFF`], which only caps locally-computed exponential backoff.
-pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
-
-/// Minimum server-requested backoff duration.
-const MIN_RETRY_BACKOFF: Duration = DEFAULT_INITIAL_BACKOFF;
-
-/// Maximum randomized jitter applied to a retry sleep.
-const MAX_RETRY_JITTER: Duration = Duration::from_secs(1);
-
-/// FCM's minimum wait after a `429` that carries no `Retry-After`.
-///
-/// Google: "If no retry-after header is set, default to 60 seconds."
-pub const FCM_THROTTLE_INITIAL_BACKOFF: Duration = Duration::from_secs(60);
-
-/// FCM's minimum wait before retrying any other failed request.
-///
-/// Google: "Wait at least 10 seconds before retrying a failed request."
-pub const FCM_INITIAL_BACKOFF: Duration = Duration::from_secs(10);
-
-/// Largest single locally computed FCM backoff sleep.
-pub const FCM_MAX_BACKOFF: Duration = Duration::from_secs(240);
-
-/// How long an FCM push may keep retrying before it is no longer worth sending.
-///
-/// Google asks senders to "set a maximum interval for dropping requests that
-/// are no longer timely". A content-free wake is useful only while it is
-/// close to the message that caused it; the next message sends a fresh wake.
-/// Five minutes allows two throttled retries (60s, then 120s) or three
-/// server-error retries (10s, 20s, 40s). Only the waits between the tries count,
-/// not the time that a push spends in line for a request.
-pub const FCM_DELIVERY_DEADLINE: Duration = Duration::from_secs(300);
-
-/// Configuration for retry behavior.
-#[derive(Debug, Clone)]
-pub struct RetryConfig {
-    /// Maximum number of retry attempts.
-    pub max_retries: u32,
-    /// Initial backoff duration (doubles with each retry).
-    pub initial_backoff: Duration,
-    /// Initial backoff for a `429` that carries no `Retry-After`, doubling
-    /// with each retry. `None` uses [`Self::initial_backoff`].
-    pub throttle_initial_backoff: Option<Duration>,
-    /// Cap on a single locally computed backoff sleep.
-    pub max_backoff: Duration,
-    /// Total backoff a logical push may spend before it is dropped.
-    ///
-    /// When `Some`, a provider `Retry-After` is honored in full (never
-    /// shortened) and any retry whose sleep would take the cumulative wait
-    /// past this deadline is dropped instead of sent early. When `None`,
-    /// provider hints share the [`MAX_RETRY_AFTER`] budget and retries continue
-    /// on local backoff once it is spent.
-    pub delivery_deadline: Option<Duration>,
-}
-
-impl Default for RetryConfig {
-    fn default() -> Self {
-        Self {
-            max_retries: DEFAULT_MAX_RETRIES,
-            initial_backoff: DEFAULT_INITIAL_BACKOFF,
-            throttle_initial_backoff: None,
-            max_backoff: MAX_BACKOFF,
-            delivery_deadline: None,
-        }
-    }
-}
-
-impl RetryConfig {
-    /// Shared retry budget for transport (connect-error) retries.
-    ///
-    /// Every push provider uses this for [`with_transport_retry`] so their
-    /// pre-delivery connect-retry budgets stay consistent and permit-hold time
-    /// is bounded uniformly (see issue #99).
-    #[must_use]
-    pub const fn transport() -> Self {
-        Self {
-            max_retries: TRANSPORT_MAX_RETRIES,
-            initial_backoff: DEFAULT_INITIAL_BACKOFF,
-            throttle_initial_backoff: None,
-            max_backoff: MAX_BACKOFF,
-            delivery_deadline: None,
-        }
-    }
-
-    /// Provider retry policy for FCM HTTP v1 sends.
-    ///
-    /// Follows Google's published retry guidance: honor `Retry-After`, wait 60
-    /// seconds after a `429` without one, wait at least 10 seconds before any
-    /// other retry, back off exponentially with jitter, and drop requests that
-    /// are no longer timely (see [`FCM_DELIVERY_DEADLINE`]).
-    #[must_use]
-    pub const fn fcm() -> Self {
-        Self {
-            max_retries: DEFAULT_MAX_RETRIES,
-            initial_backoff: FCM_INITIAL_BACKOFF,
-            throttle_initial_backoff: Some(FCM_THROTTLE_INITIAL_BACKOFF),
-            max_backoff: FCM_MAX_BACKOFF,
-            delivery_deadline: Some(FCM_DELIVERY_DEADLINE),
-        }
-    }
-
-    /// Locally computed backoff before retry number `retry` (1-based).
-    fn fallback_backoff(&self, status_code: u16, retry: u32) -> Duration {
-        let initial = if status_code == 429 {
-            self.throttle_initial_backoff
-                .unwrap_or(self.initial_backoff)
-        } else {
-            self.initial_backoff
-        };
-        self.doubled_backoff(initial, retry)
-    }
-
-    fn doubled_backoff(&self, initial: Duration, retry: u32) -> Duration {
-        let factor = 2_u32.saturating_pow(retry.saturating_sub(1));
-        initial.saturating_mul(factor).min(self.max_backoff)
-    }
-}
-
-/// `408` and `429` are provider backpressure; everything else retriable is a
-/// provider fault.
-const fn is_throttle_status(status_code: u16) -> bool {
-    matches!(status_code, 408 | 429)
-}
-
-/// Outcome reported when a retriable failure is not retried again.
-const fn exhausted_outcome(status_code: u16) -> PushSendOutcome {
-    if is_throttle_status(status_code) {
-        PushSendOutcome::Throttled
-    } else {
-        PushSendOutcome::RetriesExhausted
-    }
-}
-
-/// Final outcome of a push send operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PushSendOutcome {
-    /// The push provider accepted the notification.
-    Sent,
-    /// The provider said that the device token is invalid or no longer in use.
-    InvalidToken,
-    /// Provider backpressure or request timeout exhausted the retry budget.
-    Throttled,
-    /// A transient provider failure consumed the bounded retry budget.
-    RetriesExhausted,
-}
-
-/// Result of a single send attempt.
+/// How a try to send a push ended.
 #[derive(Debug)]
-pub enum SendAttemptResult {
-    /// Request reached a terminal non-error state (`true` = sent,
-    /// `false` = invalid token).
+pub(crate) enum SendAttemptResult {
+    /// The provider looked at the push: `true` if it took it, `false` if the
+    /// device token is wrong or no longer in use.
     Success(bool),
-    /// Transient error that should be retried (429, 5xx).
-    Retriable {
-        /// The status code that triggered the retry.
-        status_code: u16,
-        /// Optional Retry-After duration from the response header.
-        retry_after: Option<Duration>,
-    },
-    /// The provider rejected the request's auth credential (an APNs `403`
-    /// with a provider-token `reason`, or an FCM `401`).
+    /// The push may get through later.
+    Retriable(TemporaryFailure),
+    /// The provider rejected the server's credential (an APNs `403` with a
+    /// provider-token `reason`, or an FCM `401`). The client has thrown it away,
+    /// so the next try uses a new one (#85).
+    AuthRejected(Error),
+    /// The push would fail again, or people could see it twice.
+    Permanent(Error),
+}
+
+impl SendAttemptResult {
+    /// The result of a push that got no answer.
     ///
-    /// The client has already invalidated the cached credential, so the next
-    /// attempt will mint a fresh one. [`with_retry`] allows exactly one
-    /// immediate retry per logical push for this variant (issue #85): a
-    /// transient rejection (clock skew, key rotation window) recovers with
-    /// the fresh credential, while a genuinely bad key fails again and
-    /// surfaces the carried error instead of looping.
-    AuthRejected(crate::error::Error),
-    /// Permanent error that should not be retried.
-    Permanent(crate::error::Error),
-}
-
-/// Execute an async operation with exponential backoff retry.
-///
-/// The `operation` closure should return a `SendAttemptResult` indicating
-/// whether to retry or return the result.
-///
-/// When `backoff_permit` is `Some`, the held concurrency permit is released
-/// for the duration of each backoff sleep and re-acquired before the next
-/// attempt. This keeps sleeping retries from occupying in-flight concurrency
-/// slots. Shutdown ends the sleep and the retry loop, which then returns
-/// [`PushSendOutcome::RetriesExhausted`] so the request is not mislabeled as an
-/// invalid token.
-#[must_use = "retry result indicates success/failure and should not be ignored"]
-pub async fn with_retry<F, Fut>(
-    config: &RetryConfig,
-    service_name: &str,
-    mut operation: F,
-    backoff_permit: Option<&mut BackoffPermit>,
-    metrics: Metrics,
-) -> crate::error::Result<PushSendOutcome>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = SendAttemptResult>,
-{
-    let mut retries = 0;
-    let mut retry_after_budget_remaining = MAX_RETRY_AFTER;
-    let mut waited = Duration::ZERO;
-    // One-shot budget for retrying after a provider auth rejection with a
-    // freshly minted credential (issue #85). Tracked separately from the
-    // transient-retry budget so an auth recovery does not consume (or get
-    // starved by) 429/5xx retries.
-    let mut auth_retry_used = false;
-    // Reborrow across loop iterations: `Option<&mut T>` is not `Copy`.
-    let mut backoff_permit = backoff_permit;
-
-    loop {
-        match operation().await {
-            SendAttemptResult::Success(true) => return Ok(PushSendOutcome::Sent),
-            SendAttemptResult::Success(false) => return Ok(PushSendOutcome::InvalidToken),
-            SendAttemptResult::AuthRejected(error) if !auth_retry_used => {
-                auth_retry_used = true;
-
-                metrics.record_push_retry(retry_metric_platform(service_name), "provider");
-
-                // Retry immediately: the rejection is not backpressure, and
-                // the client already evicted the rejected credential, so the
-                // next attempt mints a fresh one.
-                warn!(
-                    service = service_name,
-                    error = %error,
-                    "Provider rejected auth credential; retrying once with a freshly minted token"
-                );
-            }
-            SendAttemptResult::AuthRejected(error) => {
-                warn!(
-                    service = service_name,
-                    "Provider rejected a freshly minted auth credential; not retrying again"
-                );
-                return Err(error);
-            }
-            SendAttemptResult::Retriable {
-                status_code,
-                retry_after,
-            } if retries < config.max_retries => {
-                let retry = retries + 1;
-                let wait_duration = match config.delivery_deadline {
-                    Some(deadline) => {
-                        let remaining = deadline.saturating_sub(waited);
-                        let Some(wait) = deadline_sleep_duration(
-                            config,
-                            remaining,
-                            status_code,
-                            retry,
-                            retry_after,
-                        ) else {
-                            warn!(
-                                service = service_name,
-                                status_code = status_code,
-                                retries = retries,
-                                "Dropping push notification: next retry would miss its delivery deadline"
-                            );
-                            return Ok(exhausted_outcome(status_code));
-                        };
-                        wait
-                    }
-                    None => {
-                        // Honor provider-supplied Retry-After values, but floor
-                        // zero or tiny values, cap at MAX_RETRY_AFTER (untrusted
-                        // input), and jitter every sleep so concurrent failures
-                        // do not retry in synchronized waves. Locally-computed
-                        // exponential backoff is capped separately. The fallback
-                        // advances on every retry so repeated tiny Retry-After
-                        // values degrade gracefully once the header stops.
-                        let sleep_plan = retry_sleep_duration_with_budget(
-                            retry_after,
-                            config.fallback_backoff(status_code, retry),
-                            retry_after_budget_remaining,
-                        );
-                        retry_after_budget_remaining = retry_after_budget_remaining
-                            .saturating_sub(sleep_plan.retry_after_budget_used);
-                        sleep_plan.duration
-                    }
-                };
-                retries = retry;
-                waited = waited.saturating_add(wait_duration);
-
-                metrics.record_push_retry(retry_metric_platform(service_name), "provider");
-
-                warn!(
-                    service = service_name,
-                    status_code = status_code,
-                    retry = retries,
-                    max_retries = config.max_retries,
-                    backoff_ms = wait_duration.as_millis() as u64,
-                    "Retrying push notification"
-                );
-
-                // Release the in-flight slot during the backoff sleep so other
-                // requests can proceed, then re-acquire it before retrying.
-                if let Some(permit) = backoff_permit.as_deref_mut() {
-                    permit.release();
-                    if !permit.sleep_unless_shutdown(wait_duration).await {
-                        // Shutdown: shed this request without classifying it
-                        // as a dead device token.
-                        return Ok(PushSendOutcome::RetriesExhausted);
-                    }
-                    permit.reacquire().await;
-                } else {
-                    sleep(wait_duration).await;
-                }
-            }
-            SendAttemptResult::Retriable { status_code, .. } => {
-                warn!(
-                    service = service_name,
-                    status_code = status_code,
-                    retries = retries,
-                    "Max retries exceeded for push notification"
-                );
-                return Ok(exhausted_outcome(status_code));
-            }
-            SendAttemptResult::Permanent(e) => return Err(e),
+    /// If there was no connection, nothing was sent. After any other error the
+    /// provider may have taken the push, so it is not sent again.
+    pub(crate) fn without_answer(error: reqwest::Error) -> Self {
+        if error.is_connect() {
+            Self::Retriable(TemporaryFailure::without_answer(error))
+        } else {
+            Self::Permanent(Error::from(error).redact_transport_url())
         }
     }
 }
 
-/// Sleep before retry number `retry` under a delivery-deadline policy, or
-/// `None` when the provider's minimum wait does not fit in `remaining`.
-///
-/// A provider `Retry-After` is a minimum and is never shortened; it is floored
-/// at the provider's general retry curve so repeated tiny hints still back off
-/// exponentially (issue #269). Without a hint, a `429` uses the throttle curve
-/// (FCM: 60s, 120s, ...). Jitter is always additive here, because every base
-/// is a provider-requested minimum. It spans up to a quarter of the base, so a
-/// burst of throttled sends spreads its retries over seconds rather than
-/// retrying in one wave, but never pushes a retry that fits past the deadline.
-fn deadline_sleep_duration(
-    config: &RetryConfig,
-    remaining: Duration,
-    status_code: u16,
-    retry: u32,
-    retry_after: Option<Duration>,
-) -> Option<Duration> {
-    let base = match retry_after {
-        Some(hint) => hint.max(config.doubled_backoff(config.initial_backoff, retry)),
-        None => config.fallback_backoff(status_code, retry),
-    };
-    if base > remaining {
-        return None;
+/// A failure that may pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TemporaryFailure {
+    /// The status of the answer, if one came.
+    pub(crate) status: Option<StatusCode>,
+    /// How long the provider asks to wait at least.
+    pub(crate) retry_after: Option<Duration>,
+    /// What to write to the log.
+    pub(crate) error: String,
+}
+
+impl TemporaryFailure {
+    /// Returns `None` if the same request would get the same answer again.
+    pub(crate) fn from_response(response: &Response) -> Option<Self> {
+        let status = response.status();
+        let may_pass = status.is_server_error()
+            || matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS
+            );
+        may_pass.then(|| Self {
+            status: Some(status),
+            retry_after: retry_after_from_headers(response.headers()),
+            error: status.to_string(),
+        })
     }
-    let jitter = (base / 4).mul_f64(rand::random_range(0.0..1.0));
-    Some(base.saturating_add(jitter.min(remaining - base)))
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RetrySleepPlan {
-    duration: Duration,
-    retry_after_budget_used: Duration,
-}
-
-fn retry_sleep_base(
-    retry_after: Option<Duration>,
-    backoff: Duration,
-    retry_after_budget_remaining: Duration,
-) -> (Duration, bool, Duration) {
-    let fallback = backoff.min(MAX_BACKOFF);
-    match retry_after {
-        Some(Duration::ZERO) => (MIN_RETRY_BACKOFF.max(fallback), true, Duration::ZERO),
-        // Honor the provider hint, but clamp it: floored so a tiny value
-        // cannot produce hot-loop retries, and capped so an untrusted header
-        // cannot pin the task (and its decrypted token) arbitrarily long
-        // across the logical push (issue #244). The actual sleep still uses at
-        // least the current local fallback backoff, so persistently tiny
-        // non-zero hints degrade with the exponential curve (issue #269).
-        Some(server_delay) if retry_after_budget_remaining > Duration::ZERO => {
-            let provider_base = server_delay
-                .clamp(MIN_RETRY_BACKOFF, MAX_RETRY_AFTER)
-                .min(retry_after_budget_remaining);
-            (provider_base.max(fallback), true, provider_base)
-        }
-        // Once provider-controlled delay budget is spent, continue with local
-        // fallback backoff so the retry budget still behaves predictably.
-        Some(_) | None => (fallback, false, Duration::ZERO),
-    }
-}
-
-fn retry_sleep_duration_with_budget(
-    retry_after: Option<Duration>,
-    backoff: Duration,
-    retry_after_budget_remaining: Duration,
-) -> RetrySleepPlan {
-    let (base, retry_after_supplied, retry_after_budget_used) =
-        retry_sleep_base(retry_after, backoff, retry_after_budget_remaining);
-    let jitter = random_retry_jitter(base);
-    let duration = if retry_after_supplied {
-        // Retry-After is a provider-requested minimum, so jitter is additive:
-        // this may wait up to one bounded-jitter window longer, but never less.
-        base.saturating_add(jitter)
-    } else {
-        base.saturating_sub(jitter)
-    };
-    RetrySleepPlan {
-        duration,
-        retry_after_budget_used,
-    }
-}
-
-#[cfg(test)]
-fn retry_sleep_duration(retry_after: Option<Duration>, backoff: Duration) -> Duration {
-    retry_sleep_duration_with_budget(retry_after, backoff, MAX_RETRY_AFTER).duration
-}
-
-fn random_retry_jitter(base: Duration) -> Duration {
-    max_retry_jitter(base).mul_f64(rand::random_range(0.0..1.0))
-}
-
-fn max_retry_jitter(base: Duration) -> Duration {
-    // The jitter window is bounded, not a strict 50% multiplier at every size:
-    // large sleeps desynchronize within one second instead of stretching or
-    // shrinking by many seconds.
-    (base / 2).min(MAX_RETRY_JITTER)
-}
-
-/// Decide whether a transport (`reqwest`) error is safe to retry.
-///
-/// Only connection-establishment failures are retriable: when
-/// [`reqwest::Error::is_connect`] is true the request body was never sent to
-/// the provider, so retrying cannot produce a duplicate delivery of a
-/// non-idempotent POST. Any other transport error (read/timeout, response
-/// body, decode, etc.) may have occurred *after* the provider already accepted
-/// the request, so it must not be retried.
-fn should_retry_transport(err: &reqwest::Error) -> bool {
-    err.is_connect()
-}
-
-/// Execute an async transport operation with exponential backoff retry.
-///
-/// Only `Error::Http` failures whose underlying `reqwest::Error` is a
-/// connection-establishment error (see `should_retry_transport`) are
-/// retried. Restricting retries to pre-delivery connect errors avoids
-/// duplicating non-idempotent POSTs (a read/timeout error can fire *after*
-/// the provider already accepted the request) and bounds worst-case permit-hold
-/// time: post-connect hangs consume the full client timeout and are no longer
-/// multiplied by the transport retry budget. Any non-connect `Error::Http`,
-/// and any non-`Http` error, is returned immediately. The last transport error
-/// is returned once the retry budget is exhausted.
-///
-/// Transport-level retries are short connect-error retries and are
-/// intentionally not permit-suspended (no `BackoffPermit`), unlike
-/// [`with_retry`] which suspends the concurrency permit across provider
-/// 429/5xx backoff sleeps.
-#[must_use = "retry result indicates success/failure and should not be ignored"]
-pub async fn with_transport_retry<T, F, Fut>(
-    config: &RetryConfig,
-    service_name: &str,
-    mut operation: F,
-    metrics: &Metrics,
-) -> crate::error::Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = crate::error::Result<T>>,
-{
-    let mut retries = 0;
-    let mut backoff = config.initial_backoff;
-
-    loop {
-        match operation().await {
-            Ok(result) => return Ok(result),
-            Err(Error::Http(error))
-                if retries < config.max_retries && should_retry_transport(&error) =>
-            {
-                retries += 1;
-
-                metrics.record_push_retry(retry_metric_platform(service_name), "transport");
-
-                // A reqwest error can embed the request URL, and the APNs URL
-                // contains the raw device token; strip it before the error can
-                // reach any log sink (issue #172). The push clients already
-                // strip at the conversion site, but this keeps the retry
-                // engine safe regardless of caller discipline.
-                let error = error.without_url();
-                warn!(
-                    service = service_name,
-                    error = %error,
-                    retry = retries,
-                    max_retries = config.max_retries,
-                    backoff_ms = backoff.as_millis() as u64,
-                    "Retrying push transport error"
-                );
-
-                sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-            }
-            Err(Error::Http(error)) if should_retry_transport(&error) => {
-                // Strip any URL (which may embed a device token) before both
-                // logging and propagating the exhausted error (issue #172).
-                let error = error.without_url();
-                warn!(
-                    service = service_name,
-                    error = %error,
-                    retries = retries,
-                    "Max retries exceeded for push transport error"
-                );
-                return Err(Error::Http(error));
-            }
-            // Non-connect transport errors are not retriable: the provider may
-            // already have accepted the (non-idempotent) request, so return
-            // immediately without retrying. The URL is stripped so downstream
-            // logging of the propagated error cannot leak a device token
-            // (issue #172).
-            Err(error) => return Err(error.redact_transport_url()),
+    pub(crate) fn without_answer(error: reqwest::Error) -> Self {
+        Self {
+            status: None,
+            retry_after: None,
+            // The URL of an APNs request contains the device token (#172).
+            error: Error::from(error).redact_transport_url().to_string(),
         }
     }
+
+    /// Whether the provider says that it gets too many requests.
+    pub(crate) fn is_throttled(&self) -> bool {
+        self.status == Some(StatusCode::TOO_MANY_REQUESTS)
+    }
 }
 
-fn retry_metric_platform(service_name: &str) -> &'static str {
-    if service_name.eq_ignore_ascii_case("APNs") {
-        "apns"
-    } else {
-        "fcm"
+/// How long a push waits before its next try.
+#[derive(Debug, Default)]
+pub(crate) struct Backoff {
+    /// The last wait, not counting that the provider may have asked for more.
+    last: Duration,
+}
+
+impl Backoff {
+    /// The wait after `failure`.
+    ///
+    /// It at least doubles with every failure, so a provider that is down gets
+    /// fewer and fewer requests. If the provider asks for a longer one, that one
+    /// counts instead.
+    pub(crate) fn next(&mut self, failure: &TemporaryFailure) -> Duration {
+        let least = Duration::from_secs(match failure.status {
+            // The push was not sent, so the provider has nothing to recover from.
+            None => 1,
+            // Google: "starting with a minimum initial delay of 60 seconds".
+            Some(_) if failure.is_throttled() && failure.retry_after.is_none() => 60,
+            // Google: "Wait at least 10 seconds before retrying a failed
+            // request." Apple even suggests 15 minutes for its own errors, but
+            // a push is not worth sending that late.
+            Some(_) => 10,
+        });
+        self.last = least.max(self.last.saturating_mul(2));
+        let wait = self.last.max(failure.retry_after.unwrap_or_default());
+        // Pushes that failed together should not come back together.
+        wait.saturating_add(wait.mul_f64(rand::random_range(0.0..0.25)))
     }
 }
 
@@ -615,7 +116,7 @@ fn retry_metric_platform(service_name: &str) -> &'static str {
 /// converted to a delay relative to the current time; a date at or in the past
 /// clamps to [`Duration::ZERO`]. Returns `None` if the header is missing or
 /// matches neither form.
-pub fn parse_retry_after(header_value: Option<&str>) -> Option<Duration> {
+fn parse_retry_after(header_value: Option<&str>) -> Option<Duration> {
     parse_retry_after_at(header_value, SystemTime::now())
 }
 
@@ -638,15 +139,9 @@ fn parse_retry_after_at(header_value: Option<&str>, now: SystemTime) -> Option<D
     None
 }
 
-/// Extract and parse a `Retry-After` header from a response's headers.
-///
-/// Returns the parsed backpressure hint when the provider supplied a
-/// `Retry-After` value understood by [`parse_retry_after`], and `None`
-/// otherwise. Shared by the `429` and `5xx` handling arms of the push clients
-/// so a `503 SERVICE_UNAVAILABLE` with an explicit `Retry-After` is honored,
-/// not just a `429`.
-#[must_use]
-pub(crate) fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+/// The wait that the provider asks for in the `Retry-After` header, if
+/// [`parse_retry_after`] understands it.
+fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     headers
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
@@ -656,27 +151,89 @@ pub(crate) fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::Client;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
-    #[test]
-    fn test_default_config() {
-        let config = RetryConfig::default();
-        assert_eq!(config.max_retries, DEFAULT_MAX_RETRIES);
-        assert_eq!(config.initial_backoff, DEFAULT_INITIAL_BACKOFF);
+    fn response(status: u16, retry_after: Option<&str>) -> Response {
+        let mut response = axum::http::Response::builder().status(status);
+        if let Some(retry_after) = retry_after {
+            response = response.header("retry-after", retry_after);
+        }
+        response.body("").unwrap().into()
+    }
+
+    fn failure(status: u16, retry_after: Option<&str>) -> TemporaryFailure {
+        TemporaryFailure::from_response(&response(status, retry_after)).unwrap()
+    }
+
+    fn no_connection() -> TemporaryFailure {
+        TemporaryFailure {
+            status: None,
+            retry_after: None,
+            error: "no connection".to_string(),
+        }
     }
 
     #[test]
-    fn test_transport_config_is_shared_and_bounded() {
-        // Every push provider must share the same transport connect-retry
-        // budget so APNs and FCM stay consistent (issue #99). It is a single,
-        // small extra attempt and intentionally tighter than the default.
-        let config = RetryConfig::transport();
-        assert_eq!(config.max_retries, TRANSPORT_MAX_RETRIES);
-        assert_eq!(config.max_retries, 1);
-        assert!(config.max_retries < DEFAULT_MAX_RETRIES);
-        assert_eq!(config.initial_backoff, DEFAULT_INITIAL_BACKOFF);
+    fn only_some_answers_are_worth_another_try() {
+        for status in [408, 425, 429, 500, 502, 503, 504] {
+            let failure = failure(status, Some("120"));
+            assert_eq!(failure.status.unwrap().as_u16(), status);
+            assert_eq!(failure.retry_after, Some(Duration::from_secs(120)));
+            assert_eq!(failure.is_throttled(), status == 429);
+        }
+        assert_eq!(failure(503, None).retry_after, None);
+        assert_eq!(failure(503, None).error, "503 Service Unavailable");
+
+        for status in [200, 301, 400, 401, 403, 404, 410, 413] {
+            let failure = TemporaryFailure::from_response(&response(status, Some("120")));
+            assert_eq!(failure, None, "{status}");
+        }
+    }
+
+    #[test]
+    fn waits_double_unless_the_provider_asks_for_longer_ones() {
+        let server_error = || failure(503, None);
+        let throttled = || failure(429, None);
+        for (failures, waits) in [
+            ([(); 4].map(|()| no_connection()), [1, 2, 4, 8]),
+            ([(); 4].map(|()| server_error()), [10, 20, 40, 80]),
+            ([(); 4].map(|()| throttled()), [60, 120, 240, 480]),
+            ([(); 4].map(|()| failure(429, Some("30"))), [30, 30, 40, 80]),
+            // It could ask for no wait at all, again and again (#269).
+            ([(); 4].map(|()| failure(503, Some("0"))), [10, 20, 40, 80]),
+            // Another kind of failure does not start over, or make a leap.
+            (
+                [no_connection(), server_error(), server_error(), throttled()],
+                [1, 10, 20, 60],
+            ),
+            (
+                [server_error(), server_error(), server_error(), throttled()],
+                [10, 20, 40, 80],
+            ),
+        ] {
+            let mut backoff = Backoff::default();
+            for (failure, least) in failures.iter().zip(waits) {
+                let least = Duration::from_secs(least);
+                let wait = backoff.next(failure);
+                assert!(
+                    least <= wait && wait <= least * 5 / 4,
+                    "{wait:?} instead of {least:?} after {failures:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pushes_that_failed_together_do_not_come_back_together() {
+        let wait = || Backoff::default().next(&no_connection());
+        let first = wait();
+        assert!((0..100).any(|_| wait() != first));
+    }
+
+    #[test]
+    fn the_provider_can_ask_for_any_wait() {
+        let forever = failure(503, Some(&u64::MAX.to_string()));
+        let wait = Backoff::default().next(&forever);
+        assert!(wait >= Duration::from_secs(u64::MAX));
     }
 
     #[test]
@@ -765,824 +322,5 @@ mod tests {
 
         headers.insert("retry-after", "not-a-number".parse().unwrap());
         assert_eq!(retry_after_from_headers(&headers), None);
-    }
-
-    fn assert_duration_between(actual: Duration, min: Duration, max: Duration) {
-        assert!(
-            actual >= min && actual <= max,
-            "expected {actual:?} to be between {min:?} and {max:?}"
-        );
-    }
-
-    #[test]
-    fn test_retry_sleep_duration_honors_retry_after_above_max_backoff() {
-        let sleep = retry_sleep_duration(Some(Duration::from_secs(60)), Duration::from_millis(100));
-
-        assert_duration_between(sleep, Duration::from_secs(60), Duration::from_secs(61));
-    }
-
-    #[test]
-    fn test_retry_sleep_duration_floors_zero_retry_after() {
-        let sleep = retry_sleep_duration(Some(Duration::ZERO), Duration::from_millis(1));
-
-        assert_duration_between(
-            sleep,
-            MIN_RETRY_BACKOFF,
-            MIN_RETRY_BACKOFF + max_retry_jitter(MIN_RETRY_BACKOFF),
-        );
-    }
-
-    #[test]
-    fn test_retry_sleep_duration_uses_fallback_backoff_when_retry_after_is_zero() {
-        let sleep = retry_sleep_duration(Some(Duration::ZERO), Duration::from_millis(400));
-        assert_duration_between(
-            sleep,
-            Duration::from_millis(400),
-            Duration::from_millis(600),
-        );
-
-        let capped_sleep = retry_sleep_duration(Some(Duration::ZERO), Duration::from_secs(60));
-        assert_duration_between(capped_sleep, MAX_BACKOFF, MAX_BACKOFF + MAX_RETRY_JITTER);
-    }
-
-    #[test]
-    fn test_retry_sleep_duration_tiny_nonzero_retry_after_uses_fallback_backoff() {
-        let sleep = retry_sleep_duration(Some(Duration::from_millis(1)), Duration::from_secs(60));
-
-        assert_duration_between(sleep, MAX_BACKOFF, MAX_BACKOFF + MAX_RETRY_JITTER);
-    }
-
-    #[test]
-    fn test_tiny_retry_after_counts_only_provider_floor_against_budget() {
-        let sleep = retry_sleep_duration_with_budget(
-            Some(Duration::from_millis(1)),
-            Duration::from_secs(60),
-            MAX_RETRY_AFTER,
-        );
-
-        assert_eq!(sleep.retry_after_budget_used, MIN_RETRY_BACKOFF);
-        assert_duration_between(sleep.duration, MAX_BACKOFF, MAX_BACKOFF + MAX_RETRY_JITTER);
-    }
-
-    #[test]
-    fn test_retry_sleep_duration_jitters_fallback_between_window_and_base() {
-        let sleep = retry_sleep_duration(None, Duration::from_millis(100));
-
-        assert_duration_between(sleep, Duration::from_millis(50), Duration::from_millis(100));
-    }
-
-    #[test]
-    fn test_retry_after_jitter_never_retries_before_server_delay() {
-        let server_delay = Duration::from_millis(100);
-        let sleep = retry_sleep_duration(Some(server_delay), Duration::from_millis(1));
-
-        assert_duration_between(
-            sleep,
-            server_delay,
-            server_delay + max_retry_jitter(server_delay),
-        );
-    }
-
-    #[test]
-    fn test_retry_jitter_is_capped() {
-        assert_eq!(
-            max_retry_jitter(Duration::from_millis(100)),
-            Duration::from_millis(50)
-        );
-        assert_eq!(max_retry_jitter(Duration::from_secs(10)), MAX_RETRY_JITTER);
-    }
-
-    #[test]
-    fn test_retry_sleep_duration_caps_exponential_backoff() {
-        let sleep = retry_sleep_duration(None, Duration::from_secs(60));
-
-        assert_duration_between(sleep, MAX_BACKOFF - MAX_RETRY_JITTER, MAX_BACKOFF);
-    }
-
-    #[test]
-    fn test_retry_sleep_duration_caps_untrusted_retry_after() {
-        // A hostile/misbehaving provider sends `Retry-After: 86400`. The
-        // honored delay must clamp to MAX_RETRY_AFTER (plus at most one
-        // additive jitter window), not pin the task for a day (issue #162).
-        let sleep = retry_sleep_duration(
-            Some(Duration::from_secs(86_400)),
-            Duration::from_millis(100),
-        );
-
-        assert_duration_between(sleep, MAX_RETRY_AFTER, MAX_RETRY_AFTER + MAX_RETRY_JITTER);
-    }
-
-    #[test]
-    fn test_retry_sleep_duration_honors_retry_after_at_cap_boundary() {
-        // A Retry-After exactly at the cap is honored unchanged.
-        let sleep = retry_sleep_duration(Some(MAX_RETRY_AFTER), Duration::from_millis(100));
-
-        assert_duration_between(sleep, MAX_RETRY_AFTER, MAX_RETRY_AFTER + MAX_RETRY_JITTER);
-    }
-
-    #[test]
-    fn test_retry_after_budget_is_cumulative_per_logical_push() {
-        let first = retry_sleep_duration_with_budget(
-            Some(MAX_RETRY_AFTER),
-            Duration::from_millis(100),
-            MAX_RETRY_AFTER,
-        );
-        assert_eq!(first.retry_after_budget_used, MAX_RETRY_AFTER);
-        assert_duration_between(
-            first.duration,
-            MAX_RETRY_AFTER,
-            MAX_RETRY_AFTER + MAX_RETRY_JITTER,
-        );
-
-        let second = retry_sleep_duration_with_budget(
-            Some(MAX_RETRY_AFTER),
-            Duration::from_millis(200),
-            MAX_RETRY_AFTER.saturating_sub(first.retry_after_budget_used),
-        );
-        assert_eq!(second.retry_after_budget_used, Duration::ZERO);
-        assert_duration_between(
-            second.duration,
-            Duration::from_millis(100),
-            Duration::from_millis(200),
-        );
-    }
-
-    #[test]
-    fn test_retry_after_budget_honors_only_remaining_provider_delay() {
-        let remaining = Duration::from_secs(5);
-        let sleep = retry_sleep_duration_with_budget(
-            Some(MAX_RETRY_AFTER),
-            Duration::from_millis(100),
-            remaining,
-        );
-
-        assert_eq!(sleep.retry_after_budget_used, remaining);
-        assert_duration_between(sleep.duration, remaining, remaining + MAX_RETRY_JITTER);
-    }
-
-    #[tokio::test]
-    async fn test_with_retry_auth_retry_budget_is_separate_from_transient_budget() {
-        // An auth retry must not consume the transient 429/5xx budget: after
-        // the one-shot auth recovery, the full transient budget still applies.
-        let config = RetryConfig {
-            max_retries: 2,
-            initial_backoff: Duration::from_millis(1),
-            ..RetryConfig::default()
-        };
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-
-        let result = with_retry(
-            &config,
-            "test",
-            || {
-                let count = attempt_count_clone.clone();
-                async move {
-                    let attempts = count.fetch_add(1, Ordering::SeqCst) + 1;
-                    match attempts {
-                        1 => SendAttemptResult::AuthRejected(crate::error::Error::Apns(
-                            "Authentication error: ExpiredProviderToken".to_string(),
-                        )),
-                        2 | 3 => SendAttemptResult::Retriable {
-                            status_code: 503,
-                            retry_after: None,
-                        },
-                        _ => SendAttemptResult::Success(true),
-                    }
-                }
-            },
-            None,
-            Metrics::disabled(),
-        )
-        .await;
-
-        // 1 auth-rejected attempt + 1 fresh attempt + 2 transient retries.
-        assert_eq!(result.unwrap(), PushSendOutcome::Sent);
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 4);
-    }
-
-    #[tokio::test]
-    async fn test_with_transport_retry_redacts_url_from_exhausted_connect_error() {
-        // The APNs request URL embeds the raw device token. When transport
-        // retries exhaust, the propagated (and logged) error must not carry
-        // the URL (issue #172).
-        let config = RetryConfig {
-            max_retries: 1,
-            initial_backoff: Duration::from_millis(1),
-            ..RetryConfig::default()
-        };
-        let client = Client::new();
-        let metrics = Metrics::disabled();
-
-        let result: crate::error::Result<bool> = with_transport_retry(
-            &config,
-            "test",
-            || {
-                let client = client.clone();
-                async move {
-                    let error = client
-                        .post("http://127.0.0.1:9/3/device/aabbccddeeff00112233")
-                        .send()
-                        .await
-                        .unwrap_err();
-                    assert!(error.is_connect());
-                    // Deliberately convert WITHOUT stripping the URL to prove
-                    // the retry engine redacts even without caller discipline.
-                    Err(Error::from(error))
-                }
-            },
-            &metrics,
-        )
-        .await;
-
-        let error = result.unwrap_err();
-        let rendered = error.to_string();
-        assert!(matches!(error, Error::Http(_)));
-        assert!(
-            !rendered.contains("aabbccddeeff00112233"),
-            "device token leaked into transport error display: {rendered}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_with_transport_retry_redacts_url_from_non_retriable_error() {
-        // Non-connect transport errors return through the terminal arm; the
-        // URL (which may embed a device token) must be stripped there too.
-        let config = RetryConfig {
-            max_retries: 3,
-            initial_backoff: Duration::from_millis(1),
-            ..RetryConfig::default()
-        };
-        let client = Client::new();
-        let metrics = Metrics::disabled();
-
-        let result: crate::error::Result<bool> = with_transport_retry(
-            &config,
-            "test",
-            || {
-                let client = client.clone();
-                async move {
-                    let error = client
-                        .post("ftp://example.invalid/3/device/aabbccddeeff00112233")
-                        .send()
-                        .await
-                        .unwrap_err();
-                    assert!(!error.is_connect());
-                    Err(Error::from(error))
-                }
-            },
-            &metrics,
-        )
-        .await;
-
-        let error = result.unwrap_err();
-        let rendered = error.to_string();
-        assert!(matches!(error, Error::Http(_)));
-        assert!(
-            !rendered.contains("aabbccddeeff00112233"),
-            "device token leaked into transport error display: {rendered}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_with_retry_success_after_retries() {
-        let config = RetryConfig {
-            max_retries: 3,
-            initial_backoff: Duration::from_millis(1), // Very short for testing
-            ..RetryConfig::default()
-        };
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-
-        let result = with_retry(
-            &config,
-            "test",
-            || {
-                let count = attempt_count_clone.clone();
-                async move {
-                    let attempts = count.fetch_add(1, Ordering::SeqCst) + 1;
-                    if attempts < 3 {
-                        SendAttemptResult::Retriable {
-                            status_code: 429,
-                            retry_after: None,
-                        }
-                    } else {
-                        SendAttemptResult::Success(true)
-                    }
-                }
-            },
-            None,
-            Metrics::disabled(),
-        )
-        .await;
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), PushSendOutcome::Sent);
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn test_with_retry_max_retries_exceeded() {
-        let config = RetryConfig {
-            max_retries: 2,
-            initial_backoff: Duration::from_millis(1),
-            ..RetryConfig::default()
-        };
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-
-        let result = with_retry(
-            &config,
-            "test",
-            || {
-                let count = attempt_count_clone.clone();
-                async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    SendAttemptResult::Retriable {
-                        status_code: 503,
-                        retry_after: None,
-                    }
-                }
-            },
-            None,
-            Metrics::disabled(),
-        )
-        .await;
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), PushSendOutcome::RetriesExhausted);
-        // Initial attempt + max_retries = 1 + 2 = 3
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn test_with_retry_uses_retry_after_header() {
-        let config = RetryConfig {
-            max_retries: 1,
-            initial_backoff: Duration::from_millis(1),
-            ..RetryConfig::default()
-        };
-
-        let start = std::time::Instant::now();
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-
-        let _ = with_retry(
-            &config,
-            "test",
-            || {
-                let count = attempt_count_clone.clone();
-                async move {
-                    let attempts = count.fetch_add(1, Ordering::SeqCst) + 1;
-                    if attempts == 1 {
-                        SendAttemptResult::Retriable {
-                            status_code: 429,
-                            retry_after: Some(Duration::from_millis(10)),
-                        }
-                    } else {
-                        SendAttemptResult::Success(true)
-                    }
-                }
-            },
-            None,
-            Metrics::disabled(),
-        )
-        .await;
-
-        let elapsed = start.elapsed();
-        // Should have honored the provider hint without falling into the
-        // default 100ms floor used for sub-floor Retry-After values.
-        assert!(elapsed < Duration::from_secs(1));
-    }
-
-    /// Wait until `count` reaches at least `expected`, yielding to the scheduler
-    /// in a bounded loop.
-    ///
-    /// A paused-clock test can require more than one scheduler pass for a
-    /// spawned task to cross a fired timer boundary and run its next attempt —
-    /// especially under coverage instrumentation, where scheduling is slower and
-    /// perturbed — so a single `yield_now` is not a reliable synchronization
-    /// point. The retry task runs from "sleep fires" through incrementing the
-    /// counter to re-parking on the next sleep in a single poll (no intermediate
-    /// await), so observing the incremented count does not race ahead of the
-    /// task re-parking. The iteration cap prevents a hang if progress never
-    /// happens.
-    async fn wait_for_attempt_count(count: &AtomicU32, expected: u32) {
-        for _ in 0..10_000 {
-            if count.load(Ordering::SeqCst) >= expected {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!(
-            "timed out waiting for attempt_count to reach {expected}; last observed {}",
-            count.load(Ordering::SeqCst)
-        );
-    }
-
-    #[tokio::test]
-    async fn test_with_retry_repeated_retry_after_zero_sleeps_before_each_retry() {
-        tokio::time::pause();
-
-        let config = RetryConfig {
-            max_retries: 3,
-            initial_backoff: Duration::from_millis(100),
-            ..RetryConfig::default()
-        };
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-
-        let task = tokio::spawn(async move {
-            with_retry(
-                &config,
-                "test",
-                || {
-                    let count = attempt_count_clone.clone();
-                    async move {
-                        let attempt = count.fetch_add(1, Ordering::SeqCst) + 1;
-                        if attempt <= 3 {
-                            SendAttemptResult::Retriable {
-                                status_code: 429,
-                                retry_after: Some(Duration::ZERO),
-                            }
-                        } else {
-                            SendAttemptResult::Success(true)
-                        }
-                    }
-                },
-                None,
-                Metrics::disabled(),
-            )
-            .await
-        });
-
-        wait_for_attempt_count(&attempt_count, 1).await;
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 1);
-        assert!(!task.is_finished());
-
-        // First Retry-After: 0 sleep is floored to at least 100ms, then can add
-        // up to 50ms of jitter. It must not retry before the floor elapses.
-        tokio::time::advance(Duration::from_millis(99)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 1);
-
-        tokio::time::advance(Duration::from_millis(51)).await;
-        wait_for_attempt_count(&attempt_count, 2).await;
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 2);
-
-        // The fallback backoff advances even while Retry-After is supplied, so
-        // the next zero-header sleep is based on 200ms, not 100ms again.
-        tokio::time::advance(Duration::from_millis(199)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 2);
-
-        tokio::time::advance(Duration::from_millis(101)).await;
-        wait_for_attempt_count(&attempt_count, 3).await;
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 3);
-
-        // The third zero-header retry uses the next 400ms fallback slot.
-        tokio::time::advance(Duration::from_millis(399)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 3);
-
-        tokio::time::advance(Duration::from_millis(201)).await;
-        let result = task.await.unwrap();
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), PushSendOutcome::Sent);
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 4);
-    }
-
-    #[tokio::test]
-    #[should_panic(expected = "timed out waiting for attempt_count")]
-    async fn wait_for_attempt_count_panics_when_progress_never_happens() {
-        // Guard the bounded-wait helper's timeout path: if the awaited count is
-        // never reached (nothing increments it here), the helper must not spin
-        // forever — it exhausts its iteration cap and panics with a diagnostic.
-        let count = AtomicU32::new(0);
-        wait_for_attempt_count(&count, 1).await;
-    }
-
-    #[tokio::test]
-    async fn test_with_retry_records_metrics() {
-        use crate::metrics::Metrics;
-
-        let config = RetryConfig {
-            max_retries: 2,
-            initial_backoff: Duration::from_millis(1),
-            ..RetryConfig::default()
-        };
-        let metrics = Metrics::new().unwrap();
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-
-        let result = with_retry(
-            &config,
-            "APNS",
-            || {
-                let count = attempt_count_clone.clone();
-                async move {
-                    let attempts = count.fetch_add(1, Ordering::SeqCst) + 1;
-                    if attempts < 2 {
-                        SendAttemptResult::Retriable {
-                            status_code: 429,
-                            retry_after: None,
-                        }
-                    } else {
-                        SendAttemptResult::Success(true)
-                    }
-                }
-            },
-            None,
-            metrics.clone(),
-        )
-        .await;
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), PushSendOutcome::Sent);
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 2);
-
-        // Verify metrics were recorded - gather metrics and check they're non-empty
-        let families = metrics.registry.gather();
-        assert!(!families.is_empty());
-    }
-
-    /// Run `with_retry` under the FCM policy against a scripted sequence of
-    /// attempt results (the last one repeats), on a paused clock. Returns the
-    /// outcome and the paused-clock offset of each attempt.
-    async fn run_fcm_script(
-        script: Vec<(u16, Option<Duration>)>,
-    ) -> (crate::error::Result<PushSendOutcome>, Vec<Duration>) {
-        tokio::time::pause();
-        let start = tokio::time::Instant::now();
-        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let attempts_op = attempts.clone();
-        let outcome = with_retry(
-            &RetryConfig::fcm(),
-            "FCM",
-            || {
-                let attempts = attempts_op.clone();
-                let script = script.clone();
-                async move {
-                    let mut attempts = attempts.lock().unwrap();
-                    let index = attempts.len().min(script.len() - 1);
-                    attempts.push(start.elapsed());
-                    match script[index] {
-                        (200, _) => SendAttemptResult::Success(true),
-                        (status_code, retry_after) => SendAttemptResult::Retriable {
-                            status_code,
-                            retry_after,
-                        },
-                    }
-                }
-            },
-            None,
-            Metrics::disabled(),
-        )
-        .await;
-        let attempts = attempts.lock().unwrap().clone();
-        (outcome, attempts)
-    }
-
-    fn assert_gap(attempts: &[Duration], index: usize, min: Duration, max: Duration) {
-        let gap = attempts[index] - attempts[index - 1];
-        assert!(
-            gap >= min && gap <= max,
-            "gap before attempt {index} was {gap:?}, expected {min:?}..={max:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn fcm_waits_a_minute_after_a_429_without_retry_after() {
-        let (outcome, attempts) = run_fcm_script(vec![(429, None), (200, None)]).await;
-
-        assert_eq!(outcome.unwrap(), PushSendOutcome::Sent);
-        assert_eq!(attempts.len(), 2);
-        assert_gap(
-            &attempts,
-            1,
-            Duration::from_secs(60),
-            Duration::from_secs(75),
-        );
-    }
-
-    #[tokio::test]
-    async fn fcm_backs_off_exponentially_and_drops_a_throttled_push_at_its_deadline() {
-        let (outcome, attempts) = run_fcm_script(vec![(429, None)]).await;
-
-        // 60s, then 120s; a third retry after another 240s would land past
-        // the five-minute delivery deadline, so the push is dropped instead.
-        assert_eq!(outcome.unwrap(), PushSendOutcome::Throttled);
-        assert_eq!(attempts.len(), 3);
-        assert_gap(
-            &attempts,
-            1,
-            Duration::from_secs(60),
-            Duration::from_secs(75),
-        );
-        assert_gap(
-            &attempts,
-            2,
-            Duration::from_secs(120),
-            Duration::from_secs(150),
-        );
-        assert!(attempts[2] <= FCM_DELIVERY_DEADLINE);
-    }
-
-    #[tokio::test]
-    async fn fcm_honors_a_retry_after_longer_than_the_legacy_cap() {
-        let hint = MAX_RETRY_AFTER + Duration::from_secs(30);
-        let (outcome, attempts) = run_fcm_script(vec![(429, Some(hint)), (200, None)]).await;
-
-        assert_eq!(outcome.unwrap(), PushSendOutcome::Sent);
-        assert_gap(&attempts, 1, hint, hint + hint / 4);
-    }
-
-    #[tokio::test]
-    async fn fcm_drops_a_push_whose_retry_after_lands_past_the_deadline() {
-        let hint = FCM_DELIVERY_DEADLINE + Duration::from_secs(1);
-        let (outcome, attempts) = run_fcm_script(vec![(429, Some(hint)), (200, None)]).await;
-
-        assert_eq!(outcome.unwrap(), PushSendOutcome::Throttled);
-        assert_eq!(attempts, vec![Duration::ZERO]);
-    }
-
-    #[tokio::test]
-    async fn fcm_waits_ten_seconds_before_retrying_a_server_error() {
-        let (outcome, attempts) =
-            run_fcm_script(vec![(503, None), (503, Some(Duration::ZERO)), (200, None)]).await;
-
-        assert_eq!(outcome.unwrap(), PushSendOutcome::Sent);
-        assert_gap(
-            &attempts,
-            1,
-            Duration::from_secs(10),
-            Duration::from_millis(12_500),
-        );
-        // A zero Retry-After does not shorten the doubling server-error curve.
-        assert_gap(
-            &attempts,
-            2,
-            Duration::from_secs(20),
-            Duration::from_secs(25),
-        );
-    }
-
-    #[tokio::test]
-    async fn fcm_retries_a_request_timeout_on_the_server_error_curve() {
-        let (outcome, attempts) = run_fcm_script(vec![(408, None), (200, None)]).await;
-
-        assert_eq!(outcome.unwrap(), PushSendOutcome::Sent);
-        assert_gap(
-            &attempts,
-            1,
-            Duration::from_secs(10),
-            Duration::from_millis(12_500),
-        );
-    }
-
-    #[tokio::test]
-    async fn fcm_retries_a_retry_after_that_fits_the_deadline_only_without_jitter() {
-        // The hint fits the five-minute deadline, but hint + hint/4 would not.
-        // Jitter must shrink to fit rather than drop the retry.
-        let hint = FCM_DELIVERY_DEADLINE - Duration::from_secs(1);
-        let (outcome, attempts) = run_fcm_script(vec![(429, Some(hint)), (200, None)]).await;
-
-        assert_eq!(outcome.unwrap(), PushSendOutcome::Sent);
-        // Tokio timers round up to the next millisecond.
-        let timer_resolution = Duration::from_millis(1);
-        assert_gap(&attempts, 1, hint, FCM_DELIVERY_DEADLINE + timer_resolution);
-    }
-
-    #[tokio::test]
-    async fn test_with_transport_retry_success_after_retries() {
-        let config = RetryConfig {
-            max_retries: 3,
-            initial_backoff: Duration::from_millis(1),
-            ..RetryConfig::default()
-        };
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-        let client = Client::new();
-        let metrics = Metrics::disabled();
-
-        let result: crate::error::Result<bool> = with_transport_retry(
-            &config,
-            "test",
-            || {
-                let count = attempt_count_clone.clone();
-                let client = client.clone();
-                async move {
-                    let attempts = count.fetch_add(1, Ordering::SeqCst);
-                    if attempts < 2 {
-                        let error = client.get("http://127.0.0.1:9").send().await.unwrap_err();
-                        Err(Error::from(error))
-                    } else {
-                        Ok(true)
-                    }
-                }
-            },
-            &metrics,
-        )
-        .await;
-
-        assert!(result.is_ok());
-        assert!(result.unwrap());
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn test_with_transport_retry_exhausts_retries() {
-        let config = RetryConfig {
-            max_retries: 2,
-            initial_backoff: Duration::from_millis(1),
-            ..RetryConfig::default()
-        };
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-        let client = Client::new();
-        let metrics = Metrics::disabled();
-
-        let result: crate::error::Result<bool> = with_transport_retry(
-            &config,
-            "test",
-            || {
-                let count = attempt_count_clone.clone();
-                let client = client.clone();
-                async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    let error = client.get("http://127.0.0.1:9").send().await.unwrap_err();
-                    Err(Error::from(error))
-                }
-            },
-            &metrics,
-        )
-        .await;
-
-        assert!(matches!(result, Err(Error::Http(_))));
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn test_with_transport_retry_does_not_retry_non_connect_error() {
-        let config = RetryConfig {
-            max_retries: 3,
-            initial_backoff: Duration::from_millis(1),
-            ..RetryConfig::default()
-        };
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-        let client = Client::new();
-        let metrics = Metrics::disabled();
-
-        // A request to an unsupported URL scheme produces a `reqwest::Error`
-        // whose `is_connect()` is false: the request was never dispatched to a
-        // provider, but it is *not* a connection-establishment failure, so it
-        // must be treated as non-retriable.
-        let result: crate::error::Result<bool> = with_transport_retry(
-            &config,
-            "test",
-            || {
-                let count = attempt_count_clone.clone();
-                let client = client.clone();
-                async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    let error = client
-                        .get("ftp://example.invalid/resource")
-                        .send()
-                        .await
-                        .unwrap_err();
-                    assert!(!error.is_connect());
-                    Err(Error::from(error))
-                }
-            },
-            &metrics,
-        )
-        .await;
-
-        assert!(matches!(result, Err(Error::Http(_))));
-        // The operation is invoked exactly once: no retry for non-connect errors.
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn test_should_retry_transport_connect_error_is_retriable() {
-        // A connection refused on a closed port is a connect error => retriable.
-        let client = Client::new();
-        let error = client.get("http://127.0.0.1:9").send().await.unwrap_err();
-        assert!(error.is_connect());
-        assert!(should_retry_transport(&error));
-    }
-
-    #[tokio::test]
-    async fn test_should_retry_transport_non_connect_error_is_not_retriable() {
-        // An unsupported URL scheme is not a connect error => not retriable.
-        let client = Client::new();
-        let error = client
-            .get("ftp://example.invalid/resource")
-            .send()
-            .await
-            .unwrap_err();
-        assert!(!error.is_connect());
-        assert!(!should_retry_transport(&error));
     }
 }

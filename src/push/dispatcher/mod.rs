@@ -193,8 +193,8 @@ impl PushDispatcher {
     ///
     /// This is used during graceful shutdown. The queues close, and the pushes
     /// in them are still sent. A push that would have to wait for another try
-    /// is given up instead: FCM can ask for minutes of backoff, far more than
-    /// the shutdown timeout.
+    /// is given up instead, because that can take minutes, far more than the
+    /// shutdown timeout.
     pub async fn wait_for_completion(&self) {
         self.shutdown.cancel();
         self.tasks.close();
@@ -270,9 +270,11 @@ mod tests {
     ) -> PushDispatcher {
         let expires_at = SystemTime::now() + Duration::from_secs(3600);
         let mut apns_client = mock_apns();
+        apns_client.metrics = metrics.clone();
         apns_client.test_base_url = Some(apns.uri());
         apns_client.seed_token("cached", expires_at).await;
         let mut fcm_client = mock_fcm();
+        fcm_client.metrics = metrics.clone();
         fcm_client.test_fcm_api_base_url = Some(fcm.uri());
         fcm_client.seed_token("cached", expires_at).await;
         PushDispatcher::with_metrics(Some(apns_client), Some(fcm_client), metrics)
@@ -373,12 +375,13 @@ mod tests {
             ResponseTemplate::new(status).set_body_json(serde_json::json!({ "error": error }))
         };
         Mock::given(any()).respond_with(answer).mount(&server).await;
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let dispatcher = dispatcher_sending_to(&server, &server, metrics.clone()).await;
         let log = LogCapture::start(tracing::Level::TRACE);
 
         let mut tokens = Vec::new();
-        for status in [200, 400, 403, 404, 408, 410, 429, 503] {
+        let statuses = [200, 400, 403, 404, 408, 410, 429, 503];
+        for status in statuses {
             let token = format!("{status:04}{secret}");
             tokens.push(apns(&hex::decode(&token).unwrap()));
             tokens.push(fcm(token.to_uppercase().as_bytes()));
@@ -402,11 +405,17 @@ mod tests {
             for (reason, count) in [
                 ("invalid_token", 1.0),
                 ("error", 3.0),
-                ("retries_exhausted", 3.0),
+                ("throttled", 1.0),
+                ("retries_exhausted", 2.0),
             ] {
                 let labels = [("platform", platform), ("reason", reason)];
                 let failed = counter_value(&metrics, "transponder_push_failed_total", &labels);
                 assert_eq!(failed, count, "{platform} {reason}");
+            }
+            for status in statuses {
+                let labels = [("platform", platform), ("status", &status.to_string())];
+                let name = "transponder_push_response_status_total";
+                assert_eq!(counter_value(&metrics, name, &labels), 1.0, "{labels:?}");
             }
         }
     }
@@ -436,7 +445,7 @@ mod tests {
     async fn a_provider_that_does_not_answer_holds_up_only_its_own_pushes() {
         let apns_server = provider_server(Duration::ZERO).await;
         let fcm_server = provider_server(Duration::from_secs(60)).await;
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let dispatcher = dispatcher_sending_to(&apns_server, &fcm_server, metrics.clone()).await;
         let fcm_is_stuck = || {
             dispatcher.publish_gauges();
