@@ -321,6 +321,11 @@ export TRANSPONDER_LOGGING_FORMAT="pretty"
 export RUST_LOG="info,transponder=info,nostr_relay_pool=info,nostr_sdk=info,nostr=info,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,tower=warn,rustls=warn,tungstenite=warn,tokio_tungstenite=warn"
 ```
 
+An unknown key stops startup, as it does in the TOML file. A variable whose
+section does not exist, such as `TRANSPONDER_LOG_LEVEL`, is ignored with a
+warning in the log. Variables that Kubernetes adds for services, such as
+`TRANSPONDER_METRICS_PORT_9090_TCP`, are ignored.
+
 Relay overrides trim whitespace and ignore empty comma-separated entries.
 An override with no relay entries (empty, whitespace-only, or separator-only,
 such as `" , , "`) is ignored, preserving the file-configured list. To clear a

@@ -1,16 +1,16 @@
 //! Transponder binary entry point.
 
-use std::path::PathBuf;
+use std::{env, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use transponder::app::{
     generate_keys, generate_push_v2_key, init_logging, run, run_healthcheck,
     show_push_v2_public_key,
 };
-use transponder::config::AppConfig;
+use transponder::config::{AppConfig, unused_env_vars};
 use transponder::telemetry;
 
 /// Transponder - Marmot Push v1 and v2 notification server.
@@ -92,6 +92,13 @@ async fn main() -> Result<()> {
     let _glitchtip_guard = telemetry::init(&config.glitchtip)?;
 
     init_logging(&config.logging)?;
+
+    for name in unused_env_vars(env::vars_os()) {
+        warn!(
+            name,
+            "Ignoring an environment variable that names no configuration section"
+        );
+    }
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
