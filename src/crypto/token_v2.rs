@@ -273,12 +273,6 @@ impl PushV2Keyring {
         Self::new(server_pubkey, keys)
     }
 
-    /// The server's Nostr account public key this keyring is bound to.
-    #[must_use]
-    pub fn server_pubkey(&self) -> &[u8; 32] {
-        &self.server_pubkey
-    }
-
     /// The active keypair: the one clients should be configured with.
     #[must_use]
     pub fn active(&self) -> &ServerKemKeypair {
@@ -491,7 +485,7 @@ mod tests {
             assert_eq!(blob.len(), ENCRYPTED_TOKEN_V2_SIZE);
             let payload = keyring.decrypt_bytes(&blob).unwrap();
             assert_eq!(payload.platform, platform);
-            assert_eq!(payload.device_token, token);
+            assert_eq!(*payload.device_token, token);
         }
     }
 
@@ -560,7 +554,7 @@ mod tests {
         let before = PushV2Keyring::new(server_pubkey, vec![old]).unwrap();
         let cached = seal_token_v2(&server_pubkey, &old_pk, &plaintext(PLATFORM_FCM, b"cached"));
         assert_eq!(
-            before.decrypt_bytes(&cached).unwrap().device_token,
+            *before.decrypt_bytes(&cached).unwrap().device_token,
             b"cached"
         );
 
@@ -573,11 +567,11 @@ mod tests {
         assert_eq!(after.active().public_key(), &new_pk);
         assert_eq!(after.retained().len(), 1);
         assert_eq!(
-            after.decrypt_bytes(&cached).unwrap().device_token,
+            *after.decrypt_bytes(&cached).unwrap().device_token,
             b"cached"
         );
         let fresh = seal_token_v2(&server_pubkey, &new_pk, &plaintext(PLATFORM_FCM, b"fresh"));
-        assert_eq!(after.decrypt_bytes(&fresh).unwrap().device_token, b"fresh");
+        assert_eq!(*after.decrypt_bytes(&fresh).unwrap().device_token, b"fresh");
 
         // Once the grace window ends and the old key is dropped, it fails closed.
         let expired = PushV2Keyring::new(

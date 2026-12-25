@@ -111,7 +111,7 @@ fn default_rate_limit_per_hour() -> u32 {
 }
 
 /// Server-specific configuration.
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Server's Nostr private key (hex or nsec format).
@@ -121,7 +121,7 @@ pub struct ServerConfig {
     /// extracted through a dedicated [`Zeroizing`] path in the load functions
     /// and assigned here afterwards, so the secret never sits in the crate's
     /// un-zeroized intermediate buffers. Prefer `private_key_file`.
-    #[serde(skip_deserializing, default = "default_private_key")]
+    #[serde(skip_deserializing)]
     pub private_key: Zeroizing<String>,
 
     /// Path to a file containing the server's Nostr private key.
@@ -138,7 +138,7 @@ pub struct ServerConfig {
     ///
     /// Extracted through the same [`Zeroizing`] path as `private_key`; prefer
     /// `push_v2_kem_keys_file`.
-    #[serde(skip_deserializing, default = "default_private_key")]
+    #[serde(skip_deserializing)]
     pub push_v2_kem_keys: Zeroizing<String>,
 
     /// Path to a file holding the `marmot-push-v2` KEM private keys, one
@@ -234,56 +234,8 @@ pub struct ServerConfig {
     pub global_unwrap_rate_limit_per_hour: u32,
 }
 
-impl std::fmt::Debug for ServerConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServerConfig")
-            .field("private_key", &"[REDACTED]")
-            .field("private_key_file", &self.private_key_file)
-            .field("push_v2_kem_keys", &"[REDACTED]")
-            .field("push_v2_kem_keys_file", &self.push_v2_kem_keys_file)
-            .field("shutdown_timeout_secs", &self.shutdown_timeout_secs)
-            .field("max_dedup_cache_size", &self.max_dedup_cache_size)
-            .field("dedup_retention_secs", &self.dedup_retention_secs)
-            .field("max_rate_limit_cache_size", &self.max_rate_limit_cache_size)
-            .field("max_tokens_per_event", &self.max_tokens_per_event)
-            .field(
-                "encrypted_token_rate_limit_per_minute",
-                &self.encrypted_token_rate_limit_per_minute,
-            )
-            .field(
-                "encrypted_token_rate_limit_per_hour",
-                &self.encrypted_token_rate_limit_per_hour,
-            )
-            .field(
-                "device_token_rate_limit_per_minute",
-                &self.device_token_rate_limit_per_minute,
-            )
-            .field(
-                "device_token_rate_limit_per_hour",
-                &self.device_token_rate_limit_per_hour,
-            )
-            .field(
-                "max_concurrent_event_processing",
-                &self.max_concurrent_event_processing,
-            )
-            .field(
-                "global_unwrap_rate_limit_per_minute",
-                &self.global_unwrap_rate_limit_per_minute,
-            )
-            .field(
-                "global_unwrap_rate_limit_per_hour",
-                &self.global_unwrap_rate_limit_per_hour,
-            )
-            .finish()
-    }
-}
-
 fn default_shutdown_timeout() -> u64 {
     10
-}
-
-fn default_private_key() -> Zeroizing<String> {
-    Zeroizing::new(String::new())
 }
 
 /// Relay connection configuration.
@@ -631,16 +583,12 @@ fn default_log_format() -> LogFormat {
     LogFormat::Json
 }
 
-fn default_glitchtip_dsn() -> Zeroizing<String> {
-    Zeroizing::new(String::new())
-}
-
 /// GlitchTip (Sentry-compatible) error-reporting configuration.
 ///
 /// Reporting is enabled by the presence of a non-blank `dsn`; there is no
 /// separate on/off flag, so there is no way to configure an enabled-but-unusable
 /// state.
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GlitchtipConfig {
     /// GlitchTip DSN. Empty or whitespace-only values disable error reporting.
@@ -652,7 +600,7 @@ pub struct GlitchtipConfig {
     /// Like `server.private_key`, this is extracted before the config document
     /// reaches the un-zeroized `config` value tree because the DSN embeds a
     /// write-auth key.
-    #[serde(skip_deserializing, default = "default_glitchtip_dsn")]
+    #[serde(skip_deserializing)]
     pub dsn: Zeroizing<String>,
 
     /// Deployment environment tag attached to every event (e.g. "production").
@@ -665,24 +613,6 @@ pub struct GlitchtipConfig {
     /// transactions to trace, so raise this only after adding span instrumentation.
     #[serde(default)]
     pub traces_sample_rate: f32,
-}
-
-impl std::fmt::Debug for GlitchtipConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The DSN embeds a write-auth key; redact it so a config debug dump never
-        // leaks it, mirroring `ServerConfig`. Empty is shown as-is so a disabled
-        // reporter is not mistaken for a hidden secret.
-        let dsn = if self.dsn.is_empty() {
-            ""
-        } else {
-            "[REDACTED]"
-        };
-        f.debug_struct("GlitchtipConfig")
-            .field("dsn", &dsn)
-            .field("environment", &self.environment)
-            .field("traces_sample_rate", &self.traces_sample_rate)
-            .finish()
-    }
 }
 
 fn default_glitchtip_environment() -> String {
@@ -1024,21 +954,6 @@ impl AppConfig {
         Ok(config)
     }
 
-    fn from_env_iter<I>(env_iter: I) -> Result<Self>
-    where
-        I: IntoIterator<Item = (OsString, OsString)>,
-    {
-        let (builder, env_sensitive) = apply_env_overrides(base_config_builder()?, env_iter)?;
-        let config = builder.build()?;
-
-        let mut config: Self = config.try_deserialize()?;
-        config.server.private_key = env_sensitive.private_key.unwrap_or_default();
-        config.server.push_v2_kem_keys = env_sensitive.push_v2_kem_keys.unwrap_or_default();
-        config.glitchtip.dsn = env_sensitive.glitchtip_dsn.unwrap_or_default();
-        config.validate()?;
-        Ok(config)
-    }
-
     /// Validates configuration values that cannot be expressed by the type
     /// system or `serde` defaults.
     ///
@@ -1071,12 +986,6 @@ impl AppConfig {
     /// preserving any file-configured relay list.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         Self::load_with_env_iter(path, env::vars_os())
-    }
-
-    /// Load configuration from environment variables only (no config file).
-    #[allow(dead_code)]
-    pub fn from_env() -> Result<Self> {
-        Self::from_env_iter(env::vars_os())
     }
 }
 
@@ -1447,7 +1356,7 @@ mod tests {
     }
 
     fn from_test_env(vars: &[(&str, &str)]) -> Result<AppConfig> {
-        AppConfig::from_env_iter(env_pairs(vars))
+        load_with_test_env(create_temp_config("").path(), vars)
     }
 
     fn create_temp_config(content: &str) -> tempfile::NamedTempFile {
@@ -1471,45 +1380,20 @@ mod tests {
         }
     }
 
-    fn test_server_config(private_key: &str) -> ServerConfig {
-        ServerConfig {
-            private_key: Zeroizing::new(private_key.to_string()),
-            private_key_file: String::new(),
-            push_v2_kem_keys: Zeroizing::new(String::new()),
-            push_v2_kem_keys_file: String::new(),
-            shutdown_timeout_secs: 10,
-            max_dedup_cache_size: 100_000,
-            dedup_retention_secs: DEFAULT_DEDUP_RETENTION_SECS,
-            max_rate_limit_cache_size: 100_000,
-            max_tokens_per_event: DEFAULT_MAX_TOKENS_PER_EVENT,
-            encrypted_token_rate_limit_per_minute: 240,
-            encrypted_token_rate_limit_per_hour: 5000,
-            device_token_rate_limit_per_minute: 240,
-            device_token_rate_limit_per_hour: 5000,
-            max_concurrent_event_processing: 64,
-            global_unwrap_rate_limit_per_minute: DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_MINUTE,
-            global_unwrap_rate_limit_per_hour: DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_HOUR,
-        }
-    }
-
     #[test]
-    fn test_server_config_debug_redacts_private_key() {
-        let config = test_server_config("deadbeef1234");
+    fn debug_output_hides_every_secret() {
+        let config = from_test_env(&[
+            ("TRANSPONDER_SERVER_PRIVATE_KEY", "secret-key"),
+            ("TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS", "secret-seed"),
+            (
+                "TRANSPONDER_GLITCHTIP_DSN",
+                "https://secret@glitch.example/1",
+            ),
+        ])
+        .unwrap();
 
-        let debug_output = format!("{config:?}");
-
-        assert!(!debug_output.contains("deadbeef1234"));
-        assert!(debug_output.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn test_app_config_debug_redacts_server_private_key() {
-        let config = from_test_env(&[("TRANSPONDER_SERVER_PRIVATE_KEY", "deadbeef1234")]).unwrap();
-
-        let debug_output = format!("{config:?}");
-
-        assert!(!debug_output.contains("deadbeef1234"));
-        assert!(debug_output.contains("[REDACTED]"));
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("secret"), "{debug}");
     }
 
     #[test]
@@ -1550,7 +1434,7 @@ mod tests {
     }
 
     #[test]
-    fn test_push_v2_kem_keys_are_extracted_redacted_and_env_overridable() {
+    fn test_push_v2_kem_keys_are_extracted_and_env_overridable() {
         let config_content = r#"
             [server]
             push_v2_kem_keys = "inline-kem-seed"
@@ -1561,8 +1445,6 @@ mod tests {
         let config = load_with_test_env(file.path(), &[]).unwrap();
         assert_eq!(config.server.push_v2_kem_keys.as_str(), "inline-kem-seed");
         assert_eq!(config.server.push_v2_kem_keys_file, "/run/secrets/kem");
-        let debug = format!("{:?}", config.server);
-        assert!(!debug.contains("inline-kem-seed"), "{debug}");
 
         let config = load_with_test_env(
             file.path(),
@@ -1590,24 +1472,6 @@ mod tests {
             error.contains("server.push_v2_kem_keys must be a string"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn test_server_private_key_is_zeroizing_and_debug_redacted() {
-        let config_content = r#"
-            [server]
-            private_key = "abc123"
-        "#;
-
-        let file = create_temp_config(config_content);
-        let config = load_with_test_env(file.path(), &[]).unwrap();
-
-        fn assert_zeroizing_string(_: &Zeroizing<String>) {}
-        assert_zeroizing_string(&config.server.private_key);
-
-        let debug = format!("{:?}", config.server);
-        assert!(debug.contains("[REDACTED]"));
-        assert!(!debug.contains("abc123"));
     }
 
     #[test]
@@ -2098,7 +1962,8 @@ mod tests {
             ),
         ];
 
-        let config = AppConfig::from_env_iter(env_iter).unwrap();
+        let file = create_temp_config("");
+        let config = AppConfig::load_with_env_iter(file.path(), env_iter).unwrap();
         assert_eq!(config.server.private_key.as_str(), "real-private-key");
     }
 
@@ -2196,7 +2061,8 @@ mod tests {
             OsString::from_vec(secret_bytes),
         )];
 
-        let error = AppConfig::from_env_iter(env_iter).unwrap_err();
+        let file = create_temp_config("");
+        let error = AppConfig::load_with_env_iter(file.path(), env_iter).unwrap_err();
         let message = error.to_string();
 
         assert!(message.contains("TRANSPONDER_SERVER_PRIVATE_KEY"));
@@ -2479,33 +2345,6 @@ mod tests {
     fn test_logging_config_defaults() {
         assert_eq!(default_log_level(), "info");
         assert_eq!(default_log_format(), LogFormat::Json);
-    }
-
-    #[test]
-    fn test_glitchtip_config_debug_redacts_dsn() {
-        let config = GlitchtipConfig {
-            dsn: Zeroizing::new("https://public@glitch.example/1".to_string()),
-            environment: "production".to_string(),
-            traces_sample_rate: 0.0,
-        };
-
-        let debug_output = format!("{config:?}");
-
-        assert!(!debug_output.contains("public@glitch.example"));
-        assert!(debug_output.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn test_glitchtip_config_debug_shows_empty_dsn_as_disabled() {
-        let config = GlitchtipConfig {
-            dsn: Zeroizing::new(String::new()),
-            environment: "production".to_string(),
-            traces_sample_rate: 0.0,
-        };
-
-        // An empty DSN is shown as empty (disabled), not "[REDACTED]", which would
-        // misleadingly imply a secret is present.
-        assert!(!format!("{config:?}").contains("[REDACTED]"));
     }
 
     #[test]

@@ -22,6 +22,7 @@
 
 - Updated `nostr-sdk` from 0.45.4 to 0.45.7 and removed the patched copy of it from this repository. crates.io has withdrawn versions 0.45.2 to 0.45.6, and the copy hid that from `cargo audit`. The newer versions fix a flaw that let a relay pass off a changed event as verified. Transponder now also verifies every event it uses itself ([#420](https://github.com/marmot-protocol/transponder/pull/420)).
 - Gift wraps whose tags hold more than 2,000 values in total are now dropped. Parsed tags take up to 27 times their size in the message, so gift wraps full of short tags could make the server hold hundreds of megabytes. A trigger's gift wrap needs one `p` tag ([#419](https://github.com/marmot-protocol/transponder/pull/419)).
+- Warnings about a broken trigger no longer quote what the client sent. A client that put its encrypted token in the wrong field got the start of it into the log ([#424](https://github.com/marmot-protocol/transponder/pull/424)).
 
 ## 0.3.0 - 2026-12-13
 

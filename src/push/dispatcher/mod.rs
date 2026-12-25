@@ -647,8 +647,6 @@ impl PushDispatcher {
                     }
                 },
             };
-            // Note: payload (TokenPayload) is automatically zeroed when dropped here
-            // due to its ZeroizeOnDrop implementation
             by_lane[lane_index].push(token);
         }
 
@@ -975,7 +973,7 @@ mod tests {
     fn apns_test_payload() -> TokenPayload {
         TokenPayload {
             platform: Platform::Apns,
-            device_token: vec![0xaa, 0xbb, 0xcc],
+            device_token: vec![0xaa, 0xbb, 0xcc].into(),
         }
     }
 
@@ -1429,17 +1427,17 @@ mod tests {
         // APNs tokens (hex-encoded) are always encodable, including binary bytes.
         assert!(PushDispatcher::token_is_encodable(&TokenPayload {
             platform: Platform::Apns,
-            device_token: vec![0xff, 0x00, 0x01],
+            device_token: vec![0xff, 0x00, 0x01].into(),
         }));
         // UTF-8 FCM token is encodable.
         assert!(PushDispatcher::token_is_encodable(&TokenPayload {
             platform: Platform::Fcm,
-            device_token: b"fcm-token-123".to_vec(),
+            device_token: b"fcm-token-123".to_vec().into(),
         }));
         // Non-UTF-8 FCM token is NOT encodable — dispatch() would drop it.
         assert!(!PushDispatcher::token_is_encodable(&TokenPayload {
             platform: Platform::Fcm,
-            device_token: vec![0xff, 0xfe, 0x00, 0x01],
+            device_token: vec![0xff, 0xfe, 0x00, 0x01].into(),
         }));
     }
 
@@ -1450,11 +1448,11 @@ mod tests {
         let payloads = vec![
             TokenPayload {
                 platform: Platform::Apns,
-                device_token: vec![0xaa, 0xbb, 0xcc],
+                device_token: vec![0xaa, 0xbb, 0xcc].into(),
             },
             TokenPayload {
                 platform: Platform::Fcm,
-                device_token: b"fcm-token-123".to_vec(),
+                device_token: b"fcm-token-123".to_vec().into(),
             },
         ];
 
@@ -1535,7 +1533,7 @@ mod tests {
         // Try to dispatch an APNs payload - should be skipped
         let payloads = vec![TokenPayload {
             platform: Platform::Apns,
-            device_token: vec![0xaa, 0xbb, 0xcc],
+            device_token: vec![0xaa, 0xbb, 0xcc].into(),
         }];
 
         assert_eq!(dispatcher.dispatch(payloads).await.unwrap().admitted, 0);
@@ -1566,7 +1564,7 @@ mod tests {
         // Try to dispatch an FCM payload - should be skipped
         let payloads = vec![TokenPayload {
             platform: Platform::Fcm,
-            device_token: b"fcm-token-123".to_vec(),
+            device_token: b"fcm-token-123".to_vec().into(),
         }];
 
         assert_eq!(dispatcher.dispatch(payloads).await.unwrap().admitted, 0);
@@ -1589,7 +1587,7 @@ mod tests {
         // Invalid UTF-8 FCM token - should be skipped
         let payloads = vec![TokenPayload {
             platform: Platform::Fcm,
-            device_token: vec![0xff, 0xfe, 0x00, 0x01], // Invalid UTF-8
+            device_token: vec![0xff, 0xfe, 0x00, 0x01].into(), // Invalid UTF-8
         }];
 
         assert_eq!(dispatcher.dispatch(payloads).await.unwrap().admitted, 0);
@@ -1631,11 +1629,11 @@ mod tests {
         let payloads = vec![
             TokenPayload {
                 platform: Platform::Apns,
-                device_token: vec![0xaa, 0xbb, 0xcc],
+                device_token: vec![0xaa, 0xbb, 0xcc].into(),
             },
             TokenPayload {
                 platform: Platform::Fcm,
-                device_token: b"fcm-token-123".to_vec(),
+                device_token: b"fcm-token-123".to_vec().into(),
             },
         ];
 
@@ -1854,7 +1852,7 @@ mod tests {
         // Dispatch should be ignored after shutdown
         let payloads = vec![TokenPayload {
             platform: Platform::Apns,
-            device_token: vec![0xaa, 0xbb, 0xcc],
+            device_token: vec![0xaa, 0xbb, 0xcc].into(),
         }];
 
         let error = dispatcher.dispatch(payloads).await.unwrap_err();
@@ -2036,7 +2034,7 @@ mod tests {
 
         let payloads = vec![TokenPayload {
             platform: Platform::Apns,
-            device_token: vec![0xaa, 0xbb, 0xcc],
+            device_token: vec![0xaa, 0xbb, 0xcc].into(),
         }];
 
         let error = dispatcher.dispatch(payloads).await.unwrap_err();
@@ -2079,11 +2077,11 @@ mod tests {
         let payloads = vec![
             TokenPayload {
                 platform: Platform::Apns,
-                device_token: vec![0xaa, 0xbb, 0xcc],
+                device_token: vec![0xaa, 0xbb, 0xcc].into(),
             },
             TokenPayload {
                 platform: Platform::Fcm,
-                device_token: b"fcm-token-123".to_vec(),
+                device_token: b"fcm-token-123".to_vec().into(),
             },
         ];
 
@@ -2103,7 +2101,7 @@ mod tests {
 
         let payloads = vec![TokenPayload {
             platform: Platform::Apns,
-            device_token: vec![0xaa, 0xbb, 0xcc],
+            device_token: vec![0xaa, 0xbb, 0xcc].into(),
         }];
 
         let error = dispatcher.dispatch(payloads).await.unwrap_err();
@@ -2241,7 +2239,7 @@ mod tests {
             dispatcher
                 .dispatch(vec![TokenPayload {
                     platform: Platform::Apns,
-                    device_token: vec![0xaa, 0xbb, 0xcc],
+                    device_token: vec![0xaa, 0xbb, 0xcc].into(),
                 }])
                 .await
                 .unwrap()
@@ -2537,7 +2535,7 @@ mod tests {
         (0..count)
             .map(|_| TokenPayload {
                 platform: Platform::Fcm,
-                device_token: b"fcm-device-token".to_vec(),
+                device_token: b"fcm-device-token".to_vec().into(),
             })
             .collect()
     }

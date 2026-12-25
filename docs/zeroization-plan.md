@@ -35,16 +35,8 @@ Zeroization ensures sensitive data is overwritten with zeros when no longer need
 | Item | Location | Type |
 |------|----------|------|
 | `TokenPayload::device_token` | `crypto/token.rs` | Struct field |
-| `EncryptedToken::ciphertext` | `crypto/token.rs` | Struct field |
+| `UnwrappedNotification::content`, `ParsedTrigger::content` | `crypto/nip59.rs` | Struct field |
 | Token strings in dispatcher | `push/dispatcher.rs` | Local/message |
-
-### Priority 3: Intermediate Buffers (MEDIUM)
-
-| Item | Location | Type |
-|------|----------|------|
-| Ciphertext buffer | `crypto/token.rs` | Local variable |
-| Nonce arrays | `crypto/token.rs` | Local variable |
-| Ephemeral pubkey bytes | `crypto/token.rs` | Local variable |
 
 ## Implementation
 
@@ -53,15 +45,13 @@ Zeroization ensures sensitive data is overwritten with zeros when no longer need
 Add `zeroize` crate to `Cargo.toml`:
 
 ```toml
-zeroize = { version = "1.8", features = ["derive", "zeroize_derive"] }
+zeroize = { version = "1.9.1", features = ["serde"] }
 ```
 
-### Step 2: Derive ZeroizeOnDrop for Structs
+### Step 2: Hold Secrets in `Zeroizing` Fields
 
-Apply `#[derive(Zeroize, ZeroizeOnDrop)]` to:
-
-- `EncryptedToken`
-- `TokenPayload`
+Struct fields that hold a key, a device token or an encrypted token are
+`Zeroizing`. Since zeroize 1.9.1 this also hides their content from `{:?}`.
 
 ### Step 3: Zeroize Local Variables
 
@@ -139,15 +129,13 @@ All verification steps completed successfully:
 
 - `Cargo.toml` - Added `zeroize` dependency; later added `hmac` (manual HKDF
   extract/expand) and demoted `hkdf` to a dev-dependency
-- `src/crypto/token.rs` - Added `ZeroizeOnDrop` to structs, wrapped local
-  variables, derived the encryption key via manual HKDF so the PRK is a
-  `Zeroizing` buffer
+- `src/crypto/token.rs` - Wrapped the device token and local variables, derived
+  the encryption key via manual HKDF so the PRK is a `Zeroizing` buffer
 - `src/push/dispatcher.rs` - Wrapped token strings in `Zeroizing<String>`
 
 ## Security Notes
 
 - The `zeroize` crate uses memory barriers to prevent compiler optimization of zeroing operations
-- `ZeroizeOnDrop` trait ensures automatic cleanup when values go out of scope
 - `Zeroizing<T>` wrapper provides RAII-style automatic zeroization
 
 ## References

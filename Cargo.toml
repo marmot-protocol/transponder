@@ -122,7 +122,8 @@ regex = "1.12"
 
 # Utilities
 thiserror = "2"
-zeroize = { version = "1.8", features = ["derive", "serde"] }
+# From 1.9.1 on, `{:?}` of a `Zeroizing` hides its content. Secrets rely on it.
+zeroize = { version = "1.9.1", features = ["serde"] }
 anyhow = "1.0"
 base64 = "0.22"
 hex = "0.4.3"

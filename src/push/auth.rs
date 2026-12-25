@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::Instant;
 use tracing::debug;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::Error;
 use crate::push::retry::SendAttemptResult;
@@ -90,14 +90,10 @@ pub(crate) trait AuthTokenGenerator {
 }
 
 /// Cached provider credential.
-#[derive(Zeroize, ZeroizeOnDrop)]
 struct CachedToken {
     token: Zeroizing<String>,
-    #[zeroize(skip)]
     minted_at: Instant,
-    #[zeroize(skip)]
     expires_at: SystemTime,
-    #[zeroize(skip)]
     refresh_at: SystemTime,
 }
 
