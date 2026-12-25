@@ -139,10 +139,10 @@ src/
 - A full limiter forgets the key with the oldest last use, even one at a limit. If it refused new keys instead, a sender could fill it and block every new device
 
 ### Push Dispatcher (push/dispatcher/)
-- Each configured provider has its own lane: a bounded queue (10,000), a queue loop, an active-request semaphore (100) and a live-task semaphore (200), so a throttled or failing provider cannot stall the other
+- Each configured provider has its own lane with two limits: 100 requests in progress, and 10,000 pushes in total. So a throttled or failing provider cannot stall the other
+- Each push is a task until it ends. It has no request in progress while it waits for another try, so failed pushes do not hold up new ones
 - A lane knows its provider only through the `Provider` trait (push/mod.rs): how it writes a device token, and how to send a push. The rest is the same code for every provider
 - Batch admission is atomic per lane; a full lane rejects only its own share, and the processor refunds those tokens' rate-limit charges
-- Spawns tasks for each notification (fire-and-forget)
 - Graceful shutdown waits for in-flight requests
 
 ### Health Server (server/health.rs)

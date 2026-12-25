@@ -20,7 +20,7 @@ Reasonable starting points:
 
 Why these numbers make sense today:
 
-- each push provider (APNs, FCM) has its own lane: up to 100 concurrent outbound requests, 200 live send tasks including retries in backoff, and a queue bounded at 10,000 pending notifications, so one throttled or failing provider cannot stall the other
+- each push provider (APNs, FCM) has its own lane: up to 100 concurrent outbound requests, and at most 10,000 pushes that wait or are being sent, so one throttled or failing provider cannot stall the other; a full lane takes about 30 MB
 - the event deduplication and rate-limit caches default to 100,000 entries each
 - replay suppression retains only decoded-content hashes in memory for the configured short window; it intentionally resets on restart
 - a full rate-limit cache takes about 15 MB at the default size, whatever the traffic; when it is full, new tokens push out the ones unused for longest, so watch `transponder_rate_limit_admission_evictions_total`

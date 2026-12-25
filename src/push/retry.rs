@@ -25,8 +25,7 @@ pub struct BackoffPermit {
 }
 
 impl BackoffPermit {
-    /// Create a new `BackoffPermit` wrapping an already-acquired concurrency
-    /// permit and the semaphore it was acquired from.
+    /// Wait for a concurrency permit of `semaphore`, which is never closed.
     ///
     /// Backoff sleeps are abandoned as soon as `shutdown` is cancelled.
     /// Provider backoff can last minutes (FCM asks for at least 60 seconds
@@ -35,16 +34,14 @@ impl BackoffPermit {
     /// retry is shed immediately instead of holding the drain open until its
     /// sleep ends.
     #[must_use]
-    pub fn new(
-        semaphore: Arc<Semaphore>,
-        permit: OwnedSemaphorePermit,
-        shutdown: CancellationToken,
-    ) -> Self {
-        Self {
+    pub async fn acquire(semaphore: Arc<Semaphore>, shutdown: CancellationToken) -> Self {
+        let mut permit = Self {
             semaphore,
-            permit: Some(permit),
+            permit: None,
             shutdown,
-        }
+        };
+        permit.reacquire().await;
+        permit
     }
 
     /// Sleep for `duration`, returning `false` if shutdown interrupted it.
@@ -62,13 +59,9 @@ impl BackoffPermit {
     }
 
     /// Re-acquire a permit before the next attempt. Awaits if all slots are busy.
-    /// Returns `Err` only if the semaphore was closed (shutdown).
-    async fn reacquire(&mut self) -> Result<(), tokio::sync::AcquireError> {
-        if self.permit.is_none() {
-            let p = self.semaphore.clone().acquire_owned().await?;
-            self.permit = Some(p);
-        }
-        Ok(())
+    async fn reacquire(&mut self) {
+        let permit = self.semaphore.clone().acquire_owned().await;
+        self.permit = Some(permit.expect("the semaphore is never closed"));
     }
 }
 
@@ -130,8 +123,8 @@ pub const FCM_MAX_BACKOFF: Duration = Duration::from_secs(240);
 /// are no longer timely". A content-free wake is useful only while it is
 /// close to the message that caused it; the next message sends a fresh wake.
 /// Five minutes allows two throttled retries (60s, then 120s) or three
-/// server-error retries (10s, 20s, 40s), and bounds how long a send task holds
-/// a decrypted device token and a live-task slot.
+/// server-error retries (10s, 20s, 40s). Only the waits between the tries count,
+/// not the time that a push spends in line for a request.
 pub const FCM_DELIVERY_DEADLINE: Duration = Duration::from_secs(300);
 
 /// Configuration for retry behavior.
@@ -282,9 +275,9 @@ pub enum SendAttemptResult {
 /// When `backoff_permit` is `Some`, the held concurrency permit is released
 /// for the duration of each backoff sleep and re-acquired before the next
 /// attempt. This keeps sleeping retries from occupying in-flight concurrency
-/// slots. If re-acquisition fails because the semaphore was closed (shutdown),
-/// the retry loop is aborted and returns [`PushSendOutcome::RetriesExhausted`]
-/// so the request is not mislabeled as an invalid token.
+/// slots. Shutdown ends the sleep and the retry loop, which then returns
+/// [`PushSendOutcome::RetriesExhausted`] so the request is not mislabeled as an
+/// invalid token.
 #[must_use = "retry result indicates success/failure and should not be ignored"]
 pub async fn with_retry<F, Fut>(
     config: &RetryConfig,
@@ -394,12 +387,12 @@ where
                 // requests can proceed, then re-acquire it before retrying.
                 if let Some(permit) = backoff_permit.as_deref_mut() {
                     permit.release();
-                    let slept = permit.sleep_unless_shutdown(wait_duration).await;
-                    if !slept || permit.reacquire().await.is_err() {
+                    if !permit.sleep_unless_shutdown(wait_duration).await {
                         // Shutdown: shed this request without classifying it
                         // as a dead device token.
                         return Ok(PushSendOutcome::RetriesExhausted);
                     }
+                    permit.reacquire().await;
                 } else {
                     sleep(wait_duration).await;
                 }
