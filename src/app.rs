@@ -305,7 +305,8 @@ mod tests {
         )
         .unwrap();
 
-        AppConfig::load(file.path()).unwrap()
+        // Without the developer's own settings.
+        AppConfig::load_with_env_iter(file.path(), []).unwrap()
     }
 
     #[tokio::test]

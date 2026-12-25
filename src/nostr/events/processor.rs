@@ -723,7 +723,7 @@ mod tests {
             processor_with(&Keys::generate(), |server| server.dedup_retention_secs = 60);
         let key = |n: usize| {
             let mut content_hash = [0; 32];
-            content_hash[..8].copy_from_slice(&n.to_le_bytes());
+            content_hash[..8].copy_from_slice(&(n as u64).to_le_bytes());
             TriggerKey::v1(content_hash)
         };
         let due = 2 * CLEANUP_BATCH_SIZE + 1;
@@ -817,26 +817,34 @@ mod tests {
     #[tokio::test]
     async fn a_trigger_that_no_queue_takes_is_not_remembered() {
         let server_keys = Keys::generate();
-        let event = apns_trigger(&server_keys, DEVICE).await;
-        let (processor, metrics) = processor_with(&server_keys, |server| {
-            server.encrypted_token_rate_limit_per_minute = 1;
-            server.device_token_rate_limit_per_minute = 1;
-        });
+        let token = encrypt(&server_keys, &TestToken::apns(DEVICE));
+        let at_its_limit = encrypt(&server_keys, &TestToken::apns(OTHER_DEVICE));
 
-        let full = processor
-            .push_dispatcher
-            .fill_queue_for_test(Platform::Apns);
-        assert_eq!(processor.process(&event).await, Failed);
+        for chunks in [vec![token.clone()], vec![token, at_its_limit]] {
+            let (processor, metrics) = processor_with(&server_keys, |server| {
+                server.encrypted_token_rate_limit_per_minute = 1;
+                server.device_token_rate_limit_per_minute = 1;
+            });
+            let earlier = apns_trigger(&server_keys, OTHER_DEVICE).await;
+            assert_eq!(processor.process(&earlier).await, Processed);
 
-        let remembered = gauge_value(&metrics, "transponder_dedup_cache_size", &[]);
-        assert_eq!(remembered, 0.0);
-        assert_eq!(timed(&metrics, "push_dispatch_admission", "failed"), 1);
-        let admitted = "transponder_notifications_admitted_per_event";
-        assert_eq!(histogram_sample_count(&metrics, admitted, &[]), 1);
-        assert_eq!(histogram_sample_sum(&metrics, admitted, &[]), 0.0);
+            let event = trigger(&server_keys, &chunks).await;
+            let full = processor
+                .push_dispatcher
+                .fill_queue_for_test(Platform::Apns);
+            assert_eq!(processor.process(&event).await, Failed);
 
-        drop(full);
-        assert_eq!(processor.process(&event).await, Processed);
+            // Only the earlier one is remembered, and only its push was admitted.
+            let remembered = gauge_value(&metrics, "transponder_dedup_cache_size", &[]);
+            assert_eq!(remembered, 1.0);
+            assert_eq!(timed(&metrics, "push_dispatch_admission", "failed"), 1);
+            let admitted = "transponder_notifications_admitted_per_event";
+            assert_eq!(histogram_sample_count(&metrics, admitted, &[]), 2);
+            assert_eq!(histogram_sample_sum(&metrics, admitted, &[]), 1.0);
+
+            drop(full);
+            assert_eq!(processor.process(&event).await, Processed);
+        }
     }
 
     /// A panic ends the processing of one event. When a relay delivers that event
