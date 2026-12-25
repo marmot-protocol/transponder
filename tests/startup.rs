@@ -71,6 +71,20 @@ fn free_port() -> u16 {
     ports.find(|port| is_free(*port)).unwrap()
 }
 
+/// A relay on this machine.
+///
+/// `MockRelay` binds a port to see whether it is free, and then again to use it.
+/// The second time fails if another test is starting a process: until that runs its
+/// program, it has a copy of the first socket.
+async fn run_relay() -> MockRelay {
+    for _ in 0..10 {
+        if let Ok(relay) = MockRelay::run().await {
+            return relay;
+        }
+    }
+    panic!("the relay should find a port");
+}
+
 async fn wait_until(what: &str, is_so: impl AsyncFn() -> bool) {
     let wait = async {
         while !is_so().await {
@@ -124,7 +138,7 @@ async fn the_server_passes_on_triggers_until_it_is_stopped() {
     let mdk = include_str!("../src/crypto/fixtures/mdk_push_v2_interop.json");
     let mdk: serde_json::Value = serde_json::from_str(mdk).unwrap();
     let server_key = mdk["server_nostr_secret_hex"].as_str().unwrap();
-    let relay = MockRelay::run().await.unwrap();
+    let relay = run_relay().await;
     // This Google does not let the server sign in, so the push never goes out to
     // the real FCM. It takes its time to say so.
     let google = MockServer::builder().start().await;
