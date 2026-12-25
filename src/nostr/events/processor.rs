@@ -3518,6 +3518,9 @@ mod tests {
         use crate::test_vectors::{GiftWrapBuilder, TestToken, TokenEncryptor, trigger_content};
         use base64::prelude::*;
 
+        // While only one subscriber exists, a log line that another test reaches
+        // first stays off for good. With a second one, tracing asks both.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let log = tempfile::NamedTempFile::new().unwrap();
         let _logging = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
