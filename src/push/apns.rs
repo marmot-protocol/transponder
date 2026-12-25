@@ -2,6 +2,7 @@
 //!
 //! Uses token-based (JWT) authentication with a .p8 key file.
 
+use std::sync::Once;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -211,6 +212,9 @@ pub struct ApnsClient {
     request_parts: ApnsRequestParts,
     pub(crate) token_cache: TokenCache<ApnsTokenGenerator>,
     pub(crate) metrics: Metrics,
+    /// For a warning that senders can cause with a device token of another app.
+    /// It is logged once, or they would decide how much is logged.
+    other_app_warning: Once,
     /// Test-only override for the APNs base URL (scheme + host + port).
     #[cfg(test)]
     pub(crate) test_base_url: Option<String>,
@@ -279,6 +283,7 @@ impl ApnsClient {
             request_parts,
             token_cache,
             metrics,
+            other_app_warning: Once::new(),
             #[cfg(test)]
             test_base_url: None,
             #[cfg(test)]
@@ -422,10 +427,12 @@ impl ApnsClient {
                         SendAttemptResult::Success(false)
                     }
                     "DeviceTokenNotForTopic" => {
-                        warn!(
-                            topic = %self.config.bundle_id,
-                            "APNs rejected a device token of another app; if this happens for every push, check apns.bundle_id"
-                        );
+                        self.other_app_warning.call_once(|| {
+                            warn!(
+                                topic = %self.config.bundle_id,
+                                "APNs rejected a device token of another app (logged once). If most pushes fail with invalid_token, check apns.bundle_id"
+                            );
+                        });
                         SendAttemptResult::Success(false)
                     }
                     reason => {
@@ -623,6 +630,7 @@ impl ApnsClient {
             request_parts,
             token_cache,
             metrics: Metrics::disabled(),
+            other_app_warning: Once::new(),
             test_base_url: None,
             #[cfg(test)]
             test_panic_on_send: false,
@@ -669,6 +677,7 @@ impl ApnsClient {
 mod tests {
     use super::*;
     use crate::test_metrics::{counter_value, histogram_sample_count};
+    use crate::test_support::LogCapture;
     use base64::Engine;
     use wiremock::matchers::{header, method, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1201,13 +1210,17 @@ mod tests {
     #[tokio::test]
     async fn errors_about_the_device_token_are_not_provider_failures() {
         let client = ApnsClient::mock(test_config(), false);
-        for reason in ["BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"] {
+        let log = LogCapture::start(tracing::Level::INFO);
+        for reason in ["BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"].repeat(2) {
             let result = client.handle_response(rejection(400, reason), "jwt").await;
             assert!(
                 matches!(result, SendAttemptResult::Success(false)),
                 "{reason}: {result:?}"
             );
         }
+        let log = log.text();
+        assert_eq!(log.matches("a device token of another app").count(), 1);
+        assert_eq!(log.lines().count(), 1, "{log}");
     }
 
     #[tokio::test(start_paused = true)]

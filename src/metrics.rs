@@ -41,14 +41,9 @@ pub struct Metrics {
     /// Total number of per-event processing tasks that panicked.
     pub event_processing_panicked_total: IntCounter,
 
-    /// Total number of events shed by global admission control before the
-    /// gift-wrap unwrap (ECDH) was attempted.
-    pub events_shed_total: IntCounter,
-
     /// Total number of events whose every carried token was shed purely by the
-    /// per-token rate limiters, admitting zero notifications. Like
-    /// [`Self::events_shed_total`] this is transient back-pressure: the event is
-    /// left retryable and is not counted as processed.
+    /// per-token rate limiters, admitting zero notifications. This is transient
+    /// back-pressure: the event is left retryable and is not counted as processed.
     pub events_rate_limited_total: IntCounter,
 
     /// Current number of events actively being processed.
@@ -196,10 +191,6 @@ pub enum EventOutcome {
     /// Every token the event carried was shed by the per-token rate limiters,
     /// so no notification was admitted. Transient: the event stays retryable.
     RateLimited,
-    /// Event was shed by the global pre-unwrap admission limiter. Transient
-    /// back-pressure, not a failure: the event stays retryable and must not
-    /// inflate the `failed` bucket.
-    Shed,
 }
 
 impl EventOutcome {
@@ -210,7 +201,6 @@ impl EventOutcome {
             Self::Processed => "processed",
             Self::Duplicate => "duplicate",
             Self::RateLimited => "rate_limited",
-            Self::Shed => "shed",
         }
     }
 }
@@ -293,12 +283,6 @@ impl Metrics {
             "Total number of per-event processing tasks that panicked",
         ))?;
         registry.register(Box::new(event_processing_panicked_total.clone()))?;
-
-        let events_shed_total = IntCounter::with_opts(Opts::new(
-            "transponder_events_shed_total",
-            "Total number of events shed by global admission control before the gift-wrap unwrap (ECDH) was attempted",
-        ))?;
-        registry.register(Box::new(events_shed_total.clone()))?;
 
         let events_rate_limited_total = IntCounter::with_opts(Opts::new(
             "transponder_events_rate_limited_total",
@@ -662,7 +646,6 @@ impl Metrics {
             events_deduplicated_total,
             events_failed_total,
             event_processing_panicked_total,
-            events_shed_total,
             events_rate_limited_total,
             events_in_flight,
             event_processing_duration_seconds,
@@ -794,14 +777,6 @@ impl Metrics {
         self.event_processing_panicked_total.inc();
     }
 
-    /// Record an event shed by global admission control before unwrap.
-    pub fn record_event_shed(&self) {
-        if !self.enabled {
-            return;
-        }
-        self.events_shed_total.inc();
-    }
-
     /// Record an event whose every token was shed by the per-token rate
     /// limiters, admitting zero notifications.
     pub fn record_event_rate_limited(&self) {
@@ -912,7 +887,7 @@ impl Metrics {
     /// Record a rate limited token.
     ///
     /// `cache_type` should be "encrypted_token" or "device_token".
-    /// `reason` should be "minute", "hour", or "capacity".
+    /// `reason` should be "minute" or "hour".
     pub fn record_rate_limited(&self, cache_type: &str, reason: &str) {
         if !self.enabled {
             return;
@@ -1264,7 +1239,6 @@ mod tests {
         metrics.record_event_processed();
         metrics.record_event_deduplicated();
         metrics.record_event_failed();
-        metrics.record_event_shed();
         metrics.record_event_rate_limited();
         metrics.inc_events_in_flight();
         metrics.observe_event_processing_duration(EventOutcome::Processed, 0.01);
@@ -1288,10 +1262,6 @@ mod tests {
         );
         assert_eq!(
             counter_value(&metrics, "transponder_events_failed_total", &[]),
-            1.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_events_shed_total", &[]),
             1.0
         );
         assert_eq!(

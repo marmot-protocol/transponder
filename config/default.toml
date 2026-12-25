@@ -48,8 +48,7 @@ shutdown_timeout_secs = 10
 
 # Maximum tracked keys for each rate limit cache (encrypted_token and device_token).
 # A key takes about 150 bytes, however often it is used. When a cache is full, a
-# new key replaces the one unused for longest that is below its limits. If the
-# keys unused for longest are all at a limit, the new key is rate limited.
+# new key replaces the one unused for longest.
 # Must be >= 1; a value of 0 is rejected at startup (it was previously swapped
 # for the 100000 default silently, per limiter).
 # Default: 100000 keys per cache
@@ -85,29 +84,14 @@ shutdown_timeout_secs = 10
 # Allowed: 1..=10000; larger overrides are rejected at startup.
 # device_token_rate_limit_per_hour = 5000
 
-# Maximum number of events processed concurrently.
-# Bounds total in-flight gift-wrap unwrap (ECDH) work. The relay event loop
-# admits up to this many events at once. Beyond it, relays are read more
-# slowly, so CPU spent on asymmetric crypto under a flood stays capped.
+# Maximum number of events processed at once. Beyond it, relays are read more
+# slowly.
+# Decrypting takes at most this many CPU cores. If other programs share the
+# machine, set it below the number of cores: anyone can flood the server with
+# junk, and it decrypts as much as the CPU allows. Reading can take one more core
+# for each flooded relay.
 # Default: 64
 # max_concurrent_event_processing = 64
-
-# Global crypto admission control (CPU-exhaustion DoS protection).
-# Checked BEFORE the gift-wrap unwrap (ECDH), across ALL senders, using a single
-# global budget. The server pubkey is public and gift wraps are sender-anonymous,
-# so a cheap global throttle sheds floods before spending asymmetric-crypto
-# cycles. Each token decrypt charges the same budget once more.
-# Set well above legitimate single-server load.
-# Default: 1600 (about 27 per second)
-# Allowed: 1..=10000; larger overrides are rejected at startup.
-# global_unwrap_rate_limit_per_minute = 1600
-
-# Global crypto admission control: max unwraps + token decrypts per hour.
-# Keep this at least 60 times the per-minute limit. Otherwise a flood can use up
-# the whole hour, and pushes stay blocked long after the flood ends.
-# Default: 100000
-# Allowed: 1..=100000; larger overrides are rejected at startup.
-# global_unwrap_rate_limit_per_hour = 100000
 
 [relays]
 # ClearNet relays to subscribe to

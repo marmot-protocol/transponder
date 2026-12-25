@@ -23,7 +23,8 @@ Why these numbers make sense today:
 - each push provider (APNs, FCM) has its own lane: up to 100 concurrent outbound requests, 200 live send tasks including retries in backoff, and a queue bounded at 10,000 pending notifications, so one throttled or failing provider cannot stall the other
 - the event deduplication and rate-limit caches default to 100,000 entries each
 - replay suppression retains only decoded-content hashes in memory for the configured short window; it intentionally resets on restart
-- a full rate-limit cache takes about 15 MB at the default size, whatever the traffic; when it is full, new tokens push out the ones unused for longest, so watch `transponder_rate_limit_admission_evictions_total` and `transponder_tokens_rate_limited_total{reason="capacity"}`
+- a full rate-limit cache takes about 15 MB at the default size, whatever the traffic; when it is full, new tokens push out the ones unused for longest, so watch `transponder_rate_limit_admission_evictions_total`
+- anyone can send the server events, and it decrypts as many as the CPU allows; if other programs share the machine, set `server.max_concurrent_event_processing` below the number of CPU cores or limit the CPU of the service (see [Floods](../README.md#floods))
 - Tor adds noticeable memory and connection-management overhead, which is why the default build leaves it disabled
 
 If you need to run on a smaller VM, lower the cache sizes in `config/production.toml`.

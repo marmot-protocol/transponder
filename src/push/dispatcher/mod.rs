@@ -37,6 +37,7 @@ use zeroize::Zeroizing;
 use crate::crypto::{Platform, TokenPayload};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
+use crate::push::fcm::is_valid_fcm_token;
 use crate::push::retry::PushSendOutcome;
 use crate::push::{ApnsClient, FcmClient};
 
@@ -168,6 +169,9 @@ struct ProviderLane {
     /// the live-task bound.
     live_task_semaphore: Arc<Semaphore>,
     queue_depth: Arc<AtomicUsize>,
+    /// Whether a warning about the full queue was logged since the queue was
+    /// last empty. Anyone can fill it, and would decide how much is logged.
+    warned_full: AtomicBool,
 }
 
 /// Push notification dispatcher.
@@ -264,6 +268,7 @@ impl PushDispatcher {
                 semaphore,
                 live_task_semaphore,
                 queue_depth,
+                warned_full: AtomicBool::new(false),
             });
         }
 
@@ -363,12 +368,6 @@ impl PushDispatcher {
                     "push notification failed (invalid token)"
                 );
                 metrics.record_push_failed(platform_str, "invalid_token");
-            }
-            PushSendOutcome::LocallyRejected => {
-                // The provider was never contacted, so this says nothing about
-                // delivery health and must neither heal nor harm its signal.
-                trace!(service = service_name, "push token rejected locally");
-                metrics.record_push_failed(platform_str, "locally_rejected");
             }
             PushSendOutcome::Throttled => {
                 // Backpressure proves the provider is reachable and must not be
@@ -617,14 +616,11 @@ impl PushDispatcher {
             self.lanes.iter().map(|_| Vec::new()).collect();
 
         for payload in payloads {
-            // These platform/encoding filters are now a defensive second layer:
-            // `process_inner` pre-filters undispatchable tokens (unconfigured
-            // platform / non-UTF-8 FCM) via `accepts` / `token_is_encodable`
-            // BEFORE charging the rate limiters, so it can refund and count the
-            // drop (#177). Keeping the checks here too means `dispatch` never
-            // enqueues an undeliverable token even if a caller skips the
-            // pre-filter, but in the normal event path these `continue`s do not
-            // fire.
+            // `process_inner` has already dropped the tokens that cannot be
+            // sent, with `accepts` and `token_is_encodable`, before it charged
+            // the rate limiters (#177). The checks here cover only what this
+            // function needs: a lane and text. In the normal event path these
+            // `continue`s do not fire.
             let Some(lane_index) = self
                 .lanes
                 .iter()
@@ -674,6 +670,9 @@ impl PushDispatcher {
             if tokens.is_empty() {
                 continue;
             }
+            if lane.sender.capacity() == lane.sender.max_capacity() {
+                lane.warned_full.store(false, Ordering::Relaxed);
+            }
             match lane.sender.try_reserve_many(tokens.len()) {
                 Ok(permits) => reserved.push((lane, tokens, permits)),
                 Err(error) => {
@@ -682,12 +681,12 @@ impl PushDispatcher {
                     let platform = platform_label(lane.platform);
                     last_error = Some(match error {
                         mpsc::error::TrySendError::Full(_) => {
-                            warn!(
-                                platform,
-                                requested,
-                                available = lane.sender.capacity(),
-                                "Push queue full, rejecting this provider's share of the batch"
-                            );
+                            if !lane.warned_full.swap(true, Ordering::Relaxed) {
+                                warn!(
+                                    platform,
+                                    "Push queue full, dropping pushes until there is room"
+                                );
+                            }
                             Error::Dispatch(format!(
                                 "Push queue full: unable to queue {requested} {platform} notifications"
                             ))
@@ -753,19 +752,19 @@ impl PushDispatcher {
         self.lane(platform).is_some()
     }
 
-    /// Whether `payload`'s device token is transport-encodable for its platform.
+    /// Whether `payload`'s device token can be sent to its provider at all.
     ///
-    /// FCM tokens are sent as UTF-8 strings, so a non-UTF-8 device-token blob is
-    /// undeliverable and [`Self::dispatch`] would silently drop it. Checking here
-    /// lets `process_inner` treat that token as a terminal drop and refund /
-    /// count it, rather than spend rate-limit budget on a notification that can
-    /// never be sent (#177). APNs tokens are hex-encoded from raw bytes, so they
-    /// are always encodable.
+    /// `process_inner` drops a token that cannot before it counts against a rate
+    /// limit (#177). Otherwise senders could fill the limiters with made-up
+    /// tokens as fast as the server decrypts them, since no provider is asked.
+    /// APNs tokens are hex-encoded from raw bytes, so all of them can be sent.
     #[must_use]
     pub fn token_is_encodable(payload: &TokenPayload) -> bool {
         match payload.platform {
             Platform::Apns => true,
-            Platform::Fcm => payload.device_token_string().is_some(),
+            Platform::Fcm => {
+                std::str::from_utf8(&payload.device_token).is_ok_and(is_valid_fcm_token)
+            }
         }
     }
 
@@ -1135,38 +1134,46 @@ mod tests {
 
     #[tokio::test]
     async fn send_push_records_invalid_token_metrics() {
-        // FCM still short-circuits a clearly-malformed (here empty) token to
-        // the InvalidToken outcome before spending an OAuth round-trip. The
-        // APNs client no longer re-validates token format (issue #199): the
-        // dispatcher only ever feeds it even-length hex from
-        // `TokenPayload::device_token_hex()`, the single source of truth, so
-        // there is no dispatch-path APNs "invalid_token" case to exercise.
         use crate::config::FcmConfig;
-        use crate::metrics::Metrics;
-        use crate::push::FcmClient;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let fcm_server = MockServer::start().await;
+        let unregistered = serde_json::json!({ "error": {
+            "code": 404, "message": "", "status": "NOT_FOUND",
+            "details": [{
+                "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+                "errorCode": "UNREGISTERED",
+            }],
+        }});
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(unregistered))
+            .mount(&fcm_server)
+            .await;
         let fcm_config = FcmConfig {
             enabled: true,
             service_account_path: String::new(),
             project_id: "test-project".to_string(),
         };
+        let mut client = FcmClient::mock(fcm_config, true);
+        client.test_fcm_api_base_url = Some(fcm_server.uri());
+        let expires_at = std::time::SystemTime::now() + Duration::from_secs(3600);
+        client.seed_token("cached", expires_at).await;
         let metrics = Metrics::new().unwrap();
-
-        let delivery_health = DeliveryHealth::default();
 
         PushDispatcher::send_push(
             Platform::Fcm,
-            Zeroizing::new("".to_string()),
+            Zeroizing::new("fcm-token".to_string()),
             None,
-            Some(Arc::new(FcmClient::mock(fcm_config, true))),
+            Some(Arc::new(client)),
             metrics.clone(),
-            &delivery_health,
+            &DeliveryHealth::default(),
             None,
         )
         .await;
 
         assert_eq!(
-            push_failed_metric_value(&metrics, "fcm", "locally_rejected"),
+            push_failed_metric_value(&metrics, "fcm", "invalid_token"),
             1
         );
     }
@@ -1434,11 +1441,13 @@ mod tests {
             platform: Platform::Fcm,
             device_token: b"fcm-token-123".to_vec().into(),
         }));
-        // Non-UTF-8 FCM token is NOT encodable — dispatch() would drop it.
-        assert!(!PushDispatcher::token_is_encodable(&TokenPayload {
-            platform: Platform::Fcm,
-            device_token: vec![0xff, 0xfe, 0x00, 0x01].into(),
-        }));
+        // Bytes that are not UTF-8, and text that no FCM token contains.
+        for token in [&[0xff, 0xfe, 0x00, 0x01][..], b"token with space"] {
+            assert!(!PushDispatcher::token_is_encodable(&TokenPayload {
+                platform: Platform::Fcm,
+                device_token: token.to_vec().into(),
+            }));
+        }
     }
 
     #[tokio::test]
@@ -2305,6 +2314,49 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_full_queue_is_logged_once_until_it_has_been_empty() {
+        use crate::config::ApnsConfig;
+        use crate::push::ApnsClient;
+        use crate::test_support::LogCapture;
+
+        let apns_config = ApnsConfig {
+            enabled: true,
+            key_id: "KEY123".to_string(),
+            team_id: "TEAM456".to_string(),
+            private_key_path: String::new(),
+            environment: crate::config::ApnsEnvironment::Sandbox,
+            bundle_id: "com.example.app".to_string(),
+            payload_mode: Default::default(),
+            alert_title: String::new(),
+            alert_body: String::new(),
+            collapse_id: String::new(),
+        };
+        let dispatcher = PushDispatcher::new(Some(ApnsClient::mock(apns_config, true)), None);
+        let queue = &dispatcher.test_lane(Platform::Apns).sender;
+        let log = LogCapture::start(tracing::Level::INFO);
+
+        for times_full in 1..=2 {
+            // One place stays free, which is too little for two pushes.
+            let places = queue
+                .reserve_many(MAX_PENDING_QUEUE_SIZE - 1)
+                .await
+                .unwrap();
+            for _ in 0..3 {
+                assert!(
+                    dispatcher
+                        .dispatch(repeated_apns_payloads(2))
+                        .await
+                        .is_err()
+                );
+            }
+            assert_eq!(log.text().matches("Push queue full").count(), times_full);
+
+            drop(places);
+            assert!(dispatcher.dispatch(repeated_apns_payloads(1)).await.is_ok());
+        }
+    }
+
     /// Regression test for the increment-after-send race in `dispatch()`.
     ///
     /// `dispatch()` must increment `queue_depth` for the whole batch *before*
@@ -2592,7 +2644,7 @@ mod tests {
                 .admitted,
             fcm_batch
         );
-        // The slots hold sends FCM actually throttled, not local rejections.
+        // The slots hold sends FCM actually throttled.
         // A live-task permit is taken before the request is spawned, so wait
         // for the requests themselves. The mock signals each one, so this wait
         // runs the same lines on every run; a polling loop that can exit on

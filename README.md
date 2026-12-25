@@ -112,10 +112,8 @@ shutdown_timeout_secs = 10
 # device_token_rate_limit_per_minute = 240     # Per device (spam protection)
 # device_token_rate_limit_per_hour = 5000
 
-# CPU-exhaustion DoS protection (admission control before gift-wrap unwrap)
-# max_concurrent_event_processing = 64            # Bounds in-flight unwrap (ECDH) work
-# global_unwrap_rate_limit_per_minute = 1600      # Global crypto throttle (all senders)
-# global_unwrap_rate_limit_per_hour = 100000      # Keep at least 60x the per-minute limit
+# Events processed at once, and so how many CPU cores decrypting can take
+# max_concurrent_event_processing = 64
 
 [relays]
 # ClearNet relays to subscribe to
@@ -226,33 +224,22 @@ Rate-count settings are validated before the limiters are constructed:
 | --- | ---: | ---: | ---: |
 | `encrypted_token_rate_limit_per_minute`, `device_token_rate_limit_per_minute` | 1 | 1,000 | 240 |
 | `encrypted_token_rate_limit_per_hour`, `device_token_rate_limit_per_hour` | 1 | 10,000 | 5,000 |
-| `global_unwrap_rate_limit_per_minute` | 1 | 10,000 | 1,600 |
-| `global_unwrap_rate_limit_per_hour` | 1 | 100,000 | 100,000 |
 
-The token ceilings allow roughly four times the default minute burst and twice
-its hourly volume. The larger global minute ceiling leaves room for bursts of
-aggregate server traffic; the global hourly default is already at its ceiling.
-TOML and environment overrides above these ceilings fail at startup with the
-offending field's name.
+The ceilings allow roughly four times the default minute burst and twice its
+hourly volume. TOML and environment overrides above these ceilings fail at
+startup with the offending field's name. There is no limit on events in total,
+because anyone could use it up; see [Floods](#floods).
 
 A limit holds in any 60 seconds or 60 minutes, not per calendar minute or hour.
 Uses are counted in slots of 10 seconds and 10 minutes, and each use counts until
 its whole slot is out of the window. A limit that was reached therefore lifts
 60 to 70 seconds, or 60 to 70 minutes, after the uses that filled it.
 
-Keep `global_unwrap_rate_limit_per_hour` at least 60 times
-`global_unwrap_rate_limit_per_minute`, as the defaults do. The hourly limit counts
-work for an hour, so with a higher minute limit a flood can use it up, and pushes
-stay blocked long after the flood ends. At the hourly ceiling, that means a minute
-limit of at most 1,666.
-
 `max_rate_limit_cache_size` caps how many tokens each of the two token limiters
 remembers, at most 1,000,000. A token takes about 150 bytes, however often it is
 used, so a full limiter takes about 15 MB at the default size and 150 MB at the
-maximum. When a limiter is full, a new token replaces the one unused for longest
-that is below its limits. The replaced token can then be used up to its limits
-again. If the 32 tokens unused for longest are all at a limit, the new token is
-rate limited instead.
+maximum. When a limiter is full, a new token replaces the one unused for longest,
+which can then be used up to its limits again.
 
 ### Environment Variables
 
@@ -528,8 +515,8 @@ Transponder exposes Prometheus metrics at `/metrics` on the health server port (
 | `transponder_events_received_total` | Counter | - | Total events received from relays |
 | `transponder_events_processed_total` | Counter | - | Total events successfully processed |
 | `transponder_events_deduplicated_total` | Counter | - | Total events skipped (already processed) |
-| `transponder_events_failed_total` | Counter | - | Total events that failed processing |
-| `transponder_events_shed_total` | Counter | - | Total events shed by global admission control before the gift-wrap unwrap (ECDH) was attempted |
+| `transponder_events_failed_total` | Counter | - | Total events that failed processing, such as events that cannot be decrypted |
+| `transponder_events_rate_limited_total` | Counter | - | Total events whose tokens were all rate limited |
 | `transponder_events_in_flight` | Gauge | - | Current number of events actively being processed |
 | `transponder_event_processing_duration_seconds` | Histogram | `outcome` | End-to-end duration of event processing |
 | `transponder_gift_wrap_unwrap_duration_seconds` | Histogram | `outcome` | Duration of NIP-59 gift-wrap unwraps |
@@ -553,12 +540,12 @@ Transponder exposes Prometheus metrics at `/metrics` on the health server port (
 | `transponder_rate_limit_evictions_total` | Counter | `type` | Tokens forgotten because they were unused for over an hour |
 | `transponder_rate_limit_admission_evictions_total` | Counter | `type` | Tokens forgotten early to make room for a new one |
 
-Label values: `type` = `encrypted_token` or `device_token`; `reason` = `minute`, `hour`, or `capacity`
+Label values: `type` = `encrypted_token` or `device_token`; `reason` = `minute` or `hour`
 
-A full limiter forgets tokens that are below their limits to make room for new ones, and their use counts start again at zero. A new token is rejected with `reason="capacity"` only when the tokens unused for longest are all at a limit. If `transponder_rate_limit_admission_evictions_total` or `transponder_tokens_rate_limited_total{reason="capacity"}` keeps growing, raise `max_rate_limit_cache_size`.
+A full limiter forgets the token unused for longest to make room for a new one, and its use counts start again at zero. If `transponder_rate_limit_admission_evictions_total` keeps growing, raise `max_rate_limit_cache_size`.
 
 `outcome` values vary by metric group:
-- Event processing: `processed`, `duplicate`, `failed`
+- Event processing: `processed`, `duplicate`, `rate_limited`, `failed`
 - Gift-wrap unwrap, notification parse, token decrypt, and push admission: `success`, `failed`
 
 #### Push Notifications
@@ -691,6 +678,14 @@ The `marmot-push-v2` KEM private keys are equally sensitive: each one decrypts e
 - **Outbound policy**: Allow HTTPS egress to relays, APNs, and FCM; onion relay support may require broader Tor-compatible egress
 - **Tor is opt-in**: The default build rejects onion relay configuration unless you compile with `--features tor`
 
+### Floods
+
+Anyone who knows the server's public key can send it events, anonymously. The server therefore has no limit on events in total: one sender could use it up and keep everyone else's pushes out. The CPU is the limit. When it is busy, the server reads relays more slowly, and a valid trigger waits its turn, usually for a fraction of a second.
+
+- **CPU**: Decrypting takes at most `max_concurrent_event_processing` cores, and reading can take one more for each flooded relay. If other programs share the machine, lower the setting or limit the CPU of the service.
+- **Made-up device tokens**: Only APNs and FCM can tell these from real ones. They take up places in the provider's queue, so other pushes can be seconds late, and are dropped while the queue is full.
+- **What to watch**: The rate of `transponder_events_received_total` shows a flood. With made-up device tokens, `transponder_push_failed_total{reason="invalid_token"}` rises too, and `transponder_push_queue_rejected_total` counts the dropped pushes. A flood does not fill the log: events that cannot be used are logged at debug level only.
+
 ### Memory of Past Triggers
 
 To ignore repeated triggers and to limit rates, the server remembers a little about past triggers. All of it is in memory only and gone after a restart. None of it is logged, and the metrics only count entries.
@@ -698,13 +693,13 @@ To ignore repeated triggers and to limit rates, the server remembers a little ab
 | Remembered | As | What it could link | For how long |
 |---|---|---|---|
 | Gift wraps | Event ID, which is public | Copies of the same gift wrap | Until 35,000 newer ones have arrived |
-| Processed triggers | Version and SHA-256 hash of the content | Copies of the same trigger | `dedup_retention_secs`, 5 minutes by default, and until a cleanup reaches it |
+| Processed triggers | Version and SHA-256 hash of the content | Copies of the same trigger | `dedup_retention_secs`, 5 minutes by default, and up to a minute more |
 | Encrypted tokens | Keyed hash and use counts | Triggers that carry the same encrypted token, such as those of one group for one device | At most 71 minutes after the last use |
 | Device tokens | Keyed hash of platform and token, and use counts | All pushes to one app installation, from any group and for any account on it | At most 71 minutes after the last use |
 
 - The key of the hashes is random, never leaves the process, and is a different one for each limiter and after every restart. Without it, a hash cannot be matched to a token.
 - The use counts say how many uses fell into each 10 seconds of the last minute of use and each 10 minutes of its last hour. The limits need this much: with coarser counts, a device that reached a limit would stay blocked for longer.
-- A cleanup runs every minute. It removes up to 1,000 processed triggers that are due and every token that is, whatever the other traffic is.
+- A cleanup runs every minute. It removes everything that is due, whatever the other traffic is.
 
 ### Logging Security
 

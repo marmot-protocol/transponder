@@ -29,13 +29,12 @@
 //! the files must not be group/other readable.
 
 use config::{Config, ConfigBuilder, File, FileFormat, builder::DefaultState};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use std::{env, ffi::OsString, fs, net::SocketAddr, path::Path};
 use zeroize::Zeroizing;
 
 use crate::defaults::{
-    DEFAULT_DEDUP_RETENTION_SECS, DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_HOUR,
-    DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_MINUTE, DEFAULT_MAX_CONCURRENT_EVENT_PROCESSING,
+    DEFAULT_DEDUP_RETENTION_SECS, DEFAULT_MAX_CONCURRENT_EVENT_PROCESSING,
     DEFAULT_MAX_DEDUP_CACHE_SIZE, DEFAULT_MAX_SIZE as DEFAULT_MAX_RATE_LIMIT_CACHE_SIZE,
     DEFAULT_MAX_TOKENS_PER_EVENT, DEFAULT_RATE_LIMIT_PER_HOUR, DEFAULT_RATE_LIMIT_PER_MINUTE,
     MAX_TOKENS_PER_EVENT,
@@ -84,14 +83,6 @@ fn default_dedup_retention_secs() -> u64 {
 
 fn default_max_concurrent_event_processing() -> usize {
     DEFAULT_MAX_CONCURRENT_EVENT_PROCESSING
-}
-
-fn default_global_unwrap_rate_limit_per_minute() -> u32 {
-    DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_MINUTE
-}
-
-fn default_global_unwrap_rate_limit_per_hour() -> u32 {
-    DEFAULT_GLOBAL_UNWRAP_LIMIT_PER_HOUR
 }
 
 fn default_max_rate_limit_cache_size() -> usize {
@@ -164,8 +155,8 @@ pub struct ServerConfig {
     /// device token).
     ///
     /// A key takes about 150 bytes, however often it is used. When a limiter is
-    /// full, a new key replaces the one unused for longest that is below its
-    /// limits. Default: 100,000 keys per limiter.
+    /// full, a new key replaces the one unused for longest. Default: 100,000 keys
+    /// per limiter.
     #[serde(default = "default_max_rate_limit_cache_size")]
     pub max_rate_limit_cache_size: usize,
 
@@ -204,30 +195,17 @@ pub struct ServerConfig {
 
     /// Maximum number of events processed concurrently.
     ///
-    /// Bounds total in-flight gift-wrap unwrap (ECDH) work. The relay event
-    /// loop admits up to this many events at once; while all permits are taken,
-    /// relays are read more slowly.
+    /// Bounds the CPU cores that decrypting can take, since anyone can send
+    /// events. While this many are in progress, relays are read more slowly.
     /// Default: 64.
     #[serde(default = "default_max_concurrent_event_processing")]
     pub max_concurrent_event_processing: usize,
 
-    /// Global maximum gift-wrap unwraps plus token decrypts per minute.
-    ///
-    /// Cheap admission control checked BEFORE the gift-wrap unwrap. The server
-    /// pubkey is public and gift wraps are sender-anonymous, so this global
-    /// throttle sheds floods before spending asymmetric-crypto cycles. Each
-    /// token decrypt also charges this shared budget.
-    /// Allowed: 1..=10,000. Default: 1,600 (about 27 per second).
-    #[serde(default = "default_global_unwrap_rate_limit_per_minute")]
-    pub global_unwrap_rate_limit_per_minute: u32,
-
-    /// Global maximum gift-wrap unwraps plus token decrypts per hour.
-    ///
-    /// Keep this at least 60 times the per-minute limit. Otherwise a flood can
-    /// exhaust it, and pushes stay blocked long after the flood ends.
-    /// Allowed: 1..=100,000. Default: 100,000.
-    #[serde(default = "default_global_unwrap_rate_limit_per_hour")]
-    pub global_unwrap_rate_limit_per_hour: u32,
+    // Settings that no longer exist. They are accepted and ignored, so that a
+    // server that still sets them starts after an update.
+    pub(crate) global_unwrap_rate_limit_per_minute: Option<IgnoredAny>,
+    pub(crate) global_unwrap_rate_limit_per_hour: Option<IgnoredAny>,
+    pub(crate) dedup_state_path: Option<IgnoredAny>,
 }
 
 fn default_shutdown_timeout() -> u64 {
@@ -290,8 +268,6 @@ const MAX_CACHE_ENTRIES: usize = 1_000_000;
 /// switch a limit off.
 const MAX_TOKEN_RATE_PER_MINUTE: u32 = 1_000;
 const MAX_TOKEN_RATE_PER_HOUR: u32 = 10_000;
-const MAX_GLOBAL_RATE_PER_MINUTE: u32 = 10_000;
-const MAX_GLOBAL_RATE_PER_HOUR: u32 = 100_000;
 
 /// Upper bound for [`ServerConfig::max_concurrent_event_processing`].
 ///
@@ -986,6 +962,26 @@ impl AppConfig {
 }
 
 impl ServerConfig {
+    /// Names of the settings that are set but no longer exist, for startup to
+    /// report once logging runs.
+    #[must_use]
+    pub fn removed_settings(&self) -> Vec<&'static str> {
+        [
+            (
+                "server.global_unwrap_rate_limit_per_minute",
+                self.global_unwrap_rate_limit_per_minute,
+            ),
+            (
+                "server.global_unwrap_rate_limit_per_hour",
+                self.global_unwrap_rate_limit_per_hour,
+            ),
+            ("server.dedup_state_path", self.dedup_state_path),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|_| name))
+        .collect()
+    }
+
     /// Rejects rate-limit counts outside `1..=ceiling`, and rejects the cache
     /// sizes, `max_tokens_per_event`, `shutdown_timeout_secs`, and
     /// `max_concurrent_event_processing` when set to `0`,
@@ -1059,16 +1055,6 @@ impl ServerConfig {
                 "server.device_token_rate_limit_per_hour",
                 self.device_token_rate_limit_per_hour,
                 MAX_TOKEN_RATE_PER_HOUR,
-            ),
-            (
-                "server.global_unwrap_rate_limit_per_minute",
-                self.global_unwrap_rate_limit_per_minute,
-                MAX_GLOBAL_RATE_PER_MINUTE,
-            ),
-            (
-                "server.global_unwrap_rate_limit_per_hour",
-                self.global_unwrap_rate_limit_per_hour,
-                MAX_GLOBAL_RATE_PER_HOUR,
             ),
         ] {
             if value == 0 {
@@ -2421,8 +2407,6 @@ mod tests {
         assert_eq!(default_rate_limit_per_minute(), 240);
         assert_eq!(default_rate_limit_per_hour(), 5000);
         assert_eq!(default_max_concurrent_event_processing(), 64);
-        assert_eq!(default_global_unwrap_rate_limit_per_minute(), 1_600);
-        assert_eq!(default_global_unwrap_rate_limit_per_hour(), 100_000);
     }
 
     #[test]
@@ -2555,8 +2539,6 @@ mod tests {
         assert_eq!(config.server.device_token_rate_limit_per_hour, 5000);
         assert_eq!(config.server.max_tokens_per_event, MAX_TOKENS_PER_EVENT);
         assert_eq!(config.server.max_concurrent_event_processing, 64);
-        assert_eq!(config.server.global_unwrap_rate_limit_per_minute, 1_600);
-        assert_eq!(config.server.global_unwrap_rate_limit_per_hour, 100_000);
     }
 
     #[test]
@@ -2570,8 +2552,6 @@ mod tests {
             device_token_rate_limit_per_minute = 50
             device_token_rate_limit_per_hour = 1000
             max_concurrent_event_processing = 32
-            global_unwrap_rate_limit_per_minute = 300
-            global_unwrap_rate_limit_per_hour = 15000
         "#;
 
         let file = create_temp_config(config_content);
@@ -2583,28 +2563,33 @@ mod tests {
         assert_eq!(config.server.device_token_rate_limit_per_hour, 1000);
         assert_eq!(config.server.max_tokens_per_event, 25);
         assert_eq!(config.server.max_concurrent_event_processing, 32);
-        assert_eq!(config.server.global_unwrap_rate_limit_per_minute, 300);
-        assert_eq!(config.server.global_unwrap_rate_limit_per_hour, 15_000);
     }
 
     #[test]
-    fn test_global_unwrap_admission_env_overrides() {
-        let config = from_test_env(&[
-            ("TRANSPONDER_SERVER_MAX_CONCURRENT_EVENT_PROCESSING", "16"),
-            (
-                "TRANSPONDER_SERVER_GLOBAL_UNWRAP_RATE_LIMIT_PER_MINUTE",
-                "120",
-            ),
-            (
-                "TRANSPONDER_SERVER_GLOBAL_UNWRAP_RATE_LIMIT_PER_HOUR",
-                "7200",
-            ),
-        ])
+    fn settings_that_no_longer_exist_are_ignored_and_reported() {
+        let file = create_temp_config("[server]\nglobal_unwrap_rate_limit_per_minute = 1600\n");
+        let config = load_with_test_env(
+            file.path(),
+            &[
+                (
+                    "TRANSPONDER_SERVER_GLOBAL_UNWRAP_RATE_LIMIT_PER_HOUR",
+                    "100000",
+                ),
+                ("TRANSPONDER_SERVER_DEDUP_STATE_PATH", "/state/dedup"),
+            ],
+        )
         .unwrap();
 
-        assert_eq!(config.server.max_concurrent_event_processing, 16);
-        assert_eq!(config.server.global_unwrap_rate_limit_per_minute, 120);
-        assert_eq!(config.server.global_unwrap_rate_limit_per_hour, 7200);
+        assert_eq!(
+            config.server.removed_settings(),
+            [
+                "server.global_unwrap_rate_limit_per_minute",
+                "server.global_unwrap_rate_limit_per_hour",
+                "server.dedup_state_path",
+            ]
+        );
+        let config = from_test_env(&[]).unwrap();
+        assert!(config.server.removed_settings().is_empty());
     }
 
     // Policy boundaries are literal here so a change to a validation constant
@@ -2614,8 +2599,6 @@ mod tests {
         ("encrypted_token_rate_limit_per_hour", 10_000),
         ("device_token_rate_limit_per_minute", 1_000),
         ("device_token_rate_limit_per_hour", 10_000),
-        ("global_unwrap_rate_limit_per_minute", 10_000),
-        ("global_unwrap_rate_limit_per_hour", 100_000),
     ];
 
     #[test]
@@ -2680,8 +2663,6 @@ mod tests {
         "encrypted_token_rate_limit_per_hour",
         "device_token_rate_limit_per_minute",
         "device_token_rate_limit_per_hour",
-        "global_unwrap_rate_limit_per_minute",
-        "global_unwrap_rate_limit_per_hour",
         "max_rate_limit_cache_size",
         "max_concurrent_event_processing",
     ];
@@ -2747,11 +2728,6 @@ mod tests {
             ),
             ("TRANSPONDER_SERVER_DEVICE_TOKEN_RATE_LIMIT_PER_MINUTE", "1"),
             ("TRANSPONDER_SERVER_DEVICE_TOKEN_RATE_LIMIT_PER_HOUR", "1"),
-            (
-                "TRANSPONDER_SERVER_GLOBAL_UNWRAP_RATE_LIMIT_PER_MINUTE",
-                "1",
-            ),
-            ("TRANSPONDER_SERVER_GLOBAL_UNWRAP_RATE_LIMIT_PER_HOUR", "1"),
             ("TRANSPONDER_SERVER_MAX_RATE_LIMIT_CACHE_SIZE", "1"),
             ("TRANSPONDER_SERVER_MAX_CONCURRENT_EVENT_PROCESSING", "1"),
         ])
@@ -2761,8 +2737,6 @@ mod tests {
         assert_eq!(config.server.encrypted_token_rate_limit_per_hour, 1);
         assert_eq!(config.server.device_token_rate_limit_per_minute, 1);
         assert_eq!(config.server.device_token_rate_limit_per_hour, 1);
-        assert_eq!(config.server.global_unwrap_rate_limit_per_minute, 1);
-        assert_eq!(config.server.global_unwrap_rate_limit_per_hour, 1);
         assert_eq!(config.server.max_rate_limit_cache_size, 1);
         assert_eq!(config.server.max_concurrent_event_processing, 1);
     }

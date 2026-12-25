@@ -253,10 +253,8 @@ const fn exhausted_outcome(status_code: u16) -> PushSendOutcome {
 pub enum PushSendOutcome {
     /// The push provider accepted the notification.
     Sent,
-    /// The provider or local validation identified a dead/invalid device token.
+    /// The provider said that the device token is invalid or no longer in use.
     InvalidToken,
-    /// The token was rejected locally and the provider was never contacted.
-    LocallyRejected,
     /// Provider backpressure or request timeout exhausted the retry budget.
     Throttled,
     /// A transient provider failure consumed the bounded retry budget.

@@ -2,6 +2,7 @@
 //!
 //! Uses service account credentials for OAuth2 authentication.
 
+use std::sync::Once;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -377,6 +378,11 @@ pub struct FcmClient {
     pub(crate) http_client: Client,
     pub(crate) token_cache: TokenCache<FcmTokenGenerator>,
     pub(crate) metrics: Metrics,
+    /// For warnings that senders can cause with a device token of another
+    /// project or platform. Each is logged once, or they would decide how much
+    /// is logged.
+    other_project_warning: Once,
+    other_platform_warning: Once,
     /// Test-only override for the FCM v1 API base URL (scheme + host + port).
     #[cfg(test)]
     pub(crate) test_fcm_api_base_url: Option<String>,
@@ -438,6 +444,8 @@ impl FcmClient {
             http_client,
             token_cache,
             metrics,
+            other_project_warning: Once::new(),
+            other_platform_warning: Once::new(),
             #[cfg(test)]
             test_fcm_api_base_url: None,
             #[cfg(test)]
@@ -495,16 +503,6 @@ impl FcmClient {
         device_token: Zeroizing<String>,
         backoff_permit: Option<&mut crate::push::retry::BackoffPermit>,
     ) -> Result<PushSendOutcome> {
-        // Validate token format before spending an OAuth-authenticated round-trip
-        // and FCM quota on a clearly-malformed token (mirrors APNs).
-        if !is_valid_fcm_token(device_token.as_str()) {
-            trace!(
-                token_len = device_token.len(),
-                "Invalid FCM device token format"
-            );
-            return Ok(PushSendOutcome::LocallyRejected);
-        }
-
         // Record one duration sample per logical push, across all retries, so
         // push_request_duration_seconds counts notifications rather than HTTP
         // attempts (issue #168). Per-attempt HTTP status stays in
@@ -615,15 +613,19 @@ impl FcmClient {
                 SendAttemptResult::Success(false)
             }
             (Some("SENDER_ID_MISMATCH"), _) => {
-                warn!(
-                    "FCM rejected a device token of another Firebase project; if this happens for every push, check the service account and fcm.project_id"
-                );
+                self.other_project_warning.call_once(|| {
+                    warn!(
+                        "FCM rejected a device token of another Firebase project (logged once). If most pushes fail with invalid_token, check the service account and fcm.project_id"
+                    );
+                });
                 SendAttemptResult::Success(false)
             }
             (Some("THIRD_PARTY_AUTH_ERROR"), _) => {
-                warn!(
-                    "FCM rejected an iOS or web device token; to push to those through FCM, add APNs or web push credentials to the Firebase project"
-                );
+                self.other_platform_warning.call_once(|| {
+                    warn!(
+                        "FCM rejected an iOS or web device token (logged once). To push to those through FCM, add APNs or web push credentials to the Firebase project"
+                    );
+                });
                 SendAttemptResult::Success(false)
             }
             _ if error.status == "INVALID_ARGUMENT" => {
@@ -786,11 +788,10 @@ impl FcmClient {
 /// FCM registration tokens are opaque, so this deliberately only rejects input
 /// that cannot be a valid token: empty strings, unreasonably long strings, and
 /// strings containing characters outside the ASCII alphanumeric plus URL-safe
-/// punctuation set that real tokens use. This mirrors the APNs short-circuit so
-/// a malformed token does not cost a full OAuth-authenticated round-trip and
-/// FCM quota. It does not (and cannot) guarantee the token is live.
+/// punctuation set that real tokens use. It does not (and cannot) guarantee the
+/// token is live.
 #[must_use]
-fn is_valid_fcm_token(token: &str) -> bool {
+pub(super) fn is_valid_fcm_token(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= MAX_FCM_TOKEN_LEN
         && token
@@ -860,6 +861,8 @@ impl FcmClient {
             http_client,
             token_cache,
             metrics: Metrics::disabled(),
+            other_project_warning: Once::new(),
+            other_platform_warning: Once::new(),
             test_fcm_api_base_url: None,
             #[cfg(test)]
             test_retry_config: None,
@@ -893,6 +896,7 @@ impl FcmClient {
 mod tests {
     use super::*;
     use crate::test_metrics::{counter_value, histogram_sample_count};
+    use crate::test_support::LogCapture;
     use wiremock::matchers::{body_partial_json, header, method, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1501,11 +1505,14 @@ mod tests {
         client
             .seed_token("access-token", SystemTime::now() + TOKEN_LIFETIME)
             .await;
+        let log = LogCapture::start(tracing::Level::INFO);
         for (status, error_code) in [
             (404, "UNREGISTERED"),
             (403, "SENDER_ID_MISMATCH"),
             (401, "THIRD_PARTY_AUTH_ERROR"),
-        ] {
+        ]
+        .repeat(2)
+        {
             let body = serde_json::json!({ "error": {
                 "code": status, "message": "", "status": "",
                 "details": [{ "@type": FCM_ERROR_DETAIL_TYPE, "errorCode": error_code }],
@@ -1525,6 +1532,11 @@ mod tests {
             Some("access-token"),
             "the server's own credential is fine"
         );
+        let log = log.text();
+        for warning in ["a device token of another", "an iOS or web device token"] {
+            assert_eq!(log.matches(warning).count(), 1, "{warning}");
+        }
+        assert_eq!(log.lines().count(), 2, "{log}");
     }
 
     #[tokio::test]
@@ -2556,49 +2568,6 @@ mod tests {
         assert!(!is_valid_fcm_token("token!bang"));
     }
 
-    #[tokio::test]
-    async fn test_send_rejects_invalid_token_without_oauth() {
-        // A client with no service account / encoding key would error on the
-        // OAuth round-trip if it ever reached it. Invalid tokens must instead
-        // short-circuit to LocallyRejected before any auth lookup or request build.
-        let config = FcmConfig {
-            enabled: true,
-            service_account_path: String::new(),
-            project_id: "test-project".to_string(),
-        };
-        let client = FcmClient::mock(config, false);
-
-        assert_eq!(
-            client.send(zeroizing_token(""), None).await.unwrap(),
-            PushSendOutcome::LocallyRejected,
-            "empty token"
-        );
-        assert_eq!(
-            client
-                .send(zeroizing_token("token with space"), None)
-                .await
-                .unwrap(),
-            PushSendOutcome::LocallyRejected,
-            "whitespace token"
-        );
-        assert_eq!(
-            client
-                .send(zeroizing_token("tokén-with-unicode"), None)
-                .await
-                .unwrap(),
-            PushSendOutcome::LocallyRejected,
-            "unicode token"
-        );
-        assert_eq!(
-            client
-                .send(Zeroizing::new("a".repeat(MAX_FCM_TOKEN_LEN + 1)), None)
-                .await
-                .unwrap(),
-            PushSendOutcome::LocallyRejected,
-            "overlong token"
-        );
-    }
-
     /// RSA private key used only to exercise the OAuth JWT-signing path in
     /// wiremock integration tests. The key is not a real credential.
     const TEST_RSA_PRIVATE_KEY: &str = "-----BEGIN PRIVATE KEY-----
@@ -2663,6 +2632,8 @@ LTP/MQIxLydQxT4+jx2NBu0=
             http_client,
             token_cache,
             metrics: Metrics::disabled(),
+            other_project_warning: Once::new(),
+            other_platform_warning: Once::new(),
             test_fcm_api_base_url: None,
             #[cfg(test)]
             test_retry_config: None,

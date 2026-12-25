@@ -7,7 +7,9 @@
 //! minute and each 10 minutes of its last hour. The types that hold this have no
 //! `Debug`, so it cannot reach a log.
 
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, RandomState};
+use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -20,9 +22,6 @@ use tokio::time::Instant;
 /// With fewer slots, less would be known about when a device was reached, but a
 /// use would count for longer: up to one slot more than the window.
 const SLOTS: usize = 6;
-
-/// How many keys a full limiter looks at to find one it can forget.
-const EVICTION_SCAN: usize = 32;
 
 /// Configuration of a [`RateLimiter`].
 #[derive(Debug, Clone, Copy)]
@@ -42,8 +41,6 @@ pub enum LimitReached {
     Minute,
     /// The key was used too often in the last hour.
     Hour,
-    /// The key is new, and every key that could make room for it is at a limit.
-    Capacity,
 }
 
 impl LimitReached {
@@ -53,7 +50,6 @@ impl LimitReached {
         match self {
             Self::Minute => "minute",
             Self::Hour => "hour",
-            Self::Capacity => "capacity",
         }
     }
 }
@@ -95,12 +91,9 @@ impl<const SLOT_SECS: u64> Window<SLOT_SECS> {
     }
 }
 
-/// Everything that is remembered about a key.
+/// What is remembered about the uses of a key.
 #[derive(Default)]
-struct Entry {
-    /// Charges that are neither kept nor dropped yet. They count against the
-    /// limits, and the key is not forgotten while it has any.
-    pending: u32,
+struct Uses {
     minute: Window<{ 60 / SLOTS as u64 }>,
     hour: Window<{ 3600 / SLOTS as u64 }>,
 }
@@ -112,11 +105,47 @@ pub struct RateLimiter {
     started: Instant,
     /// Has a random secret, so the hash of a key differs in every process.
     hasher: RandomState,
-    /// By hash of the key, in the order of their last use.
-    ///
-    /// Two keys with the same hash would share their limits. Among a million
-    /// keys, the odds of one such pair are 1 in 37 million.
-    entries: Mutex<LruCache<u64, Entry>>,
+    state: Mutex<State>,
+}
+
+/// Holds the hashes of the keys.
+///
+/// Two keys with the same hash would share their limits. Among a million keys,
+/// the odds of one such pair are 1 in 37 million.
+struct State {
+    /// In the order of their last use.
+    uses: LruCache<u64, Uses>,
+    /// How many charges of a key are neither kept nor dropped yet. They count
+    /// against its limits as well.
+    pending: HashMap<u64, u32>,
+}
+
+impl State {
+    /// The uses that count against the minute and the hour limit.
+    fn counts(&self, key: u64, now: Duration) -> (u32, u32) {
+        self.uses.peek(&key).map_or((0, 0), |uses| {
+            (uses.minute.count(now), uses.hour.count(now))
+        })
+    }
+
+    /// Returns whether another key was forgotten to make room for this one.
+    fn add_use(&mut self, key: u64, now: Duration) -> bool {
+        let is_full = self.uses.len() == self.uses.cap().get();
+        let evicts = is_full && !self.uses.contains(&key);
+        let uses = self.uses.get_or_insert_mut(key, Uses::default);
+        uses.minute.add(now);
+        uses.hour.add(now);
+        evicts
+    }
+
+    fn end_charge(&mut self, key: u64) {
+        if let Some(pending) = self.pending.get_mut(&key) {
+            *pending -= 1;
+            if *pending == 0 {
+                self.pending.remove(&key);
+            }
+        }
+    }
 }
 
 impl RateLimiter {
@@ -128,7 +157,10 @@ impl RateLimiter {
             max_per_hour: config.max_per_hour,
             started: Instant::now(),
             hasher: RandomState::new(),
-            entries: Mutex::new(LruCache::new(config.max_entries)),
+            state: Mutex::new(State {
+                uses: LruCache::new(config.max_entries),
+                pending: HashMap::new(),
+            }),
         }
     }
 
@@ -138,116 +170,61 @@ impl RateLimiter {
     /// instead leaves no trace of it.
     pub fn charge(&self, key: impl Hash) -> Result<Charge<'_>, LimitReached> {
         let key = self.hasher.hash_one(key);
-        let (mut entries, now) = self.lock();
-
-        let mut evicted = false;
-        if let Some(entry) = entries.peek_mut(&key) {
-            self.check(entry, now)?;
-            entry.pending += 1;
-        } else {
-            let mut entry = Entry::default();
-            self.check(&entry, now)?;
-            if entries.len() == entries.cap().get() {
-                self.evict(&mut entries, now)?;
-                evicted = true;
-            }
-            entry.pending = 1;
-            entries.put(key, entry);
+        let (mut state, now) = self.lock();
+        let (minute, hour) = state.counts(key, now);
+        let pending = state.pending.get(&key).copied().unwrap_or(0);
+        if minute + pending >= self.max_per_minute {
+            return Err(LimitReached::Minute);
         }
-
-        Ok(Charge {
-            limiter: self,
-            key,
-            evicted,
-        })
-    }
-
-    fn check(&self, entry: &Entry, now: Duration) -> Result<(), LimitReached> {
-        if entry.minute.count(now) + entry.pending >= self.max_per_minute {
-            Err(LimitReached::Minute)
-        } else if entry.hour.count(now) + entry.pending >= self.max_per_hour {
-            Err(LimitReached::Hour)
-        } else {
-            Ok(())
+        if hour + pending >= self.max_per_hour {
+            return Err(LimitReached::Hour);
         }
-    }
-
-    /// Forgets the key with the oldest last use that is below its limits.
-    ///
-    /// A key at a limit stays. Otherwise a flood of new keys could lift it.
-    fn evict(&self, entries: &mut LruCache<u64, Entry>, now: Duration) -> Result<(), LimitReached> {
-        let (&key, _) = entries
-            .iter()
-            .rev()
-            .take(EVICTION_SCAN)
-            .find(|(_, entry)| entry.pending == 0 && self.check(entry, now).is_ok())
-            .ok_or(LimitReached::Capacity)?;
-        entries.pop(&key);
-        Ok(())
-    }
-
-    fn keep(&self, key: u64) {
-        let (mut entries, now) = self.lock();
-        if let Some(entry) = entries.get_mut(&key) {
-            entry.pending -= 1;
-            entry.minute.add(now);
-            entry.hour.add(now);
-        }
-    }
-
-    fn refund(&self, key: u64) {
-        let (mut entries, now) = self.lock();
-        if let Some(entry) = entries.peek_mut(&key) {
-            entry.pending -= 1;
-            if entry.pending == 0 && entry.hour.count(now) == 0 {
-                entries.pop(&key);
-            }
-        }
+        state.pending.insert(key, pending + 1);
+        Ok(Charge { limiter: self, key })
     }
 
     /// Forgets every key without a use in the last hour, and returns how many
     /// there were.
     pub fn cleanup(&self) -> usize {
-        let (mut entries, now) = self.lock();
-        // They are at the end, because the keys are in the order of their last use.
-        let unused: Vec<u64> = entries
-            .iter()
-            .rev()
-            .take_while(|(_, entry)| entry.hour.count(now) == 0)
-            .filter(|(_, entry)| entry.pending == 0)
-            .map(|(&key, _)| key)
-            .collect();
-        for key in &unused {
-            entries.pop(key);
+        let (mut state, now) = self.lock();
+        let before = state.uses.len();
+        while let Some((_, uses)) = state.uses.peek_lru()
+            && uses.hour.count(now) == 0
+        {
+            state.uses.pop_lru();
         }
-        unused.len()
+        before - state.uses.len()
     }
 
     /// How many keys are remembered.
     #[must_use]
     pub fn tracked_keys(&self) -> usize {
-        self.lock().0.len()
+        self.lock().0.uses.len()
     }
 
     /// The uses of `key` that count against its minute and hour limits.
     #[cfg(test)]
     pub(crate) fn counts(&self, key: impl Hash) -> (u32, u32) {
-        let (entries, now) = self.lock();
-        entries
-            .peek(&self.hasher.hash_one(key))
-            .map_or((0, 0), |entry| {
-                (entry.minute.count(now), entry.hour.count(now))
-            })
+        let (state, now) = self.lock();
+        state.counts(self.hasher.hash_one(key), now)
     }
 
-    /// The time is read under the lock, so that the order of the entries is the
+    /// Everything the limiter holds that comes from a key.
+    #[cfg(test)]
+    pub(crate) fn stored_keys(&self) -> Vec<u64> {
+        let (state, _) = self.lock();
+        let used = state.uses.iter().map(|(&key, _)| key);
+        used.chain(state.pending.keys().copied()).collect()
+    }
+
+    /// The time is read under the lock, so that the order of the keys is the
     /// order of their times.
-    fn lock(&self) -> (MutexGuard<'_, LruCache<u64, Entry>>, Duration) {
-        let entries = self
-            .entries
+    fn lock(&self) -> (MutexGuard<'_, State>, Duration) {
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (entries, self.started.elapsed())
+        (state, self.started.elapsed())
     }
 }
 
@@ -256,26 +233,22 @@ impl RateLimiter {
 pub struct Charge<'a> {
     limiter: &'a RateLimiter,
     key: u64,
-    evicted: bool,
 }
 
 impl Charge<'_> {
-    /// Counts the use.
-    pub fn keep(self) {
-        self.limiter.keep(self.key);
-        std::mem::forget(self);
-    }
-
-    /// Whether another key was forgotten to make room for this one.
-    #[must_use]
-    pub fn evicted(&self) -> bool {
-        self.evicted
+    /// Counts the use. Returns whether another key was forgotten to make room
+    /// for this one.
+    pub fn keep(self) -> bool {
+        let charge = ManuallyDrop::new(self);
+        let (mut state, now) = charge.limiter.lock();
+        state.end_charge(charge.key);
+        state.add_use(charge.key, now)
     }
 }
 
 impl Drop for Charge<'_> {
     fn drop(&mut self) {
-        self.limiter.refund(self.key);
+        self.limiter.lock().0.end_charge(self.key);
     }
 }
 
@@ -343,31 +316,37 @@ mod tests {
     #[test]
     fn a_charge_counts_from_the_start_until_it_is_dropped() {
         for (per_minute, per_hour, limit) in
-            [(1, 9, LimitReached::Minute), (9, 1, LimitReached::Hour)]
+            [(2, 9, LimitReached::Minute), (9, 2, LimitReached::Hour)]
         {
             let limiter = limiter(per_minute, per_hour, 1);
 
-            let charge = limiter.charge(1).unwrap();
+            let first = limiter.charge(1).unwrap();
+            let second = limiter.charge(1).unwrap();
             assert_eq!(limiter.charge(1).err(), Some(limit));
-            drop(charge);
-            assert_eq!(limiter.tracked_keys(), 0);
+            drop(first);
+            let third = limiter.charge(1).unwrap();
+            assert_eq!(limiter.charge(1).err(), Some(limit));
+            drop((second, third));
+            assert!(limiter.stored_keys().is_empty());
 
             limiter.charge(1).unwrap().keep();
+            limiter.charge(1).unwrap().keep();
             assert_eq!(limiter.charge(1).err(), Some(limit));
+            assert_eq!(limiter.stored_keys().len(), 1);
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_key_with_a_pending_charge_is_not_forgotten() {
-        let limiter = limiter(10, 10, 1);
-        let charge = limiter.charge(1).unwrap();
-        drop(limiter.charge(1).unwrap());
-        assert_eq!(limiter.charge(2).err(), Some(LimitReached::Capacity));
-        advance(Duration::from_secs(2 * 3600)).await;
-        assert_eq!(limiter.cleanup(), 0);
+    #[test]
+    fn a_full_limiter_never_forgets_a_pending_charge_and_never_refuses_a_new_key() {
+        let limiter = limiter(1, 9, 1);
+        let [first, second] = [1, 2].map(|key| limiter.charge(key).unwrap());
+        limiter.charge(3).unwrap().keep();
+        assert_eq!(limiter.charge(1).err(), Some(LimitReached::Minute));
 
-        charge.keep();
-        assert_eq!(limiter.counts(1), (1, 1));
+        first.keep();
+        second.keep();
+        assert_eq!(limiter.counts(2), (1, 1));
+        assert_eq!(limiter.tracked_keys(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -409,40 +388,21 @@ mod tests {
         assert_eq!(limiter.counts(3), (0, 1));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_full_limiter_forgets_the_key_with_the_oldest_last_use() {
-        let limiter = limiter(10, 10, 2);
-        assert!(!limiter.charge(1).map(|charge| charge.evicted()).unwrap());
-        limiter.charge(1).unwrap().keep();
-        limiter.charge(2).unwrap().keep();
-        limiter.charge(1).unwrap().keep();
-
-        let charge = limiter.charge(3).unwrap();
-        assert!(charge.evicted());
-        charge.keep();
-        assert_eq!(limiter.counts(1), (2, 2));
-        assert_eq!(limiter.counts(2), (0, 0));
-        assert_eq!(limiter.tracked_keys(), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn new_keys_cannot_push_out_a_key_at_its_limit() {
-        let limiter = limiter(2, 3, 2);
-        for key in [1, 1, 2] {
-            limiter.charge(key).unwrap().keep();
+    #[test]
+    fn a_full_limiter_forgets_the_key_with_the_oldest_last_use() {
+        let limiter = limiter(2, 9, 2);
+        for key in [2, 1, 1, 2] {
+            assert!(!limiter.charge(key).unwrap().keep());
         }
 
-        // Key 2 has the newer last use, but key 1 is at its limit.
-        limiter.charge(3).unwrap().keep();
-        assert_eq!(limiter.charge(1).err(), Some(LimitReached::Minute));
-        limiter.charge(3).unwrap().keep();
-        assert_eq!(limiter.charge(4).err(), Some(LimitReached::Capacity));
+        // Only a use that counts needs room.
+        drop(limiter.charge(3).unwrap());
+        assert!(limiter.charge(1).is_err());
 
-        // The minute limits are lifted. Key 1 then reaches its hour limit.
-        advance(Duration::from_secs(70)).await;
-        limiter.charge(1).unwrap().keep();
-        limiter.charge(4).unwrap().keep();
-        assert_eq!(limiter.charge(1).err(), Some(LimitReached::Hour));
+        // Being at a limit does not protect a key. Otherwise someone could fill
+        // the limiter with such keys, and every new one would be refused.
+        assert!(limiter.charge(3).unwrap().keep());
+        assert_eq!([1, 2, 3].map(|key| limiter.counts(key).1), [0, 2, 1]);
     }
 
     #[test]
@@ -450,7 +410,7 @@ mod tests {
         let stored = || {
             let limiter = limiter(1, 1, 1);
             limiter.charge("device token").unwrap().keep();
-            *limiter.lock().0.peek_lru().unwrap().0
+            limiter.stored_keys()
         };
         assert_ne!(stored(), stored());
     }

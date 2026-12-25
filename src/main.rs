@@ -99,6 +99,9 @@ async fn main() -> Result<()> {
             "Ignoring an environment variable that names no configuration section"
         );
     }
+    for name in config.server.removed_settings() {
+        warn!(name, "Ignoring a setting that no longer exists");
+    }
 
     info!(
         version = env!("CARGO_PKG_VERSION"),

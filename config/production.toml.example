@@ -24,13 +24,8 @@ shutdown_timeout_secs = 20
 # Short-lived volatile SHA-256 deduplication of decoded trigger content.
 # Marmot Push never persists trigger or replay material.
 dedup_retention_secs = 300
-# Caps key cardinality separately from admitted-hit storage. Global crypto
-# rates control aggregate traffic; token rates bound each key's hit deque.
-# See the README rate-limit memory model for sizing and allocation caveats.
-# Large caches are sharded for lock locality. At shard capacity, new keys evict
-# stale or below-limit entries from their routed shard when possible. If no safe
-# same-shard eviction candidate exists, the new key is rate limited even if
-# another shard has room.
+# Tokens each rate limiter remembers, about 150 bytes each. When a limiter is
+# full, a new token replaces the one unused for longest.
 # max_rate_limit_cache_size = 100000
 # Marmot Push permits at most 32 chunks; this may be lowered but not raised.
 # max_tokens_per_event = 32

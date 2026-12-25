@@ -11,6 +11,7 @@ use crate::crypto::PushVersion;
 use crate::defaults::DEFAULT_DEDUP_RETENTION_SECS;
 
 pub(crate) const DEDUP_WINDOW: Duration = Duration::from_secs(DEFAULT_DEDUP_RETENTION_SECS);
+/// Most entries that [`SeenEventStore::remove_expired`] removes in one call.
 pub(crate) const CLEANUP_BATCH_SIZE: usize = 1000;
 
 /// Replay-dedup key for one trigger: the pair `(v, SHA-256(decoded content))`.
@@ -293,25 +294,28 @@ impl SeenEventStore {
         }
     }
 
-    /// Content hashes the periodic cleanup may drop.
+    /// Remove up to [`CLEANUP_BATCH_SIZE`] entries older than `retention`, and
+    /// return how many there were.
     ///
     /// Abandoned reservations are included: an owner that vanished leaves state
     /// nothing will resolve, and it must not hold a slot past the retention
     /// window just because it still looks in flight.
-    pub(crate) fn expired_keys(&self, now: Instant, retention: Duration) -> Vec<TriggerKey> {
-        self.entries
+    pub(crate) fn remove_expired(&mut self, now: Instant, retention: Duration) -> usize {
+        // The oldest entries come last, because each time is read with the
+        // store already locked.
+        let expired: Vec<TriggerKey> = self
+            .entries
             .iter()
             .rev()
+            .take_while(|(_, entry)| now.duration_since(entry.seen_at) >= retention)
+            .filter(|(_, entry)| entry.state.is_reclaimable())
             .take(CLEANUP_BATCH_SIZE)
-            .filter(|(_, entry)| {
-                entry.state.is_reclaimable() && now.duration_since(entry.seen_at) >= retention
-            })
             .map(|(content_hash, _)| *content_hash)
-            .collect()
-    }
-
-    pub(crate) fn pop(&mut self, content_hash: &TriggerKey) {
-        self.entries.pop(content_hash);
+            .collect();
+        for content_hash in &expired {
+            self.entries.pop(content_hash);
+        }
+        expired.len()
     }
 
     #[cfg(test)]
@@ -450,13 +454,14 @@ mod tests {
         let live = hash(2);
         let reserved_at = Instant::now();
 
-        drop(store.put_reservation(abandoned, reserved_at));
+        // The live one is older, and must not keep the cleanup from the other.
         let _owner = store.put_reservation(live, reserved_at);
+        drop(store.put_reservation(abandoned, reserved_at));
 
-        let expired = store.expired_keys(reserved_at + DEDUP_WINDOW, DEDUP_WINDOW);
-        assert_eq!(
-            expired,
-            vec![abandoned],
+        let now = reserved_at + DEDUP_WINDOW;
+        assert_eq!(store.remove_expired(now, DEDUP_WINDOW), 1);
+        assert!(
+            matches!(store.reserve(live, now), Reservation::Wait(_)),
             "cleanup reclaims abandoned reservations and never live ones"
         );
     }
