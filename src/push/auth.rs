@@ -13,9 +13,9 @@
 //!   (issue #86) and concurrent misses coalesce into a single mint.
 //! - `TokenCache::invalidate_if_matches` evicts a provider-rejected
 //!   credential only while it is still the cached one. *Whether* a rejection
-//!   is credential-related is decided by the caller: APNs must parse the 403
-//!   `reason` first and evict only for provider-token reasons (issue #145),
-//!   while an FCM 401 is unambiguous and always evicts.
+//!   is credential-related is decided by the caller. It must read the provider's
+//!   error code first: an APNs 403 (issue #145) and an FCM 401 can have other
+//!   causes.
 
 use std::time::{Duration, SystemTime};
 
@@ -94,6 +94,8 @@ pub(crate) trait AuthTokenGenerator {
 struct CachedToken {
     token: Zeroizing<String>,
     #[zeroize(skip)]
+    minted_at: Instant,
+    #[zeroize(skip)]
     expires_at: SystemTime,
     #[zeroize(skip)]
     refresh_at: SystemTime,
@@ -107,6 +109,7 @@ impl CachedToken {
         let window = PROACTIVE_REFRESH_WINDOW.min(lifetime / 2);
         Self {
             token: minted.token,
+            minted_at: Instant::now(),
             expires_at: minted.expires_at,
             refresh_at: minted.expires_at.checked_sub(window).unwrap_or(now),
         }
@@ -215,24 +218,28 @@ impl<G> TokenCache<G> {
         Ok(outbound)
     }
 
-    /// Invalidate the cached credential only if it still matches the one the
-    /// failing request used.
+    /// Invalidate the cached credential if it is the one the provider rejected
+    /// and at least `min_age` old.
     ///
-    /// Under concurrency another task may have already refreshed the cache
-    /// with a fresh credential between the time the failing request read its
-    /// token and the time the provider rejection came back. Evicting
-    /// unconditionally would discard that valid credential and force a
-    /// redundant mint, so the eviction is gated on the cached entry still
-    /// being the failing token.
-    pub(crate) async fn invalidate_if_matches(&self, failing_token: &str) {
+    /// Returns whether a retry would use another credential. That is also so when
+    /// another task has already replaced the rejected one. The fresh credential
+    /// then stays: evicting it would force a redundant mint.
+    pub(crate) async fn invalidate_if_matches(
+        &self,
+        failing_token: &str,
+        min_age: Duration,
+    ) -> bool {
         let mut cached = self.cached.write().await;
-        if cached
-            .as_ref()
-            .is_some_and(|token| token.token.as_str() == failing_token)
+        if let Some(token) = cached.as_ref()
+            && token.token.as_str() == failing_token
         {
+            if token.minted_at.elapsed() < min_age {
+                return false;
+            }
             *cached = None;
             debug!("Invalidated cached provider credential after authentication rejection");
         }
+        true
     }
 }
 
@@ -305,6 +312,7 @@ impl<G> TokenCache<G> {
         let mut cached = self.cached.write().await;
         *cached = Some(CachedToken {
             token: Zeroizing::new(token.to_owned()),
+            minted_at: Instant::now(),
             expires_at,
             refresh_at: expires_at
                 .checked_sub(PROACTIVE_REFRESH_WINDOW)
@@ -391,6 +399,7 @@ mod tests {
         };
         let cached = CachedToken {
             token: Zeroizing::new("cached-credential".to_string()),
+            minted_at: Instant::now(),
             expires_at: SystemTime::now(),
             refresh_at: SystemTime::now(),
         };
@@ -734,7 +743,9 @@ mod tests {
         // Concurrent readers can use the credential during refresh, but a
         // provider rejection must remove it from the fallback path.
         assert_eq!(cache.get().await.unwrap().as_str(), "cached-token");
-        cache.invalidate_if_matches("cached-token").await;
+        cache
+            .invalidate_if_matches("cached-token", Duration::ZERO)
+            .await;
         gate.add_permits(1);
 
         assert!(matches!(
@@ -771,21 +782,24 @@ mod tests {
 
         // A stale rejection (for a token another task already replaced) must
         // NOT evict the fresh credential.
-        cache.invalidate_if_matches("stale-token").await;
+        let min_age = Duration::ZERO;
+        assert!(cache.invalidate_if_matches("stale-token", min_age).await);
         assert_eq!(
             cache.cached_token_value().await.as_deref(),
             Some("fresh-token")
         );
 
         // A rejection for the cached credential itself evicts it.
-        cache.invalidate_if_matches("fresh-token").await;
+        assert!(cache.invalidate_if_matches("fresh-token", min_age).await);
         assert_eq!(cache.cached_token_value().await, None);
     }
 
     #[tokio::test]
     async fn test_invalidate_on_empty_cache_is_a_no_op() {
         let cache = TokenCache::new(StubGenerator::new());
-        cache.invalidate_if_matches("anything").await;
+        cache
+            .invalidate_if_matches("anything", Duration::ZERO)
+            .await;
         assert_eq!(cache.cached_token_value().await, None);
     }
 
