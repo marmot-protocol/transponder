@@ -678,11 +678,11 @@ So a push can wait in two places, and a trigger in none:
 | Transponder | Its turn, or the next try after a [failure](#failed-pushes) | Until it is 5 minutes old |
 | APNs or FCM | The device | Until it is 24 hours old |
 
-Only the push expires, not the message, and a single push is enough for the app to fetch everything it missed. So a longer time offline only matters if no push came in the last 24 hours of it. Then the older messages show up with the next push, or when someone opens the app.
+Only the push expires, not the message. A push only wakes the app, which should then fetch everything it missed, so one push is enough. A longer time offline only matters if no push came in the last 24 hours of it. Then the older messages show up with the next push, or when someone opens the app.
 
 What a device gets when it is back depends on the provider:
 
-- **APNs** keeps only one push for each app, usually the latest.
+- **APNs** keeps only one push for each app, usually the latest. With `payload_mode = "silent"`, iOS then decides whether and when to wake the app. Apple [does not guarantee it](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app), and advises against more than two or three silent pushes an hour.
 - **FCM** keeps up to 100 pushes. If there are more, it deletes them all and tells the app (`onDeletedMessages`), which should then look for new messages.
 
 Transponder does not ask FCM to merge pushes (`collapse_key`), although one would be enough to wake the app. FCM limits such pushes to 20 in a row and then one every three minutes, so notifications from a busy group would come late.
