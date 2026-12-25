@@ -40,9 +40,9 @@ impl BackoffPermit {
     ///
     /// Provider backoff can last minutes (FCM asks for at least 60 seconds
     /// after a `429`), far longer than the graceful-shutdown timeout. The
-    /// dispatcher cancels this token when it closes the active-HTTP semaphore,
-    /// so a parked retry is shed immediately instead of holding the drain open
-    /// until its sleep ends.
+    /// dispatcher cancels this token when it starts to shut down, so a parked
+    /// retry is shed immediately instead of holding the drain open until its
+    /// sleep ends.
     #[must_use]
     pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
         self.shutdown = Some(shutdown);
@@ -69,10 +69,6 @@ impl BackoffPermit {
     /// Release the held permit (frees the in-flight slot for the sleep window).
     fn release(&mut self) {
         self.permit = None;
-    }
-
-    fn update_available_metric(&self, metrics: &Metrics, platform: &str) {
-        metrics.set_push_semaphore_available(platform, self.semaphore.available_permits());
     }
 
     /// Re-acquire a permit before the next attempt. Awaits if all slots are busy.
@@ -408,14 +404,12 @@ where
                 // requests can proceed, then re-acquire it before retrying.
                 if let Some(permit) = backoff_permit.as_deref_mut() {
                     permit.release();
-                    permit.update_available_metric(&metrics, retry_metric_platform(service_name));
                     let slept = permit.sleep_unless_shutdown(wait_duration).await;
                     if !slept || permit.reacquire().await.is_err() {
                         // Shutdown: shed this request without classifying it
                         // as a dead device token.
                         return Ok(PushSendOutcome::RetriesExhausted);
                     }
-                    permit.update_available_metric(&metrics, retry_metric_platform(service_name));
                 } else {
                     sleep(wait_duration).await;
                 }
@@ -1711,19 +1705,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_with_retry_updates_semaphore_metric_during_backoff_transitions() {
+    async fn test_with_retry_reacquires_the_permit_before_the_next_attempt() {
         use crate::metrics::Metrics;
-        use crate::test_metrics::gauge_value as metric_gauge_value;
         use tokio::sync::oneshot;
-
-        fn semaphore_gauge(metrics: &Metrics) -> i64 {
-            // `with_retry` labels any service other than APNs as FCM.
-            metric_gauge_value(
-                metrics,
-                "transponder_push_semaphore_available",
-                &[("platform", "fcm")],
-            ) as i64
-        }
 
         // A single-permit semaphore makes each transition observable: the
         // initial attempt holds the only slot, backoff releases it, and the
@@ -1731,8 +1715,6 @@ mod tests {
         let sem = Arc::new(Semaphore::new(1));
         let permit = sem.clone().acquire_owned().await.unwrap();
         let mut bp = BackoffPermit::new(sem.clone(), permit);
-        let metrics = Metrics::new().unwrap();
-        metrics.set_push_semaphore_available("fcm", 0);
 
         let config = RetryConfig {
             max_retries: 1,
@@ -1742,7 +1724,6 @@ mod tests {
 
         let attempt_count = Arc::new(AtomicU32::new(0));
         let attempt_count_clone = attempt_count.clone();
-        let metrics_for_task = metrics.clone();
         let (second_attempt_tx, second_attempt_rx) = oneshot::channel();
         let (finish_tx, finish_rx) = oneshot::channel();
         let mut second_attempt_tx = Some(second_attempt_tx);
@@ -1779,16 +1760,14 @@ mod tests {
                     }
                 },
                 Some(&mut bp),
-                metrics_for_task.clone(),
+                Metrics::disabled(),
             )
             .await
         });
 
-        // During backoff the permit has been released, and the metric must
-        // reflect the real free slot instead of staying stale at zero.
+        // During backoff the permit has been released.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(sem.available_permits(), 1);
-        assert_eq!(semaphore_gauge(&metrics), 1);
 
         tokio::time::timeout(Duration::from_secs(1), second_attempt_rx)
             .await
@@ -1796,9 +1775,8 @@ mod tests {
             .expect("second attempt signal should be sent");
 
         // The second attempt starts only after the retry path re-acquires the
-        // permit. The gauge must dip back to zero at that transition.
+        // permit.
         assert_eq!(sem.available_permits(), 0);
-        assert_eq!(semaphore_gauge(&metrics), 0);
 
         finish_tx
             .send(())

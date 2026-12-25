@@ -10,9 +10,14 @@ pub use apns::ApnsClient;
 pub use dispatcher::PushDispatcher;
 pub use fcm::FcmClient;
 
+use std::future::Future;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
+use zeroize::Zeroizing;
+
+use crate::crypto::Platform;
+use retry::{BackoffPermit, PushSendOutcome};
 
 /// Longest wait for a provider connection to open: DNS, TCP and TLS.
 ///
@@ -44,6 +49,31 @@ const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 /// small standard leeway absorbs that skew without meaningfully shortening the
 /// usable token lifetime.
 const AUTH_JWT_CLOCK_SKEW_LEEWAY_SECS: u64 = 30;
+
+/// A service that delivers pushes to the devices of one platform.
+///
+/// This is all the dispatcher knows about a service. Queues, limits, metrics
+/// and shutdown are the same for each of them (see [`dispatcher`]).
+pub(crate) trait Provider: Send + Sync + 'static {
+    /// The platform whose devices the service reaches.
+    const PLATFORM: Platform;
+
+    /// Write a device token as the service expects it.
+    ///
+    /// Returns `None` if the service cannot have issued the token.
+    fn encode_token(device_token: &[u8]) -> Option<Zeroizing<String>>;
+
+    /// Send a push to a device, and try again after a failure that may pass.
+    ///
+    /// `device_token` comes from [`Self::encode_token`]. The push gives up its
+    /// `permit` while it waits for another try, so that a sleeping push does
+    /// not take the place of a request.
+    fn send(
+        &self,
+        device_token: Zeroizing<String>,
+        permit: Option<&mut BackoffPermit>,
+    ) -> impl Future<Output = crate::error::Result<PushSendOutcome>> + Send;
+}
 
 #[derive(Debug)]
 pub(crate) enum BoundedJsonBodyError {

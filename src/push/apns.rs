@@ -13,10 +13,12 @@ use tracing::{debug, trace, warn};
 use zeroize::Zeroizing;
 
 use crate::config::{ApnsConfig, ApnsPayloadMode};
+use crate::crypto::Platform;
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
+use crate::push::Provider;
 use crate::push::auth::{AuthTokenGenerator, MintedToken, TokenAcquisitionError, TokenCache};
-use crate::push::retry::{self, PushSendOutcome, RetryConfig, SendAttemptResult};
+use crate::push::retry::{self, BackoffPermit, PushSendOutcome, RetryConfig, SendAttemptResult};
 
 /// APNs JWT token lifetime (50 minutes, less than the 1 hour max).
 const TOKEN_LIFETIME: Duration = Duration::from_secs(50 * 60);
@@ -291,76 +293,6 @@ impl ApnsClient {
         })
     }
 
-    /// Send the configured content-free push notification to a device.
-    ///
-    /// Returns [`PushSendOutcome::Sent`] if APNs accepted the notification,
-    /// [`PushSendOutcome::InvalidToken`] if the token is invalid/expired,
-    /// or `Err` for other failures.
-    ///
-    /// This method automatically retries transient failures (408, 429, 5xx)
-    /// with exponential backoff.
-    ///
-    /// When `backoff_permit` is `Some`, the dispatcher concurrency permit is
-    /// released during backoff sleeps and re-acquired before each retry, so a
-    /// sleeping retry does not occupy an in-flight concurrency slot.
-    pub async fn send(
-        &self,
-        device_token: Zeroizing<String>,
-        backoff_permit: Option<&mut crate::push::retry::BackoffPermit>,
-    ) -> Result<PushSendOutcome> {
-        #[cfg(test)]
-        if self.test_panic_on_send {
-            panic!("injected push send panic");
-        }
-
-        // Device-token well-formedness is guaranteed upstream: the dispatcher
-        // feeds tokens produced by `TokenPayload::device_token_hex()`, which
-        // always yields even-length lowercase hex within
-        // `1..=MAX_DEVICE_TOKEN_SIZE` (bounded at decrypt time in
-        // `crypto/token.rs`). That is the single source of truth for token
-        // well-formedness (issue #199), so no re-validation happens here.
-        debug_assert!(
-            !device_token.is_empty()
-                && device_token.len().is_multiple_of(2)
-                && device_token.chars().all(|c| c.is_ascii_hexdigit()),
-            "device token must be even-length hex; TokenPayload is the single source of truth"
-        );
-
-        // The immutable request template is built once with the client. The
-        // device-token URL is a zeroizing buffer (issue #126); reqwest still
-        // materializes the serialized body/headers into non-zeroized buffers it
-        // owns, which is the accepted #126 posture (see build_request).
-        let url = device_token_url(self.base_url(), device_token.as_str());
-
-        debug!(
-            payload_mode = %self.config.payload_mode,
-            push_type = self.config.payload_mode.push_type(),
-            priority = self.config.payload_mode.priority(),
-            topic = %self.config.bundle_id,
-            device_token = redacted_device_token_id(device_token.as_str()),
-            "Sending APNs notification"
-        );
-
-        let retry_config = RetryConfig::default();
-        // Record one duration sample per logical push, measured across all
-        // retries, so `push_request_duration_seconds` counts notifications
-        // rather than HTTP attempts (issue #168). Per-attempt HTTP status is
-        // still recorded in handle_response.
-        let start = Instant::now();
-        let result = retry::with_retry(
-            &retry_config,
-            "APNs",
-            || self.send_once(url.as_str(), &self.request_parts),
-            backoff_permit,
-            self.metrics.clone(),
-        )
-        .await;
-        self.metrics
-            .observe_push_duration("apns", start.elapsed().as_secs_f64());
-
-        result
-    }
-
     /// Build the outbound request from the pre-built template.
     ///
     /// reqwest owns the serialized header/body buffers, so the `bearer` token
@@ -608,6 +540,64 @@ impl ApnsClient {
             && !self.config.key_id.is_empty()
             && !self.config.team_id.is_empty()
             && !self.config.bundle_id.is_empty()
+    }
+}
+
+impl Provider for ApnsClient {
+    const PLATFORM: Platform = Platform::Apns;
+
+    /// APNs tokens are bytes that are sent as hexadecimal digits, and Apple
+    /// does not say how many there are, so any bytes could be one.
+    fn encode_token(device_token: &[u8]) -> Option<Zeroizing<String>> {
+        Some(Zeroizing::new(hex::encode(device_token)))
+    }
+
+    /// Send the configured content-free push notification.
+    ///
+    /// Retries transient failures (408, 429, 5xx) with exponential backoff.
+    async fn send(
+        &self,
+        device_token: Zeroizing<String>,
+        permit: Option<&mut BackoffPermit>,
+    ) -> Result<PushSendOutcome> {
+        #[cfg(test)]
+        if self.test_panic_on_send {
+            panic!("injected push send panic");
+        }
+
+        // The immutable request template is built once with the client. The
+        // device-token URL is a zeroizing buffer (issue #126); reqwest still
+        // materializes the serialized body/headers into non-zeroized buffers it
+        // owns, which is the accepted #126 posture (see build_request).
+        let url = device_token_url(self.base_url(), device_token.as_str());
+
+        debug!(
+            payload_mode = %self.config.payload_mode,
+            push_type = self.config.payload_mode.push_type(),
+            priority = self.config.payload_mode.priority(),
+            topic = %self.config.bundle_id,
+            device_token = redacted_device_token_id(device_token.as_str()),
+            "Sending APNs notification"
+        );
+
+        let retry_config = RetryConfig::default();
+        // Record one duration sample per logical push, measured across all
+        // retries, so `push_request_duration_seconds` counts notifications
+        // rather than HTTP attempts (issue #168). Per-attempt HTTP status is
+        // still recorded in handle_response.
+        let start = Instant::now();
+        let result = retry::with_retry(
+            &retry_config,
+            "APNs",
+            || self.send_once(url.as_str(), &self.request_parts),
+            permit,
+            self.metrics.clone(),
+        )
+        .await;
+        self.metrics
+            .observe_push_duration("apns", start.elapsed().as_secs_f64());
+
+        result
     }
 }
 

@@ -26,6 +26,7 @@ use tower_http::timeout::TimeoutLayer;
 use tracing::{error, info, warn};
 
 use crate::config::HealthConfig;
+use crate::crypto::Platform;
 use crate::error::Result;
 use crate::metrics::Metrics;
 use crate::nostr::client::RelayClient;
@@ -255,10 +256,10 @@ async fn health_handler() -> impl IntoResponse {
 async fn ready_handler(State(state): State<Arc<HealthState>>) -> impl IntoResponse {
     let relays_connected = state.relay_client.is_connected().await;
     let relays_subscribed = state.relay_client.is_receiving().await;
-    let apns_configured = state.push_dispatcher.has_apns();
-    let fcm_configured = state.push_dispatcher.has_fcm();
-    let apns_delivering = apns_configured && state.push_dispatcher.is_apns_delivering();
-    let fcm_delivering = fcm_configured && state.push_dispatcher.is_fcm_delivering();
+    let apns_configured = state.push_dispatcher.is_configured(Platform::Apns);
+    let fcm_configured = state.push_dispatcher.is_configured(Platform::Fcm);
+    let apns_delivering = state.push_dispatcher.is_delivering(Platform::Apns);
+    let fcm_delivering = state.push_dispatcher.is_delivering(Platform::Fcm);
 
     let push_configured = apns_configured || fcm_configured;
     let providers_delivering = apns_delivering || fcm_delivering;
@@ -292,6 +293,7 @@ async fn metrics_handler(State(state): State<Arc<HealthState>>) -> impl IntoResp
         );
     }
 
+    state.push_dispatcher.publish_gauges();
     let metric_families = state.metrics.gather();
     let encoder = TextEncoder::new();
     let mut buffer = vec![];
@@ -665,7 +667,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_metrics_endpoint() {
-        use crate::metrics::Metrics;
+        use crate::config::FcmConfig;
+        use crate::push::FcmClient;
 
         let keys = Keys::generate();
         let relay_config = RelayConfig {
@@ -678,10 +681,20 @@ mod tests {
             connection_timeout_secs: 1,
         };
         let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
         let metrics = Metrics::new().unwrap();
         metrics.init_server_info("0.0.0");
-        let metrics = metrics;
+        let fcm_config = FcmConfig {
+            enabled: true,
+            service_account_path: String::new(),
+            project_id: "test-project".to_string(),
+        };
+        let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
+            None,
+            Some(FcmClient::mock(fcm_config, true)),
+            metrics.clone(),
+        ));
+        let dispatcher = push_dispatcher.clone();
+        let _full = dispatcher.fill_queue_for_test(Platform::Fcm);
 
         // Find a free port
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -707,6 +720,8 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.text().await.unwrap();
         assert!(body.contains("transponder_server_info"));
+        // Nothing but the request itself updates this one.
+        assert!(body.contains("transponder_push_queue_size{platform=\"fcm\"} 10000"));
 
         // Shutdown
         let _ = shutdown_tx.send(true);
@@ -931,7 +946,6 @@ mod tests {
     #[tokio::test]
     async fn test_ready_stays_ready_when_one_of_two_providers_stops_delivering() {
         use crate::config::{ApnsConfig, FcmConfig};
-        use crate::crypto::Platform;
         use crate::push::dispatcher::DELIVERY_FAILURE_STREAK_THRESHOLD;
         use crate::push::{ApnsClient, FcmClient};
         use nostr_sdk::local_relay::MockRelay;
@@ -981,8 +995,8 @@ mod tests {
         // rejecting every send) as the dispatcher would record it.
         for _ in 0..DELIVERY_FAILURE_STREAK_THRESHOLD {
             push_dispatcher
-                .delivery_health()
-                .record_hard_failure(Platform::Apns);
+                .delivery_health(Platform::Apns)
+                .record_hard_failure();
         }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

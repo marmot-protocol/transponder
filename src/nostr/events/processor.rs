@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tracing::{debug, trace, warn};
 
-use super::admission::{InFlightEventGuard, ProcessOutcome, StageTimer, platform_metric_label};
+use super::admission::{InFlightEventGuard, ProcessOutcome, StageTimer};
 use super::dedup::{DEDUP_WINDOW, Reservation, SeenEventStore, TriggerKey};
 use crate::crypto::nip59::ParsedTrigger;
 use crate::crypto::{
@@ -282,7 +282,7 @@ impl EventProcessor {
             }
         };
 
-        let outcome = self.process_inner(trigger).await;
+        let outcome = self.process_inner(trigger);
         // By now every charge is kept or refunded.
         self.publish_token_limiter_sizes();
         match outcome {
@@ -440,7 +440,7 @@ impl EventProcessor {
     }
 
     /// Decrypt, admit, and dispatch the already validated token chunks.
-    async fn process_inner(&self, trigger: ParsedTrigger) -> Result<ProcessOutcome> {
+    fn process_inner(&self, trigger: ParsedTrigger) -> Result<ProcessOutcome> {
         // `parse_trigger` rejects empty blobs with `InvalidToken`, so there is
         // at least one chunk; the "nothing admitted" case is handled after the
         // per-token loop.
@@ -452,7 +452,7 @@ impl EventProcessor {
         //
         // Rate limiting happens BEFORE decryption intentionally:
         // Prevents wasting CPU on tokens we'll immediately rate-limit anyway.
-        let mut payloads = Vec::with_capacity(chunks.len());
+        let mut pushes = Vec::with_capacity(chunks.len());
         let mut admitted_tokens = Vec::with_capacity(chunks.len());
         let mut unique_tokens = HashSet::with_capacity(chunks.len());
         let mut rate_limited_any = false;
@@ -500,27 +500,10 @@ impl EventProcessor {
                 }
             };
 
-            // Pre-charge dispatch filter (#177): the platform/token is only known
-            // after decrypt, but it is known BEFORE the device-token limiter is
-            // charged. If the dispatcher could not send this token — its platform
-            // is unconfigured, or it cannot be an FCM token — drop it now,
-            // recording a real drop metric, instead of letting `dispatch()` drop
-            // it silently after both limiters were charged.
-            if !self.push_dispatcher.accepts(payload.platform) {
-                let platform = platform_metric_label(payload.platform);
-                trace!(platform, "Dropping token: platform not configured");
-                self.metrics.record_push_failed(platform, "unconfigured");
-
+            // A token that cannot be sent must not count against the limits.
+            let Some(push) = self.push_dispatcher.prepare(&payload) else {
                 continue;
-            }
-            if !PushDispatcher::token_is_encodable(&payload) {
-                let platform = platform_metric_label(payload.platform);
-                trace!(platform, "Dropping token: device token not encodable");
-                self.metrics
-                    .record_push_failed(platform, "invalid_encoding");
-
-                continue;
-            }
+            };
 
             // Rate limit check 2: Is this device token within rate limits?
             // If not, the encrypted token's charge must be refunded (#170), or a
@@ -538,10 +521,10 @@ impl EventProcessor {
                 encrypted_charge,
                 device_charge,
             });
-            payloads.push(payload);
+            pushes.push(push);
         }
 
-        if payloads.is_empty() {
+        if pushes.is_empty() {
             self.metrics.observe_notifications_admitted_per_event(0);
 
             // Any transiently rate-limited token keeps the event retryable. Any
@@ -555,7 +538,7 @@ impl EventProcessor {
 
         // Dispatch notifications
         let dispatch_started_at = StageTimer::start();
-        match self.push_dispatcher.dispatch(payloads).await {
+        match self.push_dispatcher.dispatch(pushes) {
             Ok(admission) => {
                 // A provider whose queue was full queued none of its share, so
                 // those charges are refunded, as all are when dispatch fails.
@@ -1554,10 +1537,14 @@ mod tests {
             Some(FcmClient::mock(fcm_config, true)),
             metrics.clone(),
         ));
-        push_dispatcher.close_lane_for_test(Platform::Fcm).await;
-        let processor = EventProcessorBuilder::new(nip59_handler, token_decryptor, push_dispatcher)
-            .metrics(metrics.clone())
-            .build();
+        let _full = push_dispatcher.fill_queue_for_test(Platform::Fcm);
+        let processor = EventProcessorBuilder::new(
+            nip59_handler,
+            token_decryptor,
+            Arc::clone(&push_dispatcher),
+        )
+        .metrics(metrics.clone())
+        .build();
         let encryptor = TokenEncryptor::from_keys(&server_keys);
         let apns_token = TestToken::apns_random();
         let fcm_token = TestToken::fcm_random();
@@ -2336,8 +2323,8 @@ mod tests {
         let failures_to_trip = DELIVERY_FAILURE_STREAK_THRESHOLD.div_ceil(2);
         for _ in 0..failures_to_trip - 1 {
             dispatcher_handle
-                .delivery_health()
-                .record_hard_failure(Platform::Fcm);
+                .delivery_health(Platform::Fcm)
+                .record_hard_failure();
         }
 
         let encryptor = TokenEncryptor::from_keys(&server_keys);
@@ -2353,12 +2340,6 @@ mod tests {
 
         assert!(processor.process(&event).await.unwrap());
 
-        // APNs was never a delivery attempt: its score is untouched (still 0 →
-        // delivering), so the pre-filter did not spuriously flag it.
-        assert!(
-            dispatcher_handle.is_apns_delivering(),
-            "a pre-filtered APNs drop must not increase APNs delivery-health score"
-        );
         // FCM's genuine prior score was NOT decayed by the unrelated APNs drop.
         assert_eq!(
             counter_value(
@@ -2369,17 +2350,17 @@ mod tests {
             1.0
         );
         assert!(
-            dispatcher_handle.is_fcm_delivering(),
+            dispatcher_handle.is_delivering(Platform::Fcm),
             "score just below threshold is still delivering"
         );
         // One more FCM hard failure reaches the threshold — which only holds if
         // the seeded score survived, proving the APNs pre-filter drop did not
         // silently decay FCM's real outage evidence.
         dispatcher_handle
-            .delivery_health()
-            .record_hard_failure(Platform::Fcm);
+            .delivery_health(Platform::Fcm)
+            .record_hard_failure();
         assert!(
-            !dispatcher_handle.is_fcm_delivering(),
+            !dispatcher_handle.is_delivering(Platform::Fcm),
             "pre-filter drop must not have decayed FCM's real hard-failure score"
         );
     }

@@ -2,7 +2,6 @@
 
 use std::time::Instant as StdInstant;
 
-use crate::crypto::Platform;
 use crate::metrics::Metrics;
 
 #[must_use]
@@ -53,13 +52,4 @@ pub(crate) enum ProcessOutcome {
     /// This is transient back-pressure: the event stays retryable once budget
     /// recovers.
     RateLimitedShed,
-}
-
-/// Metrics label for a push platform (matches the dispatcher's `platform`
-/// label values so drop counters aggregate with send counters).
-pub(crate) fn platform_metric_label(platform: Platform) -> &'static str {
-    match platform {
-        Platform::Apns => "apns",
-        Platform::Fcm => "fcm",
-    }
 }
