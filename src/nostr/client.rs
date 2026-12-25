@@ -11,7 +11,7 @@ use nostr_sdk::prelude::*;
 use nostr_sdk::transport::websocket::{DefaultWebsocketTransport, WebSocketTransport};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use super::intake::RelayIntake;
 use super::relays::Relays;
@@ -70,6 +70,7 @@ pub struct RelayClient {
     #[cfg(feature = "tor")]
     tor_transport: Option<Arc<super::tor_transport::TorTransport>>,
     config: RelayConfig,
+    relay_urls: BTreeSet<RelayUrl>,
     relays: Relays,
     metrics: Metrics,
 }
@@ -102,7 +103,7 @@ impl RelayClient {
             Some(tor_transport) => tor_transport.clone() as Arc<dyn WebSocketTransport>,
             None => transport,
         };
-        let relays = Relays::new(relay_urls.clone(), config.max_reconnect_attempts);
+        let relays = Relays::new(relay_urls.iter().cloned(), config.max_reconnect_attempts);
         let (intake, events) = RelayIntake::new(
             transport,
             keys.public_key(),
@@ -114,7 +115,7 @@ impl RelayClient {
             .websocket_transport(intake)
             .authenticator(SignerAuthenticator::new(keys.clone()))
             .build();
-        for relay_url in relay_urls {
+        for relay_url in &relay_urls {
             client
                 .add_relay(relay_url)
                 .opts(relay_options_for_config(&config))
@@ -131,6 +132,7 @@ impl RelayClient {
             #[cfg(feature = "tor")]
             tor_transport,
             config,
+            relay_urls,
             relays,
             metrics,
         };
@@ -235,153 +237,63 @@ impl RelayClient {
         self.client.disconnect().await;
     }
 
-    /// Publish a kind 10050 event to advertise inbox relays.
+    /// Publish the relays of this server as its inbox relays (kind 10050). Clients
+    /// send their triggers there. If the newest list on the relays already names
+    /// them, there is nothing to do.
     ///
-    /// Returns `Ok(())` when a relay accepted the list, the published list is
-    /// already current, or no relays are configured. A failure to reach any
-    /// relay (an outright send error or a send whose `success` set is empty)
-    /// increments `transponder_inbox_relay_publish_failed_total` and returns
-    /// `Err` without logging, so the caller decides how to log and retry.
+    /// One relay that accepts the list is enough. A failure is counted but not
+    /// logged, so that the caller decides how to log and retry.
     pub async fn publish_inbox_relays(&self) -> Result<()> {
-        let relay_urls = self.configured_inbox_relays();
-
-        if relay_urls.is_empty() {
-            warn!("No relays configured for kind 10050 publication");
-            return Ok(());
-        }
-
-        if !should_publish_inbox_relay_event(self.inbox_relay_event_is_current(&relay_urls).await) {
+        if self.published_inbox_relays().await == self.relay_urls {
             info!("Skipping kind 10050 publish; inbox relay list unchanged");
             return Ok(());
         }
 
-        let relay_tags: Vec<Tag> = relay_urls
-            .iter()
-            .map(|url| Tag::custom("relay", [url.as_str()]))
-            .collect();
-        let builder = EventBuilder::new(Kind::Custom(10050), "").tags(relay_tags);
-
-        let event = builder
+        let list = InboxRelayList::new(self.relay_urls.iter().cloned());
+        let event = list
             .finalize(&self.keys)
             .map_err(|_| Error::Nostr("Failed to sign inbox relay list".into()))?;
-        match self.client.send_event(&event).await {
+        let error = match self.client.send_event(&event).await {
             Ok(output) if !output.success.is_empty() => {
-                debug!(event_id = %output.id(), "Published kind 10050 inbox relay list");
                 info!("Published kind 10050 inbox relay list");
-                Ok(())
+                return Ok(());
             }
             Ok(output) => {
-                self.record_inbox_relay_publish_failed();
-                Err(Error::Nostr(format!(
-                    "kind 10050 event reached no relay ({} failed)",
-                    output.failed.len()
-                )))
+                let failed = output.failed.len();
+                format!("kind 10050 event reached no relay ({failed} failed)")
             }
-            Err(e) => {
-                self.record_inbox_relay_publish_failed();
-                Err(Error::Nostr(format!(
-                    "Failed to publish kind 10050 event: {e}"
-                )))
-            }
-        }
-    }
-
-    fn record_inbox_relay_publish_failed(&self) {
+            Err(error) => format!("Failed to publish kind 10050 event: {error}"),
+        };
         self.metrics.record_inbox_relay_publish_failed();
+        Err(Error::Nostr(error))
     }
 
-    /// The configured relay URLs to advertise, as raw config strings.
-    ///
-    /// The `relay`-tag values published in the kind-10050 event preserve the
-    /// operator's exact spelling; change-detection normalizes separately (see
-    /// [`Self::inbox_relay_event_is_current`]).
-    fn configured_inbox_relays(&self) -> BTreeSet<String> {
-        self.config
-            .clearnet
-            .iter()
-            .chain(self.config.onion.iter())
-            .cloned()
+    /// The relays on the newest inbox relay list that the relays have of this server.
+    /// Empty if there is none, or if no relay answers.
+    async fn published_inbox_relays(&self) -> BTreeSet<RelayUrl> {
+        let filter = Filter::new()
+            .kind(Kind::InboxRelays)
+            .author(self.keys.public_key())
+            .limit(1);
+        // Tor relays can take long to answer, so leave the limit to the operator.
+        let timeout = Duration::from_secs(self.config.connection_timeout_secs);
+        let lists = self.client.fetch_events(filter).timeout(timeout).await;
+
+        // Each relay answers with the newest list it has, which can be an old one.
+        let lists = lists.unwrap_or_default();
+        let newest = lists.iter().max_by_key(|list| list.created_at);
+        newest
+            .into_iter()
+            .flat_map(nip17::extract_relay_list)
             .collect()
     }
-
-    async fn inbox_relay_event_is_current(&self, relay_urls: &BTreeSet<String>) -> Result<bool> {
-        let public_key = self.keys.public_key();
-
-        let filter = Filter::new()
-            .kind(Kind::Custom(10050))
-            .author(public_key)
-            .limit(1);
-        let events = self
-            .client
-            // Use the operator's relay timeout rather than a fixed two-second
-            // window that routinely looks empty on Tor/high-latency relays and
-            // causes a needless replaceable-event republish.
-            .fetch_events(filter)
-            .timeout(Duration::from_secs(self.config.connection_timeout_secs))
-            .await
-            .map_err(|e| Error::Nostr(format!("Failed to fetch existing kind 10050 event: {e}")))?;
-
-        // kind 10050 is replaceable: compare against the newest fetched event by
-        // `created_at`, not an arbitrary `events.first()` that can land on a
-        // stale reply from a slow/secondary relay.
-        let Some(newest) = events.iter().max_by_key(|event| event.created_at) else {
-            return Ok(false);
-        };
-
-        // Normalize both sides through `RelayUrl` before comparing so cosmetic
-        // differences (trailing slash, host case) between the config spelling
-        // and the published tag do not trigger a spurious republish. Config
-        // entries are already validated, so a parse failure there is a real
-        // error; unparseable tag values on the network side are skipped.
-        let configured = normalize_relay_urls(relay_urls.iter().map(String::as_str))?;
-        let published = normalize_relay_tags(newest);
-
-        Ok(configured == published)
-    }
-}
-
-fn should_publish_inbox_relay_event(current: Result<bool>) -> bool {
-    match current {
-        Ok(is_current) => !is_current,
-        Err(e) => {
-            warn!(
-                error = %e,
-                "Publishing kind 10050 inbox relay list because existing relay list could not be verified"
-            );
-            true
-        }
-    }
-}
-
-/// Normalize an iterator of config relay strings into a canonical set.
-///
-/// Returns an error if any entry fails to parse; config URLs are validated at
-/// startup, so a failure here is a real misconfiguration rather than
-/// network-supplied noise.
-fn normalize_relay_urls<'a, I>(urls: I) -> Result<BTreeSet<RelayUrl>>
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    urls.into_iter()
-        .map(|url| {
-            RelayUrl::parse(url)
-                .map_err(|e| Error::Nostr(format!("Invalid configured relay URL '{url}': {e}")))
-        })
-        .collect()
-}
-
-/// Collect the `relay`-tag relay URLs from an event, normalized through
-/// [`RelayUrl`]. Unparseable tag values are skipped rather than failing the
-/// comparison, since the event is network-supplied.
-fn normalize_relay_tags(event: &Event) -> BTreeSet<RelayUrl> {
-    nip17::extract_relay_list(event).collect()
 }
 
 /// The addresses of the configured relays.
 ///
 /// An error says which entry is wrong, but not what it says. The address can
 /// identify a private relay, and errors at startup also go to GlitchTip.
-fn parse_relay_urls(config: &RelayConfig) -> Result<Vec<RelayUrl>> {
+fn parse_relay_urls(config: &RelayConfig) -> Result<BTreeSet<RelayUrl>> {
     if !TOR_FEATURE_ENABLED && !config.onion.is_empty() {
         return Err(Error::Nostr(
             "Onion relays are configured, but this build does not include Tor support. Rebuild with `--features tor`.".to_string(),
@@ -787,232 +699,84 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_publish_inbox_relays_with_no_relays() {
-        let keys = Keys::generate();
-        let config = RelayConfig {
-            clearnet: vec![],
-            allow_unencrypted_clearnet_relays: false,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        let client = RelayClient::new(keys, config, Metrics::new()).await;
-        let (client, _events) = client.unwrap();
-
-        // Should return Ok even with no relays (just logs warning)
-        let result = client.publish_inbox_relays().await;
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_inbox_relay_publish_required_when_freshness_fetch_errors() {
-        assert!(should_publish_inbox_relay_event(Err(Error::Nostr(
-            "fetch failed".to_string()
-        ))));
-        assert!(should_publish_inbox_relay_event(Ok(false)));
-        assert!(!should_publish_inbox_relay_event(Ok(true)));
+    /// The newest inbox relay list that the relays have of the server.
+    async fn newest_inbox_relay_list(client: &RelayClient) -> Event {
+        let lists = Filter::new()
+            .kind(Kind::Custom(10050))
+            .author(client.keys.public_key());
+        let lists = client.client.fetch_events(lists);
+        let lists = lists.timeout(Duration::from_secs(20)).await.unwrap();
+        let newest = lists.into_iter().max_by_key(|list| list.created_at);
+        newest.expect("a relay should have a list")
     }
 
     #[tokio::test]
-    async fn test_publish_inbox_relays_with_configured_relays() {
-        // Start a mock relay
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
-
-        let keys = Keys::generate();
-        let config = RelayConfig {
-            clearnet: vec![relay_url.to_string()],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        let client = RelayClient::new(keys.clone(), config, Metrics::new()).await;
-        let (client, _events) = client.unwrap();
+    async fn the_inbox_relay_list_is_an_event_as_in_nip_17() {
+        let relay = MockRelay::run().await.unwrap();
+        let (client, _events) = test_client(config_for(&relay).await).await;
         client.connect().await.unwrap();
 
-        // Publish inbox relays
-        let result = client.publish_inbox_relays().await;
-        assert!(result.is_ok());
+        client.publish_inbox_relays().await.unwrap();
 
-        // Give it time to publish
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        client.disconnect().await;
+        let list = newest_inbox_relay_list(&client).await;
+        // Not `r` as in NIP-65.
+        let tag = ["relay".to_string(), relay.url().await.to_string()];
+        assert_eq!(list.tags.as_slice(), [Tag::parse(tag).unwrap()]);
+        assert_eq!(list.content, "");
     }
 
     #[tokio::test]
-    async fn test_publish_inbox_relays_skips_when_existing_relay_list_matches() {
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
-        let relay_url_string = relay_url.to_string();
+    async fn the_inbox_relay_list_is_only_published_if_the_newest_one_differs() {
+        let relay = LocalRelay::builder().build();
+        // Takes no events from clients. It is enough if the other one does.
+        let refusing_relay = LocalRelay::builder().max_event_size(0).build();
+        let mut urls = vec![];
+        for relay in [&relay, &refusing_relay] {
+            relay.run().await.unwrap();
+            urls.push(relay.url().await.to_string());
+        }
+        let config = test_relay_config(urls.clone());
+        let same = [
+            urls[1].to_uppercase() + "/",
+            urls[0].clone(),
+            "not a relay".into(),
+        ];
+        let shorter = [urls[0].clone()];
+        let longer = [&urls[..], &["wss://old.example.com".into()]].concat();
 
-        let keys = Keys::generate();
-        let original_event = EventBuilder::new(Kind::Custom(10050), "")
-            .tag(Tag::custom("relay", [relay_url_string.as_str()]))
-            .custom_created_at(Timestamp::from_secs(1_700_000_000))
-            .finalize(&keys)
-            .unwrap();
+        for (older, newer, is_published) in [
+            (None, None, true),
+            (Some(&same[..]), None, false),
+            (Some(&shorter[..]), None, true),
+            (Some(&longer[..]), None, true),
+            (Some(&same[..]), Some(&shorter[..]), true),
+            (Some(&shorter[..]), Some(&same[..]), false),
+        ] {
+            // Each time another server, whose relays have these lists already, and
+            // something else that it published later.
+            let (client, _events) = test_client(config.clone()).await;
+            for (relay, urls, time) in [(&relay, older, 1), (&refusing_relay, newer, 2)] {
+                let list = urls.map(|urls| {
+                    let tags = urls.iter().map(|url| Tag::custom("relay", [url]));
+                    let list = EventBuilder::new(Kind::Custom(10050), "").tags(tags);
+                    list.custom_created_at(Timestamp::from_secs(time))
+                });
+                let note = EventBuilder::new(Kind::TextNote, "");
+                for event in list.into_iter().chain([note]) {
+                    let event = event.finalize(&client.keys).unwrap();
+                    relay.add_event(event).await.unwrap();
+                }
+            }
+            client.connect().await.unwrap();
+            client.wait_for_slow_relays().await;
 
-        let publisher = Client::builder()
-            .authenticator(SignerAuthenticator::new(keys.clone()))
-            .build();
-        publisher.add_relay(&relay_url).await.unwrap();
-        publisher.connect().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        publisher.send_event(&original_event).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+            client.publish_inbox_relays().await.unwrap();
 
-        let config = RelayConfig {
-            clearnet: vec![relay_url_string],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        let client = RelayClient::new(keys.clone(), config, Metrics::new()).await;
-        let (client, _events) = client.unwrap();
-        client.connect().await.unwrap();
-
-        let result = client.publish_inbox_relays().await;
-        assert!(result.is_ok());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let observer = Client::builder()
-            .authenticator(SignerAuthenticator::new(Keys::generate()))
-            .build();
-        observer.add_relay(&relay_url).await.unwrap();
-        observer.connect().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let events = observer
-            .fetch_events(
-                Filter::new()
-                    .kind(Kind::Custom(10050))
-                    .author(keys.public_key())
-                    .limit(1),
-            )
-            .timeout(Duration::from_secs(2))
-            .await
-            .unwrap();
-        let latest = events.first().expect("kind 10050 event should exist");
-
-        assert_eq!(
-            latest.id, original_event.id,
-            "matching relay list must not be republished with a fresh timestamp"
-        );
-        assert_eq!(latest.created_at, original_event.created_at);
-
-        client.disconnect().await;
-        publisher.disconnect().await;
-        observer.disconnect().await;
-    }
-
-    #[cfg(feature = "tor")]
-    #[tokio::test]
-    async fn test_publish_inbox_relays_with_onion_relays() {
-        let keys = Keys::generate();
-        let config = RelayConfig {
-            clearnet: vec![],
-            allow_unencrypted_clearnet_relays: false,
-            onion: vec!["ws://example.onion".to_string()],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        };
-
-        let client = RelayClient::new(keys, config, Metrics::new()).await;
-        let (client, _events) = client.unwrap();
-
-        // The onion relay is unreachable, so the advertisement reaches no relay
-        // and is reported as a failure the caller retries.
-        let result = client.publish_inbox_relays().await;
-        assert!(result.is_err());
-    }
-
-    fn kind_10050_event(keys: &Keys, created_at: Timestamp, relay_urls: &[&str]) -> Event {
-        let tags: Vec<Tag> = relay_urls
-            .iter()
-            .map(|url| Tag::custom("relay", [*url]))
-            .collect();
-        EventBuilder::new(Kind::Custom(10050), "")
-            .tags(tags)
-            .custom_created_at(created_at)
-            .finalize(keys)
-            .unwrap()
-    }
-
-    #[test]
-    fn test_normalize_relay_tags_ignores_trailing_slash_and_case() {
-        let keys = Keys::generate();
-        // The published event uses a trailing slash and mixed host case.
-        let event = kind_10050_event(&keys, Timestamp::now(), &["wss://Relay.Example.com/"]);
-        let published = normalize_relay_tags(&event);
-        // The config side uses the bare, lowercase form.
-        let configured = normalize_relay_urls(["wss://relay.example.com"]).unwrap();
-        assert_eq!(
-            published, configured,
-            "cosmetic URL differences must normalize to the same set (no spurious republish)"
-        );
-    }
-
-    #[test]
-    fn test_normalize_relay_tags_skips_unparseable_tag_values() {
-        let keys = Keys::generate();
-        let event = kind_10050_event(
-            &keys,
-            Timestamp::now(),
-            &["wss://relay.example.com", "not a url"],
-        );
-        let published = normalize_relay_tags(&event);
-        // Only the parseable URL survives.
-        assert_eq!(published.len(), 1);
-        assert!(published.contains(&RelayUrl::parse("wss://relay.example.com").unwrap()));
-    }
-
-    #[test]
-    fn test_normalize_relay_urls_errors_on_bad_config_entry() {
-        let error = normalize_relay_urls(["totally invalid"]).unwrap_err();
-        assert!(
-            error.to_string().contains("Invalid configured relay URL"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn test_newest_kind_10050_event_selected_by_created_at() {
-        // Verifies the max_by_key(created_at) selection logic: given two events,
-        // the newest one's normalized tag set is what change-detection compares
-        // against, regardless of fetch order.
-        let keys = Keys::generate();
-        let older = kind_10050_event(
-            &keys,
-            Timestamp::from(1_000),
-            &["wss://old-relay.example.com"],
-        );
-        let newer = kind_10050_event(
-            &keys,
-            Timestamp::from(2_000),
-            &["wss://new-relay.example.com"],
-        );
-
-        let events = [older.clone(), newer.clone()];
-        let selected = events.iter().max_by_key(|e| e.created_at).unwrap();
-        assert_eq!(selected.id, newer.id, "the newest event must be selected");
-
-        let published = normalize_relay_tags(selected);
-        let configured = normalize_relay_urls(["wss://new-relay.example.com"]).unwrap();
-        assert_eq!(published, configured);
+            let newest = newest_inbox_relay_list(&client).await;
+            let lists = format!("{older:?}, then {newer:?}");
+            assert_eq!(newest.created_at.as_secs() > 2, is_published, "{lists}");
+            let named = BTreeSet::from_iter(nip17::extract_relay_list(&newest));
+            assert_eq!(named, client.relay_urls, "{lists}");
+        }
     }
 }
