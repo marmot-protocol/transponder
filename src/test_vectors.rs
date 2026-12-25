@@ -269,14 +269,6 @@ impl NotificationContentBuilder {
         self
     }
 
-    /// Add a random FCM token.
-    #[must_use]
-    pub fn with_random_fcm_token(mut self) -> Self {
-        let token = TestToken::fcm_random();
-        self.tokens.push(self.encryptor.encrypt(&token));
-        self
-    }
-
     /// Add a pre-encrypted token (base64 encoded).
     #[must_use]
     pub fn with_raw_token(mut self, base64_token: String) -> Self {
@@ -364,34 +356,6 @@ pub mod scenarios {
     ) -> Event {
         let content = NotificationContentBuilder::new(server_keys)
             .with_apns_token(device_token_hex)
-            .build();
-
-        GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-            .build(&content)
-            .await
-    }
-
-    /// Create a simple notification with one FCM token.
-    pub async fn single_fcm_notification(
-        server_keys: &Keys,
-        sender_keys: &Keys,
-        device_token: &str,
-    ) -> Event {
-        let content = NotificationContentBuilder::new(server_keys)
-            .with_fcm_token(device_token)
-            .build();
-
-        GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())
-            .build(&content)
-            .await
-    }
-
-    /// Create a notification with multiple tokens (mixed platforms).
-    pub async fn multi_token_notification(server_keys: &Keys, sender_keys: &Keys) -> Event {
-        let content = NotificationContentBuilder::new(server_keys)
-            .with_random_apns_token()
-            .with_random_apns_token()
-            .with_random_fcm_token()
             .build();
 
         GiftWrapBuilder::new(server_keys.clone(), sender_keys.clone())

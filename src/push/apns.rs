@@ -7,13 +7,12 @@ use std::time::{Duration, SystemTime};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::Client;
-use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tracing::{debug, trace, warn};
 use zeroize::Zeroizing;
 
-use crate::config::{ApnsConfig, ApnsPayloadMode};
+use crate::config::ApnsConfig;
 use crate::crypto::Platform;
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
@@ -45,86 +44,6 @@ struct ApnsClaims {
     exp: u64,
 }
 
-/// APNs notification payload.
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum ApnsPayload {
-    Silent(ApnsSilentPayload),
-    Alert(serde_json::Value),
-}
-
-#[derive(Debug, Serialize)]
-struct ApnsSilentPayload {
-    aps: ApnsSilentAps,
-}
-
-#[derive(Debug, Serialize)]
-struct ApnsSilentAps {
-    #[serde(rename = "content-available")]
-    content_available: u8,
-}
-
-impl Default for ApnsPayload {
-    fn default() -> Self {
-        Self::Silent(ApnsSilentPayload {
-            aps: ApnsSilentAps {
-                content_available: 1,
-            },
-        })
-    }
-}
-
-impl ApnsPayload {
-    fn for_config(config: &ApnsConfig) -> Self {
-        match config.payload_mode {
-            ApnsPayloadMode::Silent => Self::default(),
-            ApnsPayloadMode::GenericAlert | ApnsPayloadMode::MutableAlert => {
-                Self::Alert(config.alert_payload())
-            }
-        }
-    }
-}
-
-fn device_token_url(base_url: &str, device_token: &str) -> Zeroizing<String> {
-    Zeroizing::new(format!("{base_url}/3/device/{device_token}"))
-}
-
-#[derive(Debug)]
-struct ApnsRequestParts {
-    push_type: &'static str,
-    priority: &'static str,
-    collapse_id: Option<HeaderValue>,
-    payload: ApnsPayload,
-}
-
-impl ApnsRequestParts {
-    fn for_config(config: &ApnsConfig) -> Result<Self> {
-        let collapse_id = if config.collapse_id.is_empty() {
-            None
-        } else {
-            if config.collapse_id.chars().any(char::is_control) {
-                return Err(Error::Apns(
-                    "apns.collapse_id contains a control character; configuration validation should have rejected it"
-                        .to_string(),
-                ));
-            }
-            Some(HeaderValue::try_from(config.collapse_id.as_str()).map_err(|_| {
-                Error::Apns(
-                    "apns.collapse_id is not a valid HTTP header value; configuration validation should have rejected it"
-                        .to_string(),
-                )
-            })?)
-        };
-
-        Ok(Self {
-            push_type: config.payload_mode.push_type(),
-            priority: config.payload_mode.priority(),
-            collapse_id,
-            payload: ApnsPayload::for_config(config),
-        })
-    }
-}
-
 /// APNs error response.
 #[derive(Debug, Deserialize)]
 struct ApnsErrorResponse {
@@ -149,25 +68,14 @@ fn is_apns_jwt_reason(reason: &str) -> bool {
 
 /// APNs credential generator: local ES256 signing of a short-lived JWT.
 pub(crate) struct ApnsTokenGenerator {
-    encoding_key: Option<EncodingKey>,
+    encoding_key: EncodingKey,
     team_id: String,
     key_id: String,
     metrics: Metrics,
 }
 
-impl ApnsTokenGenerator {
-    /// Whether a signing key was loaded (used by `is_configured`).
-    fn has_encoding_key(&self) -> bool {
-        self.encoding_key.is_some()
-    }
-}
-
 impl AuthTokenGenerator for ApnsTokenGenerator {
     async fn mint(&self) -> std::result::Result<MintedToken, TokenAcquisitionError> {
-        let encoding_key = self.encoding_key.as_ref().ok_or_else(|| {
-            TokenAcquisitionError::permanent(Error::Apns("No encoding key configured".to_string()))
-        })?;
-
         let now = crate::push::unix_seconds(SystemTime::now());
 
         // Backdate `iat` by the clock-skew leeway so a fast host clock does not
@@ -185,7 +93,7 @@ impl AuthTokenGenerator for ApnsTokenGenerator {
         header.kid = Some(self.key_id.clone());
 
         let token = Zeroizing::new(
-            encode(&header, &claims, encoding_key)
+            encode(&header, &claims, &self.encoding_key)
                 .map_err(|e| TokenAcquisitionError::permanent(Error::from(e)))?,
         );
 
@@ -201,66 +109,54 @@ impl AuthTokenGenerator for ApnsTokenGenerator {
 
 /// APNs client for sending push notifications.
 pub struct ApnsClient {
-    pub(crate) http_client: Client,
-    pub(crate) config: ApnsConfig,
-    request_parts: ApnsRequestParts,
+    http_client: Client,
+    /// Where APNs is, which tests change.
+    pub(crate) base_url: String,
+    config: ApnsConfig,
+    /// The same for every push (see [`ApnsConfig::payload`]).
+    payload: serde_json::Value,
     pub(crate) token_cache: TokenCache<ApnsTokenGenerator>,
     pub(crate) metrics: Metrics,
     /// For a warning that senders can cause with a device token of another app.
     /// It is logged once, or they would decide how much is logged.
     other_app_warning: Once,
-    /// Test-only override for the APNs base URL (scheme + host + port).
-    #[cfg(test)]
-    pub(crate) test_base_url: Option<String>,
 }
 
 impl ApnsClient {
-    /// The APNs base URL (scheme + host), overridable in tests.
-    fn base_url(&self) -> &str {
-        #[cfg(test)]
-        if let Some(base) = self.test_base_url.as_deref() {
-            return base;
-        }
-        self.config.base_url()
+    /// Create a client that signs in with the key file that `config` names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read or holds no key that can
+    /// sign. It names the setting and not its value, because someone may have
+    /// put the key itself there.
+    pub async fn new(config: ApnsConfig, metrics: Metrics) -> Result<Self> {
+        let pem = tokio::fs::read(&config.private_key_path).await;
+        // `jsonwebtoken::EncodingKey` owns parsed key material internally and
+        // exposes no zeroize hook; the avoidable local PEM buffer is wiped on
+        // drop.
+        let pem = Zeroizing::new(pem.map_err(|e| {
+            Error::Apns(format!(
+                "Failed to read the file in apns.private_key_path: {e}"
+            ))
+        })?);
+        let encoding_key = EncodingKey::from_ec_pem(&pem)
+            // A key for another curve can be read as well.
+            .and_then(|key| encode(&Header::new(Algorithm::ES256), &(), &key).map(|_| key))
+            .map_err(|e| {
+                Error::Apns(format!(
+                    "Failed to sign with the key in apns.private_key_path: {e}"
+                ))
+            })?;
+        Self::with_key(config, encoding_key, metrics)
     }
 
-    /// Create a new APNs client.
-    #[allow(dead_code)]
-    pub async fn new(config: ApnsConfig) -> Result<Self> {
-        Self::with_metrics(config, Metrics::disabled()).await
-    }
-
-    /// Create a new APNs client with metrics.
-    pub async fn with_metrics(config: ApnsConfig, metrics: Metrics) -> Result<Self> {
-        let request_parts = ApnsRequestParts::for_config(&config)?;
-        let http_client = crate::push::http_client_builder()
-            .http2_prior_knowledge()
-            .build()?;
-
-        // Load encoding key for token auth
-        let encoding_key = if !config.private_key_path.is_empty() {
-            let key_data = Zeroizing::new(
-                tokio::fs::read(&config.private_key_path)
-                    .await
-                    .map_err(|e| {
-                        Error::Apns(format!(
-                            "Failed to read APNs key file '{}': {e}",
-                            config.private_key_path
-                        ))
-                    })?,
-            );
-
-            // `jsonwebtoken::EncodingKey` owns parsed key material internally
-            // and exposes no zeroize hook; the avoidable local PEM buffer above
-            // is wiped on drop.
-            Some(
-                EncodingKey::from_ec_pem(key_data.as_slice())
-                    .map_err(|e| Error::Apns(format!("Failed to parse APNs key: {e}")))?,
-            )
-        } else {
-            None
-        };
-
+    /// Create a client that signs in with `encoding_key`.
+    pub(crate) fn with_key(
+        config: ApnsConfig,
+        encoding_key: EncodingKey,
+        metrics: Metrics,
+    ) -> Result<Self> {
         let token_cache = TokenCache::new(ApnsTokenGenerator {
             encoding_key,
             team_id: config.team_id.clone(),
@@ -269,18 +165,19 @@ impl ApnsClient {
         });
 
         Ok(Self {
-            http_client,
+            http_client: crate::push::http_client_builder()
+                .http2_prior_knowledge()
+                .build()?,
+            base_url: config.base_url().to_string(),
+            payload: config.payload(),
             config,
-            request_parts,
             token_cache,
             metrics,
             other_app_warning: Once::new(),
-            #[cfg(test)]
-            test_base_url: None,
         })
     }
 
-    /// Build the outbound request from the pre-built template.
+    /// Build the request for a push.
     ///
     /// reqwest owns the serialized header/body buffers, so the `bearer` token
     /// and JSON payload are materialized into non-zeroized memory it controls.
@@ -292,22 +189,21 @@ impl ApnsClient {
         &self,
         url: &str,
         auth_token: &str,
-        request_parts: &ApnsRequestParts,
         expires_at: SystemTime,
     ) -> reqwest::RequestBuilder {
         let authorization = Zeroizing::new(format!("bearer {auth_token}"));
         let mut request = self
             .http_client
             .post(url)
-            .header("apns-push-type", request_parts.push_type)
-            .header("apns-priority", request_parts.priority)
+            .header("apns-push-type", self.config.payload_mode.push_type())
+            .header("apns-priority", self.config.payload_mode.priority())
             .header("apns-topic", &self.config.bundle_id)
             .header("apns-expiration", crate::push::unix_seconds(expires_at))
             .header("authorization", authorization.as_str());
-        if let Some(collapse_id) = &request_parts.collapse_id {
-            request = request.header("apns-collapse-id", collapse_id);
+        if !self.config.collapse_id.is_empty() {
+            request = request.header("apns-collapse-id", &self.config.collapse_id);
         }
-        request.json(&request_parts.payload)
+        request.json(&self.payload)
     }
 
     async fn handle_response(
@@ -330,7 +226,7 @@ impl ApnsClient {
                     status = status.as_u16(),
                     "APNs notification accepted"
                 );
-                SendAttemptResult::Success(true)
+                SendAttemptResult::Sent
             }
             400 => {
                 let error = crate::push::parse_bounded_error_body::<ApnsErrorResponse>(response)
@@ -348,7 +244,7 @@ impl ApnsClient {
                             reason,
                             "APNs bad device token"
                         );
-                        SendAttemptResult::Success(false)
+                        SendAttemptResult::InvalidToken
                     }
                     "DeviceTokenNotForTopic" => {
                         self.other_app_warning.call_once(|| {
@@ -357,7 +253,7 @@ impl ApnsClient {
                                 "APNs rejected a device token of another app (logged once). If most pushes fail with invalid_token, check apns.bundle_id"
                             );
                         });
-                        SendAttemptResult::Success(false)
+                        SendAttemptResult::InvalidToken
                     }
                     reason => {
                         // Configuration/request error (e.g. BadTopic, MissingTopic,
@@ -402,7 +298,7 @@ impl ApnsClient {
                     payload_mode = %self.config.payload_mode,
                     "APNs token no longer valid"
                 );
-                SendAttemptResult::Success(false)
+                SendAttemptResult::InvalidToken
             }
             _ => {
                 // Unknown statuses are provider/protocol errors, not evidence
@@ -413,19 +309,6 @@ impl ApnsClient {
                 )))
             }
         }
-    }
-
-    /// Check if the client is properly configured.
-    #[must_use]
-    pub fn is_configured(&self) -> bool {
-        if !self.config.enabled {
-            return false;
-        }
-
-        self.token_cache.generator().has_encoding_key()
-            && !self.config.key_id.is_empty()
-            && !self.config.team_id.is_empty()
-            && !self.config.bundle_id.is_empty()
     }
 }
 
@@ -440,11 +323,10 @@ impl Provider for ApnsClient {
 
     /// Send the configured content-free push notification.
     async fn send(&self, device_token: &str, expires_at: Instant) -> SendAttemptResult {
-        // The immutable request template is built once with the client. The
-        // device-token URL is a zeroizing buffer (issue #126); reqwest still
+        // The device-token URL is a zeroizing buffer (issue #126); reqwest still
         // materializes the serialized body/headers into non-zeroized buffers it
         // owns, which is the accepted #126 posture (see build_request).
-        let url = device_token_url(self.base_url(), device_token);
+        let url = Zeroizing::new(format!("{}/3/device/{device_token}", self.base_url));
 
         debug!(
             payload_mode = %self.config.payload_mode,
@@ -459,7 +341,7 @@ impl Provider for ApnsClient {
             Err(error) => return error.into_send_attempt(),
         };
         let expires_at = SystemTime::now() + expires_at.saturating_duration_since(Instant::now());
-        let request = self.build_request(&url, &token, &self.request_parts, expires_at);
+        let request = self.build_request(&url, &token, expires_at);
         match request.send().await {
             Ok(response) => self.handle_response(response, &token).await,
             Err(error) => SendAttemptResult::without_answer(error),
@@ -468,99 +350,41 @@ impl Provider for ApnsClient {
 }
 
 #[cfg(test)]
-impl ApnsClient {
-    /// Create a mock APNs client for testing.
-    pub(crate) fn mock(config: ApnsConfig, with_encoding_key: bool) -> Self {
-        let request_parts =
-            ApnsRequestParts::for_config(&config).expect("mock APNs config must be valid");
-        let encoding_key = with_encoding_key.then(|| EncodingKey::from_secret(b"fake-key"));
-        let token_cache = TokenCache::new(ApnsTokenGenerator {
-            encoding_key,
-            team_id: config.team_id.clone(),
-            key_id: config.key_id.clone(),
-            metrics: Metrics::disabled(),
-        });
-        Self {
-            http_client: Client::new(),
-            config,
-            request_parts,
-            token_cache,
-            metrics: Metrics::disabled(),
-            other_app_warning: Once::new(),
-            test_base_url: None,
-        }
-    }
-
-    /// Seed the token cache with a credential (test setup).
-    pub(crate) async fn seed_token(&self, token: &str, expires_at: SystemTime) {
-        self.token_cache.seed(token, expires_at).await;
-    }
-
-    /// The currently cached credential value, if any (test inspection).
-    pub(crate) async fn cached_token_value(&self) -> Option<String> {
-        self.token_cache.cached_token_value().await
-    }
-
-    /// Mint a JWT directly through the generator (test inspection).
-    async fn generate_token(&self) -> Result<Zeroizing<String>> {
-        self.token_cache
-            .generator()
-            .mint()
-            .await
-            .map(|minted| minted.token)
-            .map_err(|e| match e {
-                TokenAcquisitionError::Permanent(err) => err,
-                TokenAcquisitionError::Retriable(_) => {
-                    Error::Apns("transient mint failure".to_string())
-                }
-            })
-    }
-
-    /// Get a JWT through the cache (test inspection).
-    async fn get_token(&self) -> Result<Zeroizing<String>> {
-        self.token_cache.get().await.map_err(|e| match e {
-            TokenAcquisitionError::Permanent(err) => err,
-            TokenAcquisitionError::Retriable(_) => {
-                Error::Apns("transient mint failure".to_string())
-            }
-        })
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use super::*;
-    use crate::test_metrics::counter_value;
-    use crate::test_support::LogCapture;
-    use base64::Engine;
-    use wiremock::matchers::{header, method, path_regex};
+    use jsonwebtoken::{DecodingKey, Validation, decode};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    use zeroize::Zeroizing;
 
-    fn test_config() -> ApnsConfig {
-        ApnsConfig {
-            enabled: true,
-            key_id: "KEYID123".to_string(),
-            team_id: "TEAMID456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Sandbox,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        }
+    use super::*;
+    use crate::config::ApnsPayloadMode;
+    use crate::test_metrics::counter_value;
+    use crate::test_support::{
+        APNS_KEY, LogCapture, apns_config, file_with, mock_apns, mock_apns_with,
+    };
+
+    /// The public half of [`APNS_KEY`], which Apple would have.
+    const APNS_PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEEVs/o5+uQbTjL3chynL4wXgUg2R9
+q9UU8I5mEovUf86QZ7kOBIjJwqnzD1omageEHWwHdBO6B+dFabmdT9POxg==
+-----END PUBLIC KEY-----";
+
+    async fn client_with_key_file(path: &std::path::Path) -> Result<ApnsClient> {
+        let mut config = apns_config();
+        config.private_key_path = path.to_string_lossy().to_string();
+        ApnsClient::new(config, Metrics::new()).await
     }
 
     /// The request for a push that is valid until second 1,800,000,000.
     fn built_request(config: ApnsConfig) -> reqwest::Request {
-        let client = ApnsClient::mock(config, false);
+        let client = mock_apns_with(config);
         let url = "https://api.push.apple.com/3/device/aabbccdd11223344";
         let expires_at = UNIX_EPOCH + Duration::from_millis(1_800_000_000_999);
         client
-            .build_request(url, "test-token", &client.request_parts, expires_at)
+            .build_request(url, "test-token", expires_at)
             .build()
             .unwrap()
     }
@@ -575,29 +399,8 @@ mod tests {
     }
 
     #[test]
-    fn test_apns_payload_serialization() {
-        let payload = ApnsPayload::default();
-        let json = serde_json::to_string(&payload).unwrap();
-        assert!(json.contains("content-available"));
-        assert!(json.contains("1"));
-    }
-
-    #[test]
-    fn test_device_token_url_buffer_is_zeroizing() {
-        fn assert_zeroizing_string(_: &Zeroizing<String>) {}
-
-        let url = device_token_url("https://api.push.apple.com", "aabbccdd11223344");
-
-        assert_zeroizing_string(&url);
-        assert_eq!(
-            url.as_str(),
-            "https://api.push.apple.com/3/device/aabbccdd11223344"
-        );
-    }
-
-    #[test]
     fn test_silent_mode_builds_background_headers_and_payload() {
-        let mut config = test_config();
+        let mut config = apns_config();
         config.payload_mode = ApnsPayloadMode::Silent;
         config.bundle_id = "com.example.app".to_string();
         let request = built_request(config);
@@ -619,7 +422,7 @@ mod tests {
 
     #[test]
     fn test_generic_alert_mode_builds_product_neutral_payload() {
-        let mut config = test_config();
+        let mut config = apns_config();
         config.payload_mode = ApnsPayloadMode::GenericAlert;
         config.alert_title = "New activity".to_string();
         config.alert_body = "You have a new notification".to_string();
@@ -645,7 +448,7 @@ mod tests {
 
     #[test]
     fn test_mutable_alert_mode_builds_service_extension_payload() {
-        let mut config = test_config();
+        let mut config = apns_config();
         config.payload_mode = ApnsPayloadMode::MutableAlert;
         config.alert_title = "New activity".to_string();
         config.alert_body = "You have a new notification".to_string();
@@ -672,7 +475,7 @@ mod tests {
 
     #[test]
     fn test_generic_alert_mode_omits_empty_body() {
-        let mut config = test_config();
+        let mut config = apns_config();
         config.payload_mode = ApnsPayloadMode::GenericAlert;
         config.alert_title = "New activity".to_string();
         let request = built_request(config);
@@ -690,7 +493,7 @@ mod tests {
 
     #[test]
     fn test_generic_alert_mode_omits_empty_title() {
-        let mut config = test_config();
+        let mut config = apns_config();
         config.payload_mode = ApnsPayloadMode::GenericAlert;
         config.alert_body = "You have a new notification".to_string();
         let request = built_request(config);
@@ -708,7 +511,7 @@ mod tests {
 
     #[test]
     fn test_collapse_id_header_applies_to_any_payload_mode() {
-        let mut config = test_config();
+        let mut config = apns_config();
         config.payload_mode = ApnsPayloadMode::Silent;
         config.collapse_id = "sync".to_string();
         let request = built_request(config);
@@ -716,133 +519,81 @@ mod tests {
         assert_eq!(header_value(&request, "apns-collapse-id"), "sync");
     }
 
-    #[test]
-    fn test_request_parts_defensively_reject_control_character_collapse_id() {
-        let mut config = test_config();
-        config.collapse_id = "line\nbreak".to_string();
-        let error = ApnsRequestParts::for_config(&config).unwrap_err();
-        assert!(error.to_string().contains("control character"), "{error}");
+    #[tokio::test]
+    async fn pushes_are_signed_with_the_key_from_the_file() {
+        let apple = MockServer::start().await;
+        let accept = Mock::given(method("POST")).respond_with(ResponseTemplate::new(200));
+        accept.mount(&apple).await;
+        let key_file = file_with(APNS_KEY);
+        let mut client = client_with_key_file(key_file.path()).await.unwrap();
+        assert_eq!(client.base_url, "https://api.sandbox.push.apple.com");
+        client.base_url = apple.uri();
+
+        for _ in 0..2 {
+            let result = client.send("aabbcc", Instant::now()).await;
+            assert!(matches!(result, SendAttemptResult::Sent), "{result:?}");
+        }
+
+        // Apple rejects a server that signs a new token for every push.
+        let name = "transponder_auth_token_refreshes_total";
+        let signed = counter_value(&client.metrics, name, &[("service", "apns_jwt")]);
+        assert_eq!(signed, 1.0);
+        let requests = apple.received_requests().await.unwrap();
+        let authorization = requests[1].headers["authorization"].to_str().unwrap();
+        let jwt = authorization.strip_prefix("bearer ").unwrap();
+        let key = DecodingKey::from_ec_pem(APNS_PUBLIC_KEY.as_bytes()).unwrap();
+        let jwt: jsonwebtoken::TokenData<serde_json::Value> =
+            decode(jwt, &key, &Validation::new(Algorithm::ES256)).unwrap();
+        assert_eq!(jwt.header.kid.as_deref(), Some("KEY123"));
+        let iat = jwt.claims["iat"].as_u64().unwrap();
+        assert_eq!(
+            jwt.claims,
+            serde_json::json!({ "iss": "TEAM456", "iat": iat, "exp": iat + 3600 })
+        );
+        let age = crate::push::unix_seconds(SystemTime::now()) - iat;
+        assert!((30..90).contains(&age), "{age}");
     }
 
     #[tokio::test]
-    async fn test_client_not_configured_when_disabled() {
-        let config = ApnsConfig {
-            enabled: false,
-            key_id: String::new(),
-            team_id: String::new(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Sandbox,
-            bundle_id: String::new(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
+    async fn a_key_file_that_cannot_be_used_is_an_error() {
+        // APNs only takes signatures with P-256.
+        let p384_key = file_with(
+            "-----BEGIN PRIVATE KEY-----
+MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDC3Ah3ATv9ynbKCO0Qu
+xB1e0v8L7Sg67/5SUGp7efeC3Z985Kj0SIEiSNPf9WTfj9ehZANiAAQVkXytFHDG
+8HALgoTmaDn+L40mBytqKKcZD6WHwiVGRCQiaLufnUE5w7IwFGnMGgQ6207AMWgk
+h/+6xmqgmXA4782f8DyTf9SnUN3JtsEEwVPm9gT1Ym5TEJ9PzvglhX4=
+-----END PRIVATE KEY-----",
+        );
+        for (path, expected) in [
+            // The key itself instead of its path.
+            (std::path::Path::new(APNS_KEY), "Failed to read"),
+            (p384_key.path(), "Failed to sign"),
+        ] {
+            let error = client_with_key_file(path).await.err().unwrap().to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("apns.private_key_path"), "{error}");
+            assert!(!error.contains("KEY-----"), "{error}");
+        }
+    }
+
+    /// Apple takes nothing else.
+    #[tokio::test]
+    async fn pushes_go_out_over_http_2() {
+        let apple = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = mock_apns();
+        client.base_url = format!("http://{}", apple.local_addr().unwrap());
+        let expires_at = SystemTime::now() + TOKEN_LIFETIME;
+        client.token_cache.seed("jwt", expires_at).await;
+
+        let first_bytes = async {
+            let (mut connection, _) = apple.accept().await.unwrap();
+            let mut bytes = [0; 14];
+            connection.read_exact(&mut bytes).await.unwrap();
+            bytes
         };
-
-        let client = ApnsClient::new(config).await.unwrap();
-        assert!(!client.is_configured());
-    }
-
-    #[tokio::test]
-    async fn test_send_success() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .and(header("apns-push-type", "background"))
-            .and(header("apns-priority", "5"))
-            .and(header("apns-topic", "com.example.app"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let http_client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        // Create client with custom HTTP client and pre-populated token cache
-        let mut client = ApnsClient::mock(test_config(), false);
-        client.http_client = http_client;
-        client
-            .seed_token("test-token", SystemTime::now() + Duration::from_secs(3600))
-            .await;
-
-        // We need to override the base_url - let's test with a modified approach
-        // by creating a custom send function that uses the mock URL
-        let url = format!("{}/3/device/{}", mock_server.uri(), "aabbccdd11223344");
-
-        let payload = ApnsPayload::default();
-        let response = client
-            .http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), 200);
-    }
-
-    #[tokio::test]
-    async fn test_send_bad_request() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                "reason": "BadDeviceToken"
-            })))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let http_client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let url = format!("{}/3/device/{}", mock_server.uri(), "badtoken123456");
-
-        let payload = ApnsPayload::default();
-        let response = http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), 400);
-        let body: ApnsErrorResponse = response.json().await.unwrap();
-        assert_eq!(body.reason, "BadDeviceToken");
-    }
-
-    async fn apns_400_result(reason: &str) -> SendAttemptResult {
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                "reason": reason
-            })))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let client = ApnsClient::mock(test_config(), false);
-        let response = Client::new()
-            .post(format!("{}/3/device/{}", mock_server.uri(), "deadbeef1234"))
-            .send()
-            .await
-            .unwrap();
-
-        client.handle_response(response, "test-token").await
+        let (_, bytes) = tokio::join!(client.send("aabbcc", Instant::now()), first_bytes);
+        assert_eq!(&bytes, b"PRI * HTTP/2.0");
     }
 
     /// An APNs error response.
@@ -854,12 +605,12 @@ mod tests {
 
     #[tokio::test]
     async fn errors_about_the_device_token_are_not_provider_failures() {
-        let client = ApnsClient::mock(test_config(), false);
+        let client = mock_apns();
         let log = LogCapture::start(tracing::Level::INFO);
         for reason in ["BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"].repeat(2) {
             let result = client.handle_response(rejection(400, reason), "jwt").await;
             assert!(
-                matches!(result, SendAttemptResult::Success(false)),
+                matches!(result, SendAttemptResult::InvalidToken),
                 "{reason}: {result:?}"
             );
         }
@@ -869,12 +620,63 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn errors_about_the_server_are_provider_failures() {
+        let client = mock_apns();
+        let expires_at = SystemTime::now() + TOKEN_LIFETIME;
+        client.token_cache.seed("jwt", expires_at).await;
+        tokio::time::advance(MIN_REPLACEABLE_JWT_AGE).await;
+        let too_long = "A".repeat(4 * 1024 * 1024);
+        for (status, reason, expected) in [
+            (400, "BadTopic", "Bad request: BadTopic"),
+            (400, &too_long, "Bad request: Unknown"),
+            (403, "Forbidden", "Authentication error: Forbidden"),
+            (403, &too_long, "Authentication error: Unknown"),
+            (
+                404,
+                "BadPath",
+                "Unexpected APNs response status: 404 Not Found",
+            ),
+        ] {
+            let result = client
+                .handle_response(rejection(status, reason), "jwt")
+                .await;
+
+            let expected = format!("APNs error: {expected}");
+            assert!(
+                matches!(&result, SendAttemptResult::Permanent(error) if error.to_string() == expected),
+                "{expected}: {result:?}"
+            );
+        }
+        // The JWT is old enough to be replaced, but that would not help (#145).
+        let jwt = client.token_cache.cached_token_value().await;
+        assert_eq!(jwt.as_deref(), Some("jwt"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn too_many_new_jwts_do_not_lead_to_another_one() {
+        let client = mock_apns();
+        let expires_at = SystemTime::now() + TOKEN_LIFETIME;
+        client.token_cache.seed("jwt", expires_at).await;
+        tokio::time::advance(MIN_REPLACEABLE_JWT_AGE).await;
+
+        let rejection = rejection(429, "TooManyProviderTokenUpdates");
+        let result = client.handle_response(rejection, "jwt").await;
+
+        assert!(
+            matches!(result, SendAttemptResult::Retriable(_)),
+            "{result:?}"
+        );
+        let jwt = client.token_cache.cached_token_value().await;
+        assert_eq!(jwt.as_deref(), Some("jwt"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_rejected_jwt_is_replaced_once_it_is_20_minutes_old() {
         for reason in ["InvalidProviderToken", "ExpiredProviderToken"] {
-            let client = ApnsClient::mock(test_config(), false);
+            let client = mock_apns();
             for jwt in ["first", "replacement"] {
                 let expires_at = SystemTime::now() + TOKEN_LIFETIME;
-                client.seed_token(jwt, expires_at).await;
+                client.token_cache.seed(jwt, expires_at).await;
                 for (minutes_later, replaced) in [(0, false), (19, false), (1, true)] {
                     tokio::time::advance(Duration::from_secs(minutes_later * 60)).await;
 
@@ -882,1023 +684,29 @@ mod tests {
 
                     let retried = matches!(result, SendAttemptResult::AuthRejected(_));
                     assert_eq!(retried, replaced, "{reason}: {result:?}");
-                    assert_eq!(client.cached_token_value().await.is_none(), replaced);
+                    assert_eq!(
+                        client.token_cache.cached_token_value().await.is_none(),
+                        replaced
+                    );
                 }
             }
         }
     }
 
     #[tokio::test]
-    async fn test_handle_response_400_bad_topic_is_permanent_error() {
-        // Server-side misconfiguration must be a permanent error, not token death.
-        let result = apns_400_result("BadTopic").await;
-        assert!(matches!(
-            result,
-            SendAttemptResult::Permanent(Error::Apns(ref message))
-                if message.contains("BadTopic")
-        ));
-    }
+    async fn a_newer_jwt_survives_the_rejection_of_an_older_one() {
+        let client = mock_apns();
+        let expires_at = SystemTime::now() + TOKEN_LIFETIME;
+        client.token_cache.seed("newer", expires_at).await;
 
-    #[tokio::test]
-    async fn test_handle_response_400_missing_topic_is_permanent_error() {
-        let result = apns_400_result("MissingTopic").await;
-        assert!(matches!(
-            result,
-            SendAttemptResult::Permanent(Error::Apns(ref message))
-                if message.contains("MissingTopic")
-        ));
-    }
+        let rejection = rejection(403, "ExpiredProviderToken");
+        let result = client.handle_response(rejection, "older").await;
 
-    #[tokio::test]
-    async fn test_handle_response_unexpected_status_is_permanent_error() {
-        let client = ApnsClient::mock(test_config(), false);
-        let result = client
-            .handle_response(rejection(404, "BadPath"), "jwt")
-            .await;
-        assert!(matches!(
-            result,
-            SendAttemptResult::Permanent(Error::Apns(ref message))
-                if message.contains("Unexpected APNs response status")
-                    && message.contains("404")
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_handle_response_400_oversized_body_falls_back_without_whole_body_parse() {
-        // A hostile/buggy endpoint returns a 400 with a multi-megabyte body.
-        // The bounded read must refuse to buffer/parse the whole body and fall
-        // back to the "Unknown" reason (a permanent error), never treating the
-        // token as dead based on attacker-controlled content.
-        let padding = "A".repeat(4 * 1024 * 1024);
-        let huge_body = format!(r#"{{"reason":"{padding}"}}"#);
-
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(400).set_body_string(huge_body))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let client = ApnsClient::mock(test_config(), false);
-        let response = Client::new()
-            .post(format!("{}/3/device/{}", mock_server.uri(), "deadbeef1234"))
-            .send()
-            .await
-            .unwrap();
-
-        let result = client.handle_response(response, "test-token").await;
-
-        let SendAttemptResult::Permanent(Error::Apns(message)) = result else {
-            panic!("expected a permanent APNs error, got {result:?}");
-        };
-        assert!(message.contains("Unknown"));
-        // The oversized provider body must not leak into the error message,
-        // which stays bounded regardless of the (huge) upstream body.
-        assert!(!message.contains(&padding));
-        assert!(message.len() < 128);
-    }
-
-    #[tokio::test]
-    async fn test_handle_response_403_oversized_body_falls_back_to_unknown_reason() {
-        // The 403 auth-error path must likewise cap the body it reads and fall
-        // back to the "Unknown" reason instead of embedding the huge body.
-        let padding = "A".repeat(4 * 1024 * 1024);
-        let huge_body = format!(r#"{{"reason":"{padding}"}}"#);
-
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(403).set_body_string(huge_body))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let client = ApnsClient::mock(test_config(), false);
-        let response = Client::new()
-            .post(format!("{}/3/device/{}", mock_server.uri(), "deadbeef1234"))
-            .send()
-            .await
-            .unwrap();
-
-        let result = client.handle_response(response, "test-token").await;
-
-        let SendAttemptResult::Permanent(Error::Apns(message)) = result else {
-            panic!("expected a permanent APNs error, got {result:?}");
-        };
-        assert!(message.contains("Authentication error"));
-        assert!(message.contains("Unknown"));
-        // The oversized provider body must not leak into the error message,
-        // which stays bounded regardless of the (huge) upstream body.
-        assert!(!message.contains(&padding));
-        assert!(message.len() < 128);
-    }
-
-    #[tokio::test]
-    async fn test_send_token_expired() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(410))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let http_client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let url = format!("{}/3/device/{}", mock_server.uri(), "abcd1234ef56");
-
-        let payload = ApnsPayload::default();
-        let response = http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), 410);
-    }
-
-    #[tokio::test]
-    async fn test_send_rate_limited() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(429))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let http_client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let url = format!("{}/3/device/{}", mock_server.uri(), "1234567890ab");
-
-        let payload = ApnsPayload::default();
-        let response = http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), 429);
-    }
-
-    #[tokio::test]
-    async fn test_send_auth_error() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
-                "reason": "InvalidProviderToken"
-            })))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let http_client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let url = format!("{}/3/device/{}", mock_server.uri(), "deadbeef1234");
-
-        let payload = ApnsPayload::default();
-        let response = http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), 403);
-    }
-
-    #[tokio::test]
-    async fn test_non_jwt_403_does_not_evict_and_is_permanent() {
-        // A non-token 403 (BadCertificateEnvironment) is a static
-        // misconfiguration: the cached JWT must survive (no re-sign stampede,
-        // issue #145) and the result is a permanent error (not retriable).
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
-                "reason": "BadCertificateEnvironment"
-            })))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let client = ApnsClient::mock(test_config(), false);
-        client
-            .seed_token("valid-jwt", SystemTime::now() + TOKEN_LIFETIME)
-            .await;
-
-        let response = Client::new()
-            .post(format!("{}/3/device/{}", mock_server.uri(), "deadbeef1234"))
-            .send()
-            .await
-            .unwrap();
-
-        let result = client.handle_response(response, "valid-jwt").await;
-
-        assert!(matches!(
-            result,
-            SendAttemptResult::Permanent(Error::Apns(ref message))
-                if message.contains("BadCertificateEnvironment")
-        ));
-        // The valid JWT must NOT be evicted by a non-token 403.
-        assert_eq!(
-            client.cached_token_value().await.as_deref(),
-            Some("valid-jwt")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_too_many_provider_token_updates_retries_without_eviction() {
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(429)
-                    .insert_header("retry-after", "2")
-                    .set_body_json(serde_json::json!({
-                        "reason": "TooManyProviderTokenUpdates"
-                    })),
-            )
-            .mount(&mock_server)
-            .await;
-
-        let client = ApnsClient::mock(test_config(), false);
-        client
-            .seed_token("valid-jwt", SystemTime::now() + TOKEN_LIFETIME)
-            .await;
-        let response = Client::new().post(mock_server.uri()).send().await.unwrap();
-
-        let result = client.handle_response(response, "valid-jwt").await;
-
-        assert!(matches!(
-            result,
-            SendAttemptResult::Retriable(ref failure)
-                if failure.is_throttled() && failure.retry_after == Some(Duration::from_secs(2))
-        ));
-        assert_eq!(
-            client.cached_token_value().await.as_deref(),
-            Some("valid-jwt")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_auth_error_keeps_token_refreshed_by_concurrent_task() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
-                "reason": "InvalidProviderToken"
-            })))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let client = ApnsClient::mock(test_config(), false);
-
-        // Simulate a concurrent task having already refreshed the cache to a
-        // newer token after the failing request read its (now stale) token.
-        client
-            .seed_token("fresh-jwt", SystemTime::now() + TOKEN_LIFETIME)
-            .await;
-
-        let response = Client::new()
-            .post(format!("{}/3/device/{}", mock_server.uri(), "deadbeef1234"))
-            .send()
-            .await
-            .unwrap();
-
-        // The failing request used the older, now-replaced token.
-        let result = client.handle_response(response, "stale-jwt").await;
-
-        assert!(matches!(
-            result,
-            SendAttemptResult::AuthRejected(Error::Apns(ref message))
-                if message.contains("InvalidProviderToken")
-        ));
-
-        // The freshly refreshed token must survive the stale rejection.
-        assert_eq!(
-            client.cached_token_value().await.as_deref(),
-            Some("fresh-jwt")
-        );
-    }
-
-    #[test]
-    fn test_is_configured_with_all_fields() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let client = ApnsClient::mock(config, true);
-        assert!(client.is_configured());
-    }
-
-    #[test]
-    fn test_is_configured_missing_key_id() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: String::new(), // Missing
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let client = ApnsClient::mock(config, true);
-        assert!(!client.is_configured());
-    }
-
-    #[test]
-    fn test_is_configured_missing_team_id() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: String::new(), // Missing
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let client = ApnsClient::mock(config, true);
-        assert!(!client.is_configured());
-    }
-
-    #[test]
-    fn test_is_configured_missing_bundle_id() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: String::new(), // Missing
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let client = ApnsClient::mock(config, true);
-        assert!(!client.is_configured());
-    }
-
-    #[test]
-    fn test_is_configured_missing_encoding_key() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let client = ApnsClient::mock(config, false); // No encoding key
-        assert!(!client.is_configured());
-    }
-
-    #[tokio::test]
-    async fn test_send_unexpected_status() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("Internal Server Error"))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let http_client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let url = format!("{}/3/device/{}", mock_server.uri(), "abc123def456");
-
-        let payload = ApnsPayload::default();
-        let response = http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), 500);
-    }
-
-    #[tokio::test]
-    async fn test_generate_token_no_encoding_key() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let client = ApnsClient::mock(config, false);
-        let result = client.generate_token().await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("No encoding key"));
-    }
-
-    #[tokio::test]
-    async fn test_get_token_uses_cache() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let client = ApnsClient::mock(config, true);
-
-        // Pre-populate the cache
-        client
-            .seed_token(
-                "cached-test-token",
-                SystemTime::now() + Duration::from_secs(3600),
-            )
-            .await;
-
-        // Should return cached token
-        let token = client.get_token().await.unwrap();
-        assert_eq!(token.as_str(), "cached-test-token");
-    }
-
-    #[tokio::test]
-    async fn test_get_token_expired_cache_regenerates() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        // Create a client without an encoding key to test the error case
-        let client = ApnsClient::mock(config, false);
-
-        // Pre-populate the cache with an expired token
-        client
-            .seed_token("expired-token", SystemTime::now() - Duration::from_secs(1))
-            .await;
-
-        // Should try to generate new token but fail since no encoding key
-        let result = client.get_token().await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_get_token_cache_not_expired() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let client = ApnsClient::mock(config, false); // No encoding key
-
-        // Pre-populate the cache with a valid (non-expired) token
-        client
-            .seed_token(
-                "valid-cached-token",
-                SystemTime::now() + Duration::from_secs(3600),
-            )
-            .await;
-
-        // Should return cached token (no encoding key needed since we have valid cache)
-        let token = client.get_token().await.unwrap();
-        assert_eq!(token.as_str(), "valid-cached-token");
-    }
-
-    #[tokio::test]
-    async fn test_new_client_without_key_path() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(), // Empty path
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let client = ApnsClient::new(config).await.unwrap();
-        assert!(!client.token_cache.generator().has_encoding_key());
-    }
-
-    #[tokio::test]
-    async fn test_new_client_invalid_key_path() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: "/nonexistent/key.p8".to_string(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let error = ApnsClient::new(config).await.err().unwrap();
-        assert!(error.to_string().contains("Failed to read APNs key file"));
-    }
-
-    #[tokio::test]
-    async fn test_send_with_cached_token() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .and(header("apns-push-type", "background"))
-            .and(header("apns-priority", "5"))
-            .and(header("apns-topic", "com.example.app"))
-            .and(header("authorization", "bearer test-cached-token"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        // Create a client with a custom base_url pointing to mock server
-        // We need to test the full send() method, so we create a client
-        // and manually set its HTTP client to use the mock server
-        let http_client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let mut client = ApnsClient::mock(test_config(), true);
-        client.http_client = http_client;
-        client
-            .seed_token(
-                "test-cached-token",
-                SystemTime::now() + Duration::from_secs(3600),
-            )
-            .await;
-
-        // The send method uses self.config.base_url() which returns the real APNs URL,
-        // but we can test with direct HTTP calls through the mock
-        let url = format!("{}/3/device/{}", mock_server.uri(), "aabbccdd11223344");
-        let payload = ApnsPayload::default();
-
-        // Get token from cache
-        let token = client.get_token().await.unwrap();
-        assert_eq!(token.as_str(), "test-cached-token");
-
-        // Make request manually (simulating what send() does)
-        let response = client
-            .http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .header("authorization", format!("bearer {}", token.as_str()))
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), 200);
-    }
-
-    #[tokio::test]
-    async fn test_get_token_generates_new_when_empty_cache() {
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: String::new(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        // Client without encoding key - should fail when trying to generate
-        let client = ApnsClient::mock(config, false);
-
-        // Cache is empty, so get_token will try to generate a new one
-        let result = client.get_token().await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("No encoding key"));
-    }
-
-    #[tokio::test]
-    async fn test_new_client_with_valid_key_file() {
-        use std::io::Write;
-        use tempfile::NamedTempFile;
-
-        // Generate a valid EC P-256 private key in PEM format
-        // This is a test key - never use in production!
-        let test_ec_key = r#"-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgevZzL1gdAFr88hb2
-OF/2NxApJCzGCEDdfSp6VQO30hyhRANCAAQRWz+jn65BtOMvdyHKcvjBeBSDZH2r
-1RTwjmYSi9R/zpBnuQ4EiMnCqfMPWiZqB4QdbAd0E7oH50VpuZ1P087G
------END PRIVATE KEY-----"#;
-
-        let mut file = NamedTempFile::new().unwrap();
-        file.write_all(test_ec_key.as_bytes()).unwrap();
-
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: file.path().to_string_lossy().to_string(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let client = ApnsClient::new(config).await.unwrap();
-        assert!(client.token_cache.generator().has_encoding_key());
-        assert!(client.is_configured());
-    }
-
-    #[tokio::test]
-    async fn test_generate_token_with_valid_key() {
-        use crate::metrics::Metrics;
-        use std::io::Write;
-        use tempfile::NamedTempFile;
-
-        // Valid EC P-256 test key
-        let test_ec_key = r#"-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgevZzL1gdAFr88hb2
-OF/2NxApJCzGCEDdfSp6VQO30hyhRANCAAQRWz+jn65BtOMvdyHKcvjBeBSDZH2r
-1RTwjmYSi9R/zpBnuQ4EiMnCqfMPWiZqB4QdbAd0E7oH50VpuZ1P087G
------END PRIVATE KEY-----"#;
-
-        let mut file = NamedTempFile::new().unwrap();
-        file.write_all(test_ec_key.as_bytes()).unwrap();
-
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: file.path().to_string_lossy().to_string(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let metrics = Metrics::new();
-        let client = ApnsClient::with_metrics(config, metrics.clone())
-            .await
-            .unwrap();
-
-        let before = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        // Generate a token
-        let token = client.generate_token().await.unwrap();
-
-        // Token should be a valid JWT (three dot-separated parts)
-        let parts: Vec<&str> = token.split('.').collect();
-        assert_eq!(parts.len(), 3, "JWT should have 3 parts");
-
-        let service = [("service", "apns_jwt")];
-        let mints = counter_value(&metrics, "transponder_auth_token_refreshes_total", &service);
-        assert_eq!(mints, 1.0);
-
-        // Verify the header contains the key ID
-        let header_json = base64::prelude::BASE64_URL_SAFE_NO_PAD
-            .decode(parts[0])
-            .unwrap();
-        let header: serde_json::Value = serde_json::from_slice(&header_json).unwrap();
-        assert_eq!(header["kid"], "KEY123");
-        assert_eq!(header["alg"], "ES256");
-
-        // Verify the claims contain iss, iat, and exp
-        let claims_json = base64::prelude::BASE64_URL_SAFE_NO_PAD
-            .decode(parts[1])
-            .unwrap();
-        let claims: serde_json::Value = serde_json::from_slice(&claims_json).unwrap();
-        assert_eq!(claims["iss"], "TEAM456");
-        assert!(claims["iat"].is_u64(), "iat should be a u64 timestamp");
-        assert!(claims["exp"].is_u64(), "exp should be a u64 timestamp");
-
-        // Verify exp is iat + 3600 (1 hour)
-        let iat = claims["iat"].as_u64().unwrap();
-        let exp = claims["exp"].as_u64().unwrap();
-        assert_eq!(exp - iat, 3600, "exp should be iat + 3600 seconds");
-
-        // iat must be backdated by the clock-skew leeway so a fast host clock
-        // does not stamp an iat in APNs's future. Bound it by the wall-clock
-        // times captured before and after signing so the assertion is stable
-        // even if the test crosses a second boundary.
-        let after = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let leeway = crate::push::AUTH_JWT_CLOCK_SKEW_LEEWAY_SECS;
         assert!(
-            iat >= before.saturating_sub(leeway),
-            "iat ({iat}) should be no earlier than the backdated start ({before} - {leeway})"
+            matches!(result, SendAttemptResult::AuthRejected(_)),
+            "{result:?}"
         );
-        assert!(
-            iat <= after.saturating_sub(leeway),
-            "iat ({iat}) should be backdated at least {leeway}s before now ({after})"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_token_caches_generated_token() {
-        use std::io::Write;
-        use tempfile::NamedTempFile;
-
-        // Valid EC P-256 test key
-        let test_ec_key = r#"-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgevZzL1gdAFr88hb2
-OF/2NxApJCzGCEDdfSp6VQO30hyhRANCAAQRWz+jn65BtOMvdyHKcvjBeBSDZH2r
-1RTwjmYSi9R/zpBnuQ4EiMnCqfMPWiZqB4QdbAd0E7oH50VpuZ1P087G
------END PRIVATE KEY-----"#;
-
-        let mut file = NamedTempFile::new().unwrap();
-        file.write_all(test_ec_key.as_bytes()).unwrap();
-
-        let config = ApnsConfig {
-            enabled: true,
-            key_id: "KEY123".to_string(),
-            team_id: "TEAM456".to_string(),
-            private_key_path: file.path().to_string_lossy().to_string(),
-            environment: crate::config::ApnsEnvironment::Production,
-            bundle_id: "com.example.app".to_string(),
-            payload_mode: Default::default(),
-            alert_title: String::new(),
-            alert_body: String::new(),
-            collapse_id: String::new(),
-        };
-
-        let client = ApnsClient::new(config).await.unwrap();
-
-        // Cache should be empty initially
-        assert_eq!(client.cached_token_value().await, None);
-
-        // Get token - should generate and cache
-        let token1 = client.get_token().await.unwrap();
-
-        // Cache should now have a token
-        assert_eq!(
-            client.cached_token_value().await.as_deref(),
-            Some(token1.as_str())
-        );
-
-        // Get token again - should return cached token (same value)
-        let token2 = client.get_token().await.unwrap();
-        assert_eq!(token1, token2);
-    }
-
-    #[tokio::test]
-    async fn test_send_once_returns_retriable_on_429() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let http_client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        // Create a client that points to our mock server
-        // We'll need to create a custom client for testing send_once
-        let mut client = ApnsClient::mock(test_config(), true);
-        client.http_client = http_client;
-        client
-            .seed_token("test-token", SystemTime::now() + Duration::from_secs(3600))
-            .await;
-
-        // Manually test the response handling logic by making a direct request
-        let url = format!("{}/3/device/{}", mock_server.uri(), "aabbccdd11223344");
-        let payload = ApnsPayload::default();
-
-        let response = client
-            .http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), 429);
-        // Verify retry-after header is present
-        assert!(response.headers().get("retry-after").is_some());
-    }
-
-    #[tokio::test]
-    async fn test_send_once_returns_retriable_on_500() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("Internal Server Error"))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let http_client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let url = format!("{}/3/device/{}", mock_server.uri(), "abc123def456");
-        let payload = ApnsPayload::default();
-
-        let response = http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        // 500 should be a retriable error
-        assert_eq!(response.status(), 500);
-    }
-
-    #[tokio::test]
-    async fn test_send_once_returns_retriable_on_503() {
-        let mock_server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(503).set_body_string("Service Unavailable"))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let http_client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        let url = format!("{}/3/device/{}", mock_server.uri(), "abc123def456");
-        let payload = ApnsPayload::default();
-
-        let response = http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        // 503 should be a retriable error
-        assert_eq!(response.status(), 503);
-    }
-
-    #[tokio::test]
-    async fn test_send_retries_on_429_then_succeeds() {
-        let mock_server = MockServer::start().await;
-
-        // First request returns 429, second returns 200
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(429))
-            .expect(1)
-            .up_to_n_times(1)
-            .mount(&mock_server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let http_client = Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-
-        // First request - should get 429
-        let url = format!("{}/3/device/{}", mock_server.uri(), "aabbccdd11223344");
-        let payload = ApnsPayload::default();
-
-        let response1 = http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response1.status(), 429);
-
-        // Second request - should get 200
-        let response2 = http_client
-            .post(&url)
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-topic", "com.example.app")
-            .json(&payload)
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response2.status(), 200);
+        let jwt = client.token_cache.cached_token_value().await;
+        assert_eq!(jwt.as_deref(), Some("newer"));
     }
 }

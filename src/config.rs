@@ -1192,9 +1192,13 @@ impl GlitchtipConfig {
 }
 
 impl ApnsConfig {
-    /// Build the canonical content-free alert payload used for both startup
-    /// size validation and outbound APNs requests.
-    pub(crate) fn alert_payload(&self) -> serde_json::Value {
+    /// The payload of every push. It does not depend on the trigger, so its size
+    /// can be checked at startup.
+    pub(crate) fn payload(&self) -> serde_json::Value {
+        if !self.payload_mode.is_alert() {
+            return serde_json::json!({ "aps": { "content-available": 1 } });
+        }
+
         let mut alert = serde_json::Map::new();
         if !self.alert_title.is_empty() {
             alert.insert(
@@ -1253,19 +1257,11 @@ impl ApnsConfig {
             )));
         }
 
-        if self.payload_mode.is_alert() {
-            let payload_size = serde_json::to_vec(&self.alert_payload())
-                .map_err(|error| {
-                    config::ConfigError::Message(format!(
-                        "failed to serialize the configured APNs alert: {error}"
-                    ))
-                })?
-                .len();
-            if payload_size > APNS_MAX_PAYLOAD_BYTES {
-                return Err(config::ConfigError::Message(format!(
-                    "configured APNs alert serializes to {payload_size} bytes; APNs permits at most {APNS_MAX_PAYLOAD_BYTES} bytes"
-                )));
-            }
+        let payload_size = self.payload().to_string().len();
+        if payload_size > APNS_MAX_PAYLOAD_BYTES {
+            return Err(config::ConfigError::Message(format!(
+                "configured APNs alert serializes to {payload_size} bytes; APNs permits at most {APNS_MAX_PAYLOAD_BYTES} bytes"
+            )));
         }
 
         if self.collapse_id.len() > APNS_COLLAPSE_ID_MAX_BYTES {
@@ -2192,7 +2188,7 @@ mod tests {
             .validate()
             .expect("valid generic alert configuration");
         assert_eq!(
-            config.alert_payload(),
+            config.payload(),
             serde_json::json!({
                 "aps": {
                     "alert": {
