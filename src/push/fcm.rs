@@ -25,9 +25,6 @@ const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 /// FCM OAuth2 scope.
 const FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 
-/// Type URL used by FCM v1 to carry provider-specific error codes.
-const FCM_ERROR_DETAIL_TYPE: &str = "type.googleapis.com/google.firebase.fcm.v1.FcmError";
-
 /// Fallback access token lifetime (50 minutes) used when the provider omits expiry.
 const TOKEN_LIFETIME: Duration = Duration::from_secs(50 * 60);
 
@@ -130,44 +127,64 @@ struct FcmErrorResponse {
     error: FcmError,
 }
 
+/// An error by its codes. FCM also sends a `message`, which is free text and
+/// could repeat the device token, so it is not read.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct FcmError {
-    code: u32,
-    message: String,
     status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "details_with_codes")]
     details: Vec<FcmErrorDetail>,
 }
 
+/// A detail that names the error by a code.
 #[derive(Debug, Deserialize)]
-struct FcmErrorDetail {
-    #[serde(rename = "@type")]
-    type_url: Option<String>,
-    #[serde(rename = "errorCode")]
-    error_code: Option<String>,
+#[serde(tag = "@type")]
+enum FcmErrorDetail {
+    /// FCM's own code, such as `UNREGISTERED`.
+    #[serde(rename = "type.googleapis.com/google.firebase.fcm.v1.FcmError")]
+    Fcm {
+        #[serde(rename = "errorCode")]
+        code: String,
+    },
+    /// Google's code for what is not about the push, such as `SERVICE_DISABLED`.
+    #[serde(rename = "type.googleapis.com/google.rpc.ErrorInfo")]
+    Google {
+        #[serde(rename = "reason")]
+        code: String,
+    },
+}
+
+/// Read the details with codes, and leave out the others, whatever they hold.
+fn details_with_codes<'de, D: serde::Deserializer<'de>>(
+    details: D,
+) -> std::result::Result<Vec<FcmErrorDetail>, D::Error> {
+    let details = Vec::<serde_json::Value>::deserialize(details)?;
+    let known = details.into_iter().map(serde_json::from_value);
+    Ok(known.filter_map(std::result::Result::ok).collect())
 }
 
 /// FCM's own error code, which says more than the HTTP status or the generic
 /// `status`: both are the same for an unregistered token and a wrong project ID.
 fn fcm_provider_error_code(error: &FcmError) -> Option<&str> {
-    error.details.iter().find_map(|detail| {
-        if detail.type_url.as_deref() == Some(FCM_ERROR_DETAIL_TYPE) {
-            detail.error_code.as_deref()
-        } else {
-            None
-        }
+    error.details.iter().find_map(|detail| match detail {
+        FcmErrorDetail::Fcm { code } => Some(code.as_str()),
+        FcmErrorDetail::Google { .. } => None,
     })
 }
 
-fn fcm_error_summary(error: &FcmError) -> String {
-    let mut summary = format!("{} - {}", error.status, error.message);
-    if let Some(error_code) = fcm_provider_error_code(error).filter(|code| *code != error.status) {
-        summary.push_str(" (");
-        summary.push_str(error_code);
-        summary.push(')');
-    }
-    summary
+/// The codes of an error, for the log. What does not look like a code is left
+/// out, because it could be text that repeats the device token.
+fn fcm_error_codes(error: &FcmError) -> String {
+    let is_code = |text: &&str| {
+        let mut bytes = text.bytes();
+        !text.is_empty() && bytes.all(|byte| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+    };
+    let details = error.details.iter().map(|detail| match detail {
+        FcmErrorDetail::Fcm { code } | FcmErrorDetail::Google { code } => code,
+    });
+    let texts = std::iter::once(&error.status).chain(details);
+    let codes = texts.map(String::as_str).filter(is_code);
+    codes.collect::<Vec<_>>().join(" ")
 }
 
 /// Classify an OAuth token HTTP-error response for retry handling.
@@ -342,13 +359,10 @@ impl AuthTokenGenerator for FcmTokenGenerator {
                 Err(crate::push::BoundedJsonBodyError::Read(error)) => {
                     return Err(oauth_error_from_transport(error));
                 }
-                Err(crate::push::BoundedJsonBodyError::TooLarge) => {
-                    return Err(TokenAcquisitionError::Retriable {
-                        status_code: 200,
-                        retry_after: None,
-                    });
-                }
-                Err(crate::push::BoundedJsonBodyError::Parse) => {
+                Err(
+                    crate::push::BoundedJsonBodyError::TooLarge
+                    | crate::push::BoundedJsonBodyError::Parse,
+                ) => {
                     return Err(TokenAcquisitionError::Retriable {
                         status_code: 200,
                         retry_after: None,
@@ -361,15 +375,9 @@ impl AuthTokenGenerator for FcmTokenGenerator {
         self.metrics.record_auth_token_refresh("fcm_oauth");
 
         trace!("Refreshed FCM access token");
-        let expires_at = SystemTime::now().checked_add(ttl).ok_or_else(|| {
-            TokenAcquisitionError::permanent(Error::Fcm(
-                "OAuth token expiry overflowed system time".to_string(),
-            ))
-        })?;
-
         Ok(MintedToken {
             token: token_response.access_token,
-            expires_at,
+            expires_at: SystemTime::now() + ttl,
         })
     }
 }
@@ -527,15 +535,12 @@ impl FcmClient {
     /// the provider body is empty, non-JSON, or exceeds the bounded read limit.
     async fn parse_error_response(
         response: reqwest::Response,
-        default_code: u32,
         default_status: &str,
     ) -> FcmErrorResponse {
         crate::push::parse_bounded_error_body::<FcmErrorResponse>(response)
             .await
             .unwrap_or(FcmErrorResponse {
                 error: FcmError {
-                    code: default_code,
-                    message: "Unknown".to_string(),
                     status: default_status.to_string(),
                     details: Vec::new(),
                 },
@@ -560,12 +565,12 @@ impl FcmClient {
             403 => "PERMISSION_DENIED",
             _ => "NOT_FOUND",
         };
-        let error = Self::parse_error_response(response, http_status.into(), default_status).await;
+        let error = Self::parse_error_response(response, default_status).await;
         let error = &error.error;
 
         match (fcm_provider_error_code(error), http_status) {
             (Some("UNREGISTERED"), _) => {
-                debug!(status = %error.status, "FCM token unregistered");
+                debug!("FCM token unregistered");
                 SendAttemptResult::Success(false)
             }
             (Some("SENDER_ID_MISMATCH"), _) => {
@@ -585,7 +590,7 @@ impl FcmClient {
                 SendAttemptResult::Success(false)
             }
             _ if error.status == "INVALID_ARGUMENT" => {
-                debug!(status = %error.status, "FCM rejected invalid token/request");
+                debug!("FCM rejected invalid token/request");
                 SendAttemptResult::Success(false)
             }
             (_, 401) => {
@@ -597,29 +602,22 @@ impl FcmClient {
                 debug!("FCM authentication error; will retry once with a fresh token");
                 SendAttemptResult::AuthRejected(Error::Fcm("Authentication error".to_string()))
             }
-            (error_code, 403) => {
+            (_, 403) => {
                 // Project or service-account authorization failure: a
                 // provider-wide configuration outage.
-                warn!(
-                    status = %error.status,
-                    fcm_error_code = error_code.unwrap_or("unknown"),
-                    "FCM permission denied"
-                );
+                let codes = fcm_error_codes(error);
+                warn!(codes, "FCM permission denied");
                 SendAttemptResult::Permanent(Error::Fcm(format!(
-                    "FCM permission denied: {} (check Cloud Messaging API enablement / service-account IAM)",
-                    fcm_error_summary(error)
+                    "FCM permission denied: {codes} (check Cloud Messaging API enablement / service-account IAM)"
                 )))
             }
             _ => {
+                let codes = fcm_error_codes(error);
                 warn!(
-                    status = %error.status,
-                    message = %error.message,
+                    codes,
                     "FCM rejected request (configuration or request error)"
                 );
-                SendAttemptResult::Permanent(Error::Fcm(format!(
-                    "Bad request: {}",
-                    fcm_error_summary(error)
-                )))
+                SendAttemptResult::Permanent(Error::Fcm(format!("Bad request: {codes}")))
             }
         }
     }
@@ -903,6 +901,8 @@ mod tests {
     use crate::test_support::LogCapture;
     use wiremock::matchers::{body_partial_json, header, method, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const FCM_ERROR_DETAIL_TYPE: &str = "type.googleapis.com/google.firebase.fcm.v1.FcmError";
 
     /// Production FCM backoff waits 10-60s; tests of other contracts use the
     /// shared 100 ms curve instead. FCM retry timing is covered in `retry`.
@@ -1509,7 +1509,7 @@ mod tests {
         client
             .seed_token("access-token", SystemTime::now() + TOKEN_LIFETIME)
             .await;
-        let log = LogCapture::start(tracing::Level::INFO);
+        let log = LogCapture::start(tracing::Level::TRACE);
         for (status, error_code) in [
             (404, "UNREGISTERED"),
             (403, "SENDER_ID_MISMATCH"),
@@ -1517,12 +1517,14 @@ mod tests {
         ]
         .repeat(2)
         {
-            let body = serde_json::json!({ "error": {
-                "code": status, "message": "", "status": "",
-                "details": [{ "@type": FCM_ERROR_DETAIL_TYPE, "errorCode": error_code }],
-            }});
+            let details = [
+                serde_json::json!({ "@type": "other", "errorCode": 1, "reason": 1 }),
+                serde_json::json!({ "@type": FCM_ERROR_DETAIL_TYPE, "errorCode": error_code }),
+            ];
+            let error = serde_json::json!({ "status": "device-token", "details": details });
+            let body = serde_json::json!({ "error": error }).to_string();
             let response = axum::http::Response::builder().status(status);
-            let response = response.body(body.to_string()).unwrap().into();
+            let response = response.body(body).unwrap().into();
 
             let result = client.handle_response(response, "access-token").await;
 
@@ -1540,13 +1542,14 @@ mod tests {
         for warning in ["a device token of another", "an iOS or web device token"] {
             assert_eq!(log.matches(warning).count(), 1, "{warning}");
         }
-        assert_eq!(log.lines().count(), 2, "{log}");
+        assert_eq!(log.matches("WARN").count(), 2, "{log}");
+        assert!(!log.contains("device-token"), "{log}");
     }
 
     #[tokio::test]
     async fn an_unknown_fcm_error_code_is_a_provider_failure() {
         let body = serde_json::json!({ "error": {
-            "code": 403, "message": "", "status": "PERMISSION_DENIED",
+            "code": 403, "message": "", "status": "",
             "details": [{ "@type": FCM_ERROR_DETAIL_TYPE, "errorCode": "NEW_ERROR" }],
         }});
 
@@ -1554,7 +1557,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            SendAttemptResult::Permanent(Error::Fcm(ref message)) if message.contains("NEW_ERROR")
+            SendAttemptResult::Permanent(Error::Fcm(ref message)) if message.contains(": NEW_ERROR (")
         ));
     }
 
@@ -1651,8 +1654,8 @@ mod tests {
     #[tokio::test]
     async fn test_handle_response_403_permission_denied_is_permanent_error() {
         // PERMISSION_DENIED is a project/service-account configuration outage,
-        // not a dead device token. Preserve the provider status/message/code so
-        // operators can distinguish IAM and API-disabled cases.
+        // not a dead device token. The codes tell operators whether rights are
+        // missing or the API is disabled.
         let result = fcm_error_result_with_body(
             403,
             serde_json::json!({
@@ -1673,9 +1676,7 @@ mod tests {
         assert!(matches!(
             result,
             SendAttemptResult::Permanent(Error::Fcm(ref message))
-                if message.contains("permission denied")
-                    && message.contains("PERMISSION_DENIED")
-                    && message.contains("Permission denied on resource project")
+                if message.contains("permission denied: PERMISSION_DENIED IAM_PERMISSION_DENIED")
                     && message.contains("Cloud Messaging API")
         ));
     }
@@ -2893,29 +2894,27 @@ LTP/MQIxLydQxT4+jx2NBu0=
     }
 
     #[tokio::test]
-    async fn test_mint_rejects_oversized_oauth_success_body() {
-        // A hijacked/misconfigured token_uri returning a multi-megabyte 200
-        // body must be refused by the bounded read rather than buffered whole
-        // (issue #154).
-        let mock_server = MockServer::start().await;
-        let padding = "A".repeat(MAX_OAUTH_BODY_BYTES + 1024);
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
-                r#"{{"access_token":"{padding}","expires_in":3600}}"#
-            )))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
+    async fn an_oauth_answer_without_a_usable_token_is_retriable() {
+        // This one must be refused rather than buffered whole (#154).
+        let padding = "A".repeat(MAX_OAUTH_BODY_BYTES);
+        let too_long = format!(r#"{{"access_token":"{padding}","expires_in":3600}}"#);
+        for body in [too_long, r#"{"expires_in":3600}"#.to_string()] {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&mock_server)
+                .await;
 
-        let generator = generator_with_token_uri(&mock_server.uri());
-        let result = generator.mint().await;
-        assert!(matches!(
-            result,
-            Err(TokenAcquisitionError::Retriable {
-                status_code: 200,
-                retry_after: None
-            })
-        ));
+            let generator = generator_with_token_uri(&mock_server.uri());
+            let result = generator.mint().await;
+            assert!(matches!(
+                result,
+                Err(TokenAcquisitionError::Retriable {
+                    status_code: 200,
+                    retry_after: None
+                })
+            ));
+        }
     }
 
     #[tokio::test]
