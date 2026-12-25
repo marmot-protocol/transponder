@@ -110,7 +110,8 @@ async fn main() -> Result<()> {
 
     let result = run(config).await;
     if let Err(error) = &result {
-        error!(error = %error, "Fatal error, shutting down");
+        // `{:#}` includes the causes.
+        error!(error = %format!("{error:#}"), "Fatal error, shutting down");
     }
     result
 }

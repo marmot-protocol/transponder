@@ -78,10 +78,13 @@ cargo llvm-cov --html
 
 ```
 src/
-├── main.rs           # Entry point, CLI args, initialization, event loop
+├── main.rs           # Entry point, CLI args
+├── app.rs            # Server startup, event loop and shutdown
 ├── config.rs         # Configuration loading (TOML + env vars)
+├── keys.rs           # The server's own keys: loading, creating and showing them
 ├── error.rs          # Error types using thiserror
 ├── shutdown.rs       # Graceful shutdown handling (SIGTERM/SIGINT)
+├── telemetry.rs      # Logging and error reports to GlitchTip
 ├── crypto/
 │   ├── mod.rs        # Module exports
 │   ├── token.rs      # marmot-push-v1 token decryption (ECDH + HKDF + ChaCha20-Poly1305)

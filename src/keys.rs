@@ -9,134 +9,74 @@ use anyhow::{Context, Result};
 use nostr_sdk::prelude::*;
 use zeroize::Zeroizing;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ServerConfig};
 use crate::crypto::{PushV2Keyring, ServerKemKeypair};
 
-const SERVER_PRIVATE_KEY_LABEL: &str = "server private key";
-const PUSH_V2_KEM_KEYS_LABEL: &str = "marmot-push-v2 KEM key";
-
-pub(crate) fn parse_server_secret_key(server_private_key: &str) -> Result<SecretKey> {
-    SecretKey::parse(server_private_key).context("Invalid server private key")
+/// The server's Nostr keys. Clients address triggers to them, and
+/// `marmot-push-v1` tokens are encrypted for them.
+pub(crate) fn load_server_keys(config: &mut ServerConfig) -> Result<Keys> {
+    let secret = take_secret(
+        &mut config.private_key,
+        &config.private_key_file,
+        "server.private_key",
+    )?
+    .context("Server private key is required")?;
+    let secret_key = SecretKey::parse(secret.trim()).context("Invalid server private key")?;
+    Ok(Keys::new(secret_key))
 }
 
-/// Resolve the server private key from config or a mounted secret file.
-pub fn resolve_server_private_key(
-    config: &mut crate::config::ServerConfig,
-) -> Result<Zeroizing<String>> {
-    let private_key = config.private_key.trim();
-    if !private_key.is_empty() {
-        let private_key = Zeroizing::new(std::mem::take(&mut *config.private_key));
-
-        return if private_key.trim().len() == private_key.len() {
-            Ok(private_key)
-        } else {
-            Ok(Zeroizing::new(private_key.trim().to_string()))
-        };
-    }
-
-    let private_key_file = config.private_key_file.trim();
-    if private_key_file.is_empty() {
-        return Ok(Zeroizing::new(String::new()));
-    }
-
-    let key_path = Path::new(private_key_file);
-    let key = read_secret_file(key_path, SERVER_PRIVATE_KEY_LABEL)?;
-
-    if key.trim().len() == key.len() {
-        Ok(key)
-    } else {
-        Ok(Zeroizing::new(key.trim().to_string()))
-    }
-}
-
-/// Resolve the `marmot-push-v2` KEM key text from config or a mounted secret
-/// file. Returns an empty string when neither is set (v2 disabled); a
-/// configured file that is empty is an error.
-///
-/// Mirrors [`resolve_server_private_key`]: a non-blank inline value wins over
-/// the file, and the file must not be group/other readable.
-pub fn resolve_push_v2_kem_keys(
-    config: &mut crate::config::ServerConfig,
-) -> Result<Zeroizing<String>> {
-    if !config.push_v2_kem_keys.trim().is_empty() {
-        return Ok(Zeroizing::new(std::mem::take(
-            &mut *config.push_v2_kem_keys,
-        )));
-    }
-
-    let keys_file = config.push_v2_kem_keys_file.trim();
-    if keys_file.is_empty() {
-        return Ok(Zeroizing::new(String::new()));
-    }
-
-    let path = Path::new(keys_file);
-    let text = read_secret_file(path, PUSH_V2_KEM_KEYS_LABEL)?;
-    // A configured file must hold a key: an empty one would silently disable
-    // v2 instead of reporting the misconfiguration.
-    if text.trim().is_empty() {
-        anyhow::bail!("{PUSH_V2_KEM_KEYS_LABEL} file {} is empty", path.display());
-    }
-    Ok(text)
-}
-
-/// Build the `marmot-push-v2` keyring bound to the server's Nostr account, or
-/// `None` when no KEM key is configured.
-pub fn load_push_v2_keyring(
-    config: &mut crate::config::ServerConfig,
+/// The keys for `marmot-push-v2` tokens, bound to the server's Nostr account.
+/// Without a key, v2 is off.
+pub(crate) fn load_push_v2_keyring(
+    config: &mut ServerConfig,
     keys: &Keys,
 ) -> Result<Option<PushV2Keyring>> {
-    let text = resolve_push_v2_kem_keys(config)?;
-    if text.trim().is_empty() {
+    take_secret(
+        &mut config.push_v2_kem_keys,
+        &config.push_v2_kem_keys_file,
+        "server.push_v2_kem_keys",
+    )?
+    .map(|secret| PushV2Keyring::parse(keys.public_key().to_bytes(), &secret))
+    .transpose()
+    .context("Invalid marmot-push-v2 KEM key configuration")
+}
+
+/// Takes a secret out of the configuration: the value itself or, if it is blank,
+/// what is in the file. `None` if neither is set.
+fn take_secret(
+    value: &mut Zeroizing<String>,
+    file: &str,
+    setting: &str,
+) -> Result<Option<Zeroizing<String>>> {
+    if !value.trim().is_empty() {
+        return Ok(Some(std::mem::take(value)));
+    }
+    let path = file.trim();
+    if path.is_empty() {
         return Ok(None);
     }
 
-    let keyring = PushV2Keyring::parse(keys.public_key().to_bytes(), text.as_str())
-        .context("Invalid marmot-push-v2 KEM key configuration")?;
-    Ok(Some(keyring))
-}
-
-fn read_secret_file(path: &Path, label: &str) -> Result<Zeroizing<String>> {
-    let mut file = File::open(path)
-        .with_context(|| format!("Failed to read {label} file {}", path.display()))?;
-
+    // Not the path: someone may have put the secret itself there.
+    let failed = || format!("Failed to read the file in {setting}_file");
+    let mut file = File::open(path).with_context(failed)?;
+    // Whoever can read the file can decrypt device tokens, so a file that is open
+    // to others must not go unnoticed. The commands below create it with 0600.
     #[cfg(unix)]
-    verify_secret_file_permissions(&file, path, label)?;
-
-    let mut key = Zeroizing::new(String::new());
-    file.read_to_string(&mut key)
-        .with_context(|| format!("Failed to read {label} file {}", path.display()))?;
-    Ok(key)
-}
-
-/// Refuse to load a private key file whose permissions grant group/other access.
-///
-/// Mirrors the `0600` mode enforced by the `generate-keys` write path (and the
-/// ssh/gpg convention): the server private key decrypts every notification
-/// token, so a group/world-readable key file is a standing compromise. Failing
-/// startup makes the exposure visible instead of silently loading the key.
-#[cfg(unix)]
-pub fn verify_private_key_file_permissions(file: &File, path: &Path) -> Result<()> {
-    verify_secret_file_permissions(file, path, SERVER_PRIVATE_KEY_LABEL)
-}
-
-#[cfg(unix)]
-fn verify_secret_file_permissions(file: &File, path: &Path, label: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("Failed to inspect {label} file {}", path.display()))?;
-
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        anyhow::bail!(
-            "Refusing to load {label} file {path}: permissions {mode:03o} allow group/other access; restrict with `chmod 600 {path}`",
-            path = path.display(),
-            mode = mode
-        );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata().with_context(failed)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "Refusing to load the file in {setting}_file: permissions {mode:03o} allow group/other access; restrict with `chmod 600 {path}`"
+            );
+        }
     }
-
-    Ok(())
+    let mut secret = Zeroizing::new(String::new());
+    file.read_to_string(&mut secret).with_context(failed)?;
+    if secret.trim().is_empty() {
+        anyhow::bail!("The file in {setting}_file is empty");
+    }
+    Ok(Some(secret))
 }
 
 /// Generate a new Nostr key pair.
@@ -250,31 +190,25 @@ fn write_private_key_file(path: &Path, secret_hex: &str) -> Result<()> {
 }
 
 /// The public `marmot-push-v2` values a client must be configured with.
-#[derive(Debug, serde::Serialize, PartialEq, Eq)]
-pub struct PushV2PublicInfo {
+#[derive(serde::Serialize)]
+struct PushV2PublicInfo {
     /// The server's Nostr account public key (hex).
-    pub server_pubkey_hex: String,
+    server_pubkey_hex: String,
     /// The server's Nostr account public key (npub).
-    pub server_npub: String,
+    server_npub: String,
     /// HPKE KEM identifier (`0x647a`, `MLKEM768-X25519`).
-    pub kem_id: String,
+    kem_id: String,
     /// The active 1,216-byte `server_kem_pk` (hex).
-    pub server_kem_pk_hex: String,
+    server_kem_pk_hex: String,
     /// The active keypair's `server_key_id` (hex).
-    pub server_key_id_hex: String,
+    server_key_id_hex: String,
     /// `server_key_id`s of grace-retained keypairs that still decrypt (hex).
-    pub retained_server_key_ids_hex: Vec<String>,
+    retained_server_key_ids_hex: Vec<String>,
 }
 
 /// Compute the client-facing `marmot-push-v2` values from a loaded config.
-pub fn push_v2_public_info(config: &mut AppConfig) -> Result<PushV2PublicInfo> {
-    let server_private_key = resolve_server_private_key(&mut config.server)?;
-    if server_private_key.is_empty() {
-        anyhow::bail!("Server private key is required");
-    }
-    let keys = Keys::new(parse_server_secret_key(server_private_key.as_str())?);
-    drop(server_private_key);
-
+fn push_v2_public_info(config: &mut AppConfig) -> Result<PushV2PublicInfo> {
+    let keys = load_server_keys(&mut config.server)?;
     let keyring = load_push_v2_keyring(&mut config.server, &keys)?.context(
         "marmot-push-v2 is not configured: set server.push_v2_kem_keys_file (see `transponder generate-push-v2-key`)",
     )?;
@@ -330,192 +264,82 @@ pub fn show_push_v2_public_key(config: &mut AppConfig, json: bool) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{default_server_config, server_config_with};
-    use tempfile::NamedTempFile;
+    use crate::test_support::{default_server_config, file_with};
 
     #[test]
-    fn resolve_server_private_key_prefers_inline_value() {
-        let mut config = server_config_with(default_server_config(), |config| {
-            config.private_key = Zeroizing::new("abc123".to_string());
-            config.private_key_file = "/tmp/ignored".to_string();
-        });
+    fn a_key_in_the_configuration_is_taken_out_of_it() {
+        let keys = Keys::generate();
+        let mut config = default_server_config();
+        config.private_key = Zeroizing::new(format!(" {}\n", keys.secret_key().to_secret_hex()));
+        config.private_key_file = "/not/looked/at".to_string();
 
-        assert_eq!(
-            resolve_server_private_key(&mut config).unwrap().as_str(),
-            "abc123"
-        );
+        assert_eq!(load_server_keys(&mut config).unwrap(), keys);
         assert_eq!(config.private_key.as_str(), "");
     }
 
     #[test]
-    fn resolve_server_private_key_reads_secret_file() {
-        let mut file = NamedTempFile::new().unwrap();
-        writeln!(file, "abc123").unwrap();
+    fn a_blank_key_in_the_configuration_leaves_it_to_the_file() {
+        let keys = Keys::generate();
+        let file = file_with(&format!("  {}\n", keys.secret_key().to_bech32().unwrap()));
+        let mut config = default_server_config();
+        config.private_key = Zeroizing::new(" \n".to_string());
+        config.private_key_file = format!(" {} ", file.path().display());
 
-        let mut config = server_config_with(default_server_config(), |config| {
-            config.private_key_file = file.path().display().to_string();
-        });
-
-        assert_eq!(
-            resolve_server_private_key(&mut config).unwrap().as_str(),
-            "abc123"
-        );
+        assert_eq!(load_server_keys(&mut config).unwrap(), keys);
     }
 
     #[test]
-    fn resolve_server_private_key_treats_whitespace_inline_value_as_empty() {
-        let mut file = NamedTempFile::new().unwrap();
-        writeln!(file, "abc123").unwrap();
-
-        let mut config = server_config_with(default_server_config(), |config| {
-            config.private_key = Zeroizing::new("   \n\t  ".to_string());
-            config.private_key_file = format!("  {}  ", file.path().display());
-        });
-
-        assert_eq!(
-            resolve_server_private_key(&mut config).unwrap().as_str(),
-            "abc123"
-        );
-    }
-
-    #[test]
-    fn resolve_server_private_key_returns_empty_when_unset() {
+    fn only_the_nostr_key_is_required() {
         let mut config = default_server_config();
 
-        assert_eq!(
-            resolve_server_private_key(&mut config).unwrap().as_str(),
-            ""
-        );
+        let error = load_server_keys(&mut config).unwrap_err();
+        assert_eq!(error.to_string(), "Server private key is required");
+        let keyring = load_push_v2_keyring(&mut config, &Keys::generate()).unwrap();
+        assert!(keyring.is_none());
     }
 
     #[test]
-    fn resolve_server_private_key_reports_missing_secret_file() {
-        let mut config = server_config_with(default_server_config(), |config| {
-            config.private_key_file = "/tmp/definitely-missing-transponder-key".to_string();
-        });
+    fn a_kem_key_that_cannot_be_used_does_not_turn_v2_off() {
+        let empty_file = file_with(" \n");
+        let empty_file = empty_file.path().to_str().unwrap();
 
-        let error = resolve_server_private_key(&mut config)
-            .expect_err("missing secret file should return an error");
-        assert!(
-            error
-                .to_string()
-                .contains("Failed to read server private key file")
-        );
-    }
+        for (key, file, expected) in [
+            ("no key", "", "Invalid marmot-push-v2 KEM key configuration"),
+            (
+                "",
+                empty_file,
+                "The file in server.push_v2_kem_keys_file is empty",
+            ),
+        ] {
+            let mut config = default_server_config();
+            config.push_v2_kem_keys = Zeroizing::new(key.to_string());
+            config.push_v2_kem_keys_file = file.to_string();
 
-    #[test]
-    fn parse_server_secret_key_accepts_nsec_format() {
-        let secret_key = Keys::generate().secret_key().to_bech32().unwrap();
-
-        let parsed_key = parse_server_secret_key(&secret_key).unwrap();
-
-        assert_eq!(parsed_key.to_bech32().unwrap(), secret_key);
-    }
-
-    #[test]
-    fn parse_server_secret_key_accepts_resolved_file_value() {
-        let secret_key = Keys::generate().secret_key().to_bech32().unwrap();
-        let mut file = NamedTempFile::new().unwrap();
-        writeln!(file, "  {secret_key}  ").unwrap();
-
-        let mut config = server_config_with(default_server_config(), |config| {
-            config.private_key_file = file.path().display().to_string();
-        });
-
-        let resolved_key = resolve_server_private_key(&mut config).unwrap();
-        let parsed_key = parse_server_secret_key(resolved_key.as_str()).unwrap();
-
-        assert_eq!(parsed_key.to_bech32().unwrap(), secret_key);
+            let error = load_push_v2_keyring(&mut config, &Keys::generate()).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
     }
 
     #[cfg(unix)]
-    fn write_key_file_with_mode(mode: u32) -> NamedTempFile {
+    #[test]
+    fn a_key_file_that_others_can_open_is_refused() {
+        use std::fs::{Permissions, set_permissions};
         use std::os::unix::fs::PermissionsExt;
-        let file = NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), "abc123\n").unwrap();
-        let mut perms = std::fs::metadata(file.path()).unwrap().permissions();
-        perms.set_mode(mode);
-        std::fs::set_permissions(file.path(), perms).unwrap();
-        file
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn verify_private_key_file_permissions_accepts_0600() {
-        let file = write_key_file_with_mode(0o600);
-        let handle = File::open(file.path()).unwrap();
-        assert!(verify_private_key_file_permissions(&handle, file.path()).is_ok());
-    }
+        let file = file_with(&Keys::generate().secret_key().to_secret_hex());
+        let mut config = default_server_config();
+        config.private_key_file = file.path().display().to_string();
+        let mut load_with = |mode| {
+            set_permissions(file.path(), Permissions::from_mode(mode)).unwrap();
+            load_server_keys(&mut config)
+        };
 
-    #[cfg(unix)]
-    #[test]
-    fn verify_private_key_file_permissions_rejects_group_readable() {
-        let file = write_key_file_with_mode(0o640);
-        let handle = File::open(file.path()).unwrap();
-        let error = verify_private_key_file_permissions(&handle, file.path())
-            .expect_err("group-readable key file must be rejected");
-        assert!(error.to_string().contains("group/other access"), "{error}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn verify_private_key_file_permissions_rejects_world_readable() {
-        let file = write_key_file_with_mode(0o644);
-        let handle = File::open(file.path()).unwrap();
-        let error = verify_private_key_file_permissions(&handle, file.path())
-            .expect_err("world-readable key file must be rejected");
-        assert!(error.to_string().contains("group/other access"), "{error}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resolve_server_private_key_rejects_permissive_key_file() {
-        // End-to-end: a permissive key file must fail the whole resolve path,
-        // not just the standalone permission check.
-        let file = write_key_file_with_mode(0o644);
-        let mut config = server_config_with(default_server_config(), |config| {
-            config.private_key_file = file.path().display().to_string();
-        });
-
-        let error = resolve_server_private_key(&mut config)
-            .expect_err("a group/world-readable key file must refuse to load");
-        assert!(error.to_string().contains("group/other access"), "{error}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resolve_server_private_key_reads_0600_key_file() {
-        let file = write_key_file_with_mode(0o600);
-        let mut config = server_config_with(default_server_config(), |config| {
-            config.private_key_file = file.path().display().to_string();
-        });
-
-        assert_eq!(
-            resolve_server_private_key(&mut config).unwrap().as_str(),
-            "abc123"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn load_push_v2_keyring_rejects_blank_configured_key_file() {
-        // A configured key file that is empty must fail startup, not silently
-        // disable v2; only an unset key source means "v2 off".
-        let file = write_key_file_with_mode(0o600);
-        std::fs::write(file.path(), " \n").unwrap();
-        let mut config = server_config_with(default_server_config(), |config| {
-            config.push_v2_kem_keys_file = file.path().display().to_string();
-        });
-
-        let error = load_push_v2_keyring(&mut config, &Keys::generate())
-            .expect_err("a blank configured KEM key file must refuse to load");
-        assert!(error.to_string().contains("is empty"), "{error}");
-
-        let mut unset = default_server_config();
-        assert!(
-            load_push_v2_keyring(&mut unset, &Keys::generate())
-                .unwrap()
-                .is_none()
-        );
+        for mode in [0o600, 0o400] {
+            assert!(load_with(mode).is_ok(), "{mode:o}");
+        }
+        for mode in [0o640, 0o620, 0o604, 0o602] {
+            let error = load_with(mode).unwrap_err().to_string();
+            assert!(error.contains("group/other access"), "{mode:o}: {error}");
+        }
     }
 }

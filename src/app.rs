@@ -12,18 +12,13 @@ use zeroize::Zeroizing;
 
 use crate::config::AppConfig;
 use crate::crypto::{Nip59Handler, TokenDecryptor};
-use crate::keys::{load_push_v2_keyring, parse_server_secret_key, resolve_server_private_key};
+use crate::keys::{load_push_v2_keyring, load_server_keys};
 use crate::metrics::Metrics;
 use crate::nostr::client::RelayClient;
 use crate::nostr::events::EventProcessor;
 use crate::push::PushDispatcher;
 use crate::server::HealthServer;
 use crate::shutdown::{ShutdownHandler, ShutdownTrigger};
-
-#[cfg(feature = "tor")]
-const TOR_FEATURE_ENABLED: bool = true;
-#[cfg(not(feature = "tor"))]
-const TOR_FEATURE_ENABLED: bool = false;
 
 /// Cadence of the background relay-status refresh.
 ///
@@ -39,25 +34,6 @@ const RELAY_STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const INBOX_RELAY_PUBLISH_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Upper bound on the kind 10050 publication retry delay.
 const INBOX_RELAY_PUBLISH_RETRY_MAX_DELAY: Duration = Duration::from_secs(30 * 60);
-
-fn validate_startup_config(
-    server_private_key: &str,
-    relays: &crate::config::RelayConfig,
-) -> Result<()> {
-    if server_private_key.is_empty() {
-        anyhow::bail!("Server private key is required");
-    }
-
-    if relays.clearnet.is_empty() && relays.onion.is_empty() {
-        anyhow::bail!("At least one relay must be configured");
-    }
-
-    if !TOR_FEATURE_ENABLED && !relays.onion.is_empty() {
-        anyhow::bail!("Onion relays require the 'tor' feature");
-    }
-
-    Ok(())
-}
 
 /// Number of permits to use for the event-processing semaphore.
 ///
@@ -432,15 +408,10 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         info!("Metrics disabled");
     }
 
-    let server_private_key = resolve_server_private_key(&mut config.server)?;
-
-    // Validate configuration
-    validate_startup_config(server_private_key.as_str(), &config.relays)?;
-
-    // Create server keys
-    let secret_key = parse_server_secret_key(server_private_key.as_str())?;
-    let keys = Keys::new(secret_key);
-    drop(server_private_key);
+    let keys = load_server_keys(&mut config.server)?;
+    if config.relays.clearnet.is_empty() && config.relays.onion.is_empty() {
+        anyhow::bail!("At least one relay must be configured");
+    }
 
     debug!(
         pubkey = %keys.public_key().to_hex(),
@@ -762,18 +733,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_needs_a_relay_of_either_kind() {
+        let mut config = startup_test_config(&"11".repeat(32), "127.0.0.1:9");
+        config.relays.clearnet.clear();
+
+        let error = run(config.clone()).await.unwrap_err();
+        assert_eq!(error.to_string(), "At least one relay must be configured");
+
+        // An onion relay is enough, but this one stops the next step.
+        config.relays.onion.push("not a URL".to_string());
+        let error = run(config).await.unwrap_err();
+        assert_eq!(error.to_string(), "Failed to create relay client");
+    }
+
+    #[tokio::test]
     async fn run_reaches_health_bind_with_valid_disabled_providers() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = startup_test_config(
-            &"11".repeat(32),
-            &occupied.local_addr().unwrap().to_string(),
-        );
+        let address = occupied.local_addr().unwrap().to_string();
+        let config = startup_test_config(&"11".repeat(32), &address);
 
         let error = run(config)
             .await
             .expect_err("occupied health bind address must fail startup");
 
         assert!(error.to_string().contains("Failed to start health server"));
+        // The log shows the error with its causes, and should not repeat itself.
+        let logged = format!("{error:#}");
+        assert_eq!(logged.matches(&address).count(), 1, "{logged}");
     }
 
     #[tokio::test]
@@ -1404,89 +1390,4 @@ mod tests {
             "a task admitted right before the event loop exits must still be drained"
         );
     }
-
-    #[test]
-    fn validate_startup_config_accepts_clearnet_relays() {
-        let relays = crate::config::RelayConfig {
-            clearnet: vec!["wss://relay.example.com".to_string()],
-            allow_unencrypted_clearnet_relays: false,
-            onion: Vec::new(),
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 30,
-        };
-
-        assert!(validate_startup_config("abc123", &relays).is_ok());
-    }
-
-    #[test]
-    fn validate_startup_config_rejects_missing_private_key() {
-        let relays = crate::config::RelayConfig {
-            clearnet: vec!["wss://relay.example.com".to_string()],
-            allow_unencrypted_clearnet_relays: false,
-            onion: Vec::new(),
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 30,
-        };
-
-        let error = validate_startup_config("", &relays)
-            .expect_err("missing private key should be rejected");
-        assert_eq!(error.to_string(), "Server private key is required");
-    }
-
-    #[test]
-    fn validate_startup_config_rejects_missing_relays() {
-        let relays = crate::config::RelayConfig {
-            clearnet: Vec::new(),
-            allow_unencrypted_clearnet_relays: false,
-            onion: Vec::new(),
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 30,
-        };
-
-        let error = validate_startup_config("abc123", &relays)
-            .expect_err("missing relays should be rejected");
-        assert_eq!(error.to_string(), "At least one relay must be configured");
-    }
-
-    #[test]
-    #[cfg(not(feature = "tor"))]
-    fn validate_startup_config_rejects_onion_relays_without_tor_feature() {
-        let relays = crate::config::RelayConfig {
-            clearnet: vec!["wss://relay.example.com".to_string()],
-            allow_unencrypted_clearnet_relays: false,
-            onion: vec!["wss://example.onion".to_string()],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 30,
-        };
-
-        let error = validate_startup_config("abc123", &relays)
-            .expect_err("onion relays should require the tor feature");
-        assert_eq!(error.to_string(), "Onion relays require the 'tor' feature");
-    }
-
-    #[test]
-    #[cfg(feature = "tor")]
-    fn validate_startup_config_accepts_onion_only_relays() {
-        let relays = crate::config::RelayConfig {
-            clearnet: Vec::new(),
-            allow_unencrypted_clearnet_relays: false,
-            onion: vec!["wss://example.onion".to_string()],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 30,
-        };
-
-        assert!(validate_startup_config("abc123", &relays).is_ok());
-    }
-
-    // ---- #150 / #142: init_logging accepts both enum variants ----
 }

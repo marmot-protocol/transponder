@@ -116,7 +116,7 @@ impl HealthServer {
     /// independent of `health.enabled`, so disabling the health endpoints
     /// cannot silently strand a running collector without a scrape endpoint.
     /// Only when both are disabled is nothing bound.
-    pub async fn bind(&self) -> Result<Option<TcpListener>> {
+    pub async fn bind(&self) -> std::io::Result<Option<TcpListener>> {
         let serve_health = self.config.enabled;
         let serve_metrics = self.metrics.is_enabled();
 

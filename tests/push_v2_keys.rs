@@ -77,6 +77,31 @@ fn generate_push_v2_key_writes_restricted_seed_and_prints_only_public_values() {
 }
 
 #[test]
+fn generate_push_v2_key_prints_the_seed_only_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("push-v2.keys");
+    let printed = |args: &[&str]| {
+        let output = transponder()
+            .arg("generate-push-v2-key")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        [output.stdout, output.stderr].map(|text| String::from_utf8(text).unwrap())
+    };
+
+    // The public key and its ID have other lengths.
+    let has_a_seed = |text: &String| text.split_whitespace().any(|word| word.len() == 64);
+    let by_default = printed(&[]);
+    assert!(!by_default.iter().any(has_a_seed), "{by_default:?}");
+
+    let [stdout, stderr] = printed(&["--show-private-key", "--output", key_path.to_str().unwrap()]);
+    let seed = fs::read_to_string(&key_path).unwrap();
+    assert_eq!(line_value(&stdout, "Private key (hex seed):"), seed.trim());
+    assert!(!stderr.contains(seed.trim()), "{stderr}");
+}
+
+#[test]
 fn generate_push_v2_key_refuses_to_overwrite_existing_file() {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("push-v2.keys");
@@ -150,15 +175,24 @@ fn push_v2_public_key_reports_rotation() {
     #[cfg(unix)]
     fs::set_permissions(&keyring, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let info = public_info(&write_config(dir.path(), &keyring));
-    assert_eq!(
-        info["server_key_id_hex"],
-        line_value(&new, "server_key_id:")
-    );
+    let config = write_config(dir.path(), &keyring);
+    let info = public_info(&config);
+    let new_id = line_value(&new, "server_key_id:");
+    let old_id = line_value(&old, "server_key_id:");
+    assert_eq!(info["server_key_id_hex"], new_id);
     assert_eq!(
         info["retained_server_key_ids_hex"],
-        serde_json::json!([line_value(&old, "server_key_id:")])
+        serde_json::json!([old_id])
     );
+
+    let output = transponder()
+        .args(["push-v2-public-key", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(line_value(&stdout, "server_key_id (active):"), new_id);
+    assert_eq!(line_value(&stdout, "server_key_id (retained):"), old_id);
 }
 
 #[cfg(unix)]
