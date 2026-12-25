@@ -3,11 +3,12 @@
 //! Uses service account credentials for OAuth2 authentication.
 
 use std::sync::Once;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use tracing::{debug, trace, warn};
 use zeroize::Zeroizing;
 
@@ -119,6 +120,8 @@ struct FcmMessage<'a> {
 #[derive(Debug, Serialize)]
 struct AndroidConfig {
     priority: String,
+    /// How long FCM may try to reach the device, such as `86400s`.
+    ttl: String,
 }
 
 /// FCM error response.
@@ -282,12 +285,7 @@ impl AuthTokenGenerator for FcmTokenGenerator {
             TokenAcquisitionError::permanent(Error::Fcm("No encoding key available".to_string()))
         })?;
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| {
-                TokenAcquisitionError::permanent(Error::Fcm(format!("System time error: {e}")))
-            })?
-            .as_secs();
+        let now = crate::push::unix_seconds(SystemTime::now());
 
         // Backdate `iat` by the clock-skew leeway so a fast host clock does not
         // produce an assertion Google sees as issued in the future; `exp` stays
@@ -490,7 +488,7 @@ impl FcmClient {
     }
 
     /// Build the FCM request body template.
-    fn build_message(device_token: &str) -> FcmRequest<'_> {
+    fn build_message(device_token: &str, time_to_live: Duration) -> FcmRequest<'_> {
         let mut data = std::collections::HashMap::new();
         data.insert("content_available".to_string(), "true".to_string());
         FcmRequest {
@@ -498,6 +496,7 @@ impl FcmClient {
                 token: device_token,
                 android: Some(AndroidConfig {
                     priority: "high".to_string(),
+                    ttl: format!("{}s", time_to_live.as_secs()),
                 }),
                 data: Some(data),
             },
@@ -640,7 +639,7 @@ impl Provider for FcmClient {
     }
 
     /// Send a silent push notification.
-    async fn send(&self, device_token: &str) -> SendAttemptResult {
+    async fn send(&self, device_token: &str, expires_at: Instant) -> SendAttemptResult {
         let url = match self.project_id() {
             Ok(project_id) => self.fcm_messages_send_url(project_id),
             Err(error) => return SendAttemptResult::Permanent(error),
@@ -649,7 +648,8 @@ impl Provider for FcmClient {
             Ok(token) => token,
             Err(error) => return error.into_send_attempt(),
         };
-        let message = Self::build_message(device_token);
+        let time_to_live = expires_at.saturating_duration_since(Instant::now());
+        let message = Self::build_message(device_token, time_to_live);
         let request = self.build_request(&url, &access_token, &message);
         match request.send().await {
             Ok(response) => self.handle_response(response, &access_token).await,
@@ -759,6 +759,7 @@ impl FcmClient {
 mod tests {
     use super::*;
     use crate::test_support::LogCapture;
+    use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
     use wiremock::matchers::{body_partial_json, header, method, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -873,24 +874,19 @@ mod tests {
     }
 
     #[test]
-    fn test_fcm_request_serialization() {
-        let mut data = std::collections::HashMap::new();
-        data.insert("content_available".to_string(), "true".to_string());
+    fn a_message_only_wakes_the_app_and_expires() {
+        let message = FcmClient::build_message("test-token", Duration::from_millis(86_399_999));
 
-        let request = FcmRequest {
-            message: FcmMessage {
-                token: "test-token",
-                android: Some(AndroidConfig {
-                    priority: "high".to_string(),
-                }),
-                data: Some(data),
-            },
-        };
-
-        let json = serde_json::to_string(&request).unwrap();
-        assert!(json.contains("test-token"));
-        assert!(json.contains("high"));
-        assert!(json.contains("content_available"));
+        assert_eq!(
+            serde_json::to_value(&message).unwrap(),
+            serde_json::json!({
+                "message": {
+                    "token": "test-token",
+                    "android": { "priority": "high", "ttl": "86399s" },
+                    "data": { "content_available": "true" }
+                }
+            })
+        );
     }
 
     #[tokio::test]
@@ -934,18 +930,7 @@ mod tests {
             mock_server.uri()
         );
 
-        let mut data = std::collections::HashMap::new();
-        data.insert("content_available".to_string(), "true".to_string());
-
-        let request = FcmRequest {
-            message: FcmMessage {
-                token: "device-token-123",
-                android: Some(AndroidConfig {
-                    priority: "high".to_string(),
-                }),
-                data: Some(data),
-            },
-        };
+        let request = FcmClient::build_message("device-token-123", Duration::from_secs(60));
 
         let response = http_client
             .post(&url)
@@ -1701,23 +1686,6 @@ mod tests {
         assert!(!json.contains("priority"));
     }
 
-    #[test]
-    fn test_fcm_message_with_empty_data() {
-        let request = FcmRequest {
-            message: FcmMessage {
-                token: "test-token",
-                android: Some(AndroidConfig {
-                    priority: "high".to_string(),
-                }),
-                data: Some(std::collections::HashMap::new()),
-            },
-        };
-
-        let json = serde_json::to_string(&request).unwrap();
-        assert!(json.contains("test-token"));
-        assert!(json.contains("high"));
-    }
-
     #[tokio::test]
     async fn test_new_client_invalid_json() {
         use std::io::Write;
@@ -1829,7 +1797,7 @@ mod tests {
             .seed_token("test-token", SystemTime::now() + Duration::from_secs(3600))
             .await;
 
-        let error = permanent_error(client.send("test-device-token").await);
+        let error = permanent_error(client.send("test-device-token", Instant::now()).await);
         assert!(error.contains("No project ID"), "{error}");
     }
 
@@ -1843,7 +1811,7 @@ mod tests {
 
         let client = FcmClient::mock(config, false);
 
-        let error = permanent_error(client.send("test-device-token").await);
+        let error = permanent_error(client.send("test-device-token", Instant::now()).await);
         assert!(error.contains("Invalid FCM project ID"), "{error}");
     }
 
@@ -1858,7 +1826,7 @@ mod tests {
         let mut client = FcmClient::mock(config, true);
         client.set_service_account_project_id("x/../../admin/v1");
 
-        let error = permanent_error(client.send("test-device-token").await);
+        let error = permanent_error(client.send("test-device-token", Instant::now()).await);
         assert!(error.contains("Invalid FCM project ID"), "{error}");
     }
 
@@ -1873,7 +1841,7 @@ mod tests {
         // Client without service account - will fail to get access token
         let client = FcmClient::mock(config, false);
 
-        let error = permanent_error(client.send("test-device-token").await);
+        let error = permanent_error(client.send("test-device-token", Instant::now()).await);
         assert!(error.contains("No service account"), "{error}");
     }
 
@@ -2225,7 +2193,7 @@ LTP/MQIxLydQxT4+jx2NBu0=
         client.set_test_oauth_token_url(mock_server.uri());
 
         // The push that needs the token fails for the same reason.
-        let result = client.send("device-token").await;
+        let result = client.send("device-token", Instant::now()).await;
         let SendAttemptResult::Retriable(failure) = result else {
             panic!("expected a temporary failure, got {result:?}");
         };
@@ -2288,7 +2256,7 @@ LTP/MQIxLydQxT4+jx2NBu0=
     }
 
     #[tokio::test]
-    async fn test_mint_posts_to_service_account_token_uri() {
+    async fn the_server_signs_in_as_the_service_account() {
         // The OAuth request must target the service-account token_uri so the
         // signed assertion `aud` and the endpoint agree (issue #153). The mock
         // only answers on /custom/token; a POST to the constant would 404.
@@ -2303,12 +2271,32 @@ LTP/MQIxLydQxT4+jx2NBu0=
             .mount(&mock_server)
             .await;
 
-        let generator = generator_with_token_uri(&format!("{}/custom/token", mock_server.uri()));
+        let token_uri = format!("{}/custom/token", mock_server.uri());
+        let generator = generator_with_token_uri(&token_uri);
         let minted = generator
             .mint()
             .await
             .expect("mint should target token_uri");
         assert_eq!(minted.token.as_str(), "minted-token");
+
+        // The claims are the second of the three parts of the assertion.
+        let requests = mock_server.received_requests().await.unwrap();
+        let claims = requests[0].body.split(|byte| *byte == b'.').nth(1).unwrap();
+        let claims = BASE64_URL_SAFE_NO_PAD.decode(claims).unwrap();
+        let claims: serde_json::Value = serde_json::from_slice(&claims).unwrap();
+        let iat = claims["iat"].as_u64().unwrap();
+        assert_eq!(
+            claims,
+            serde_json::json!({
+                "iss": "test@test.iam.gserviceaccount.com",
+                "scope": "https://www.googleapis.com/auth/firebase.messaging",
+                "aud": token_uri,
+                "iat": iat,
+                "exp": iat + 3600,
+            })
+        );
+        let age = crate::push::unix_seconds(SystemTime::now()) - iat;
+        assert!((30..90).contains(&age), "{age}");
     }
 
     #[tokio::test]
@@ -2523,7 +2511,7 @@ LTP/MQIxLydQxT4+jx2NBu0=
         client.set_test_oauth_token_url(mock_server.uri());
 
         // The push that needs the token fails for the same reason.
-        let error = permanent_error(client.send("device-token").await);
+        let error = permanent_error(client.send("device-token", Instant::now()).await);
         assert_eq!(
             error,
             "FCM error: OAuth token request failed: 400 Bad Request"

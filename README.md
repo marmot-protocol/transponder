@@ -666,6 +666,27 @@ This wait at least doubles with every further try. If the provider asks for a lo
 
 A push is not sent again if the provider rejects it for good. The same goes for a request that got no answer: the provider may have taken the push, and the device could show it twice.
 
+### Devices That Are Offline
+
+APNs and FCM keep a push for a device that they cannot reach. With every push, Transponder tells them to give up 24 hours after it accepted the push. Otherwise APNs would keep it for up to 30 days, and FCM for four weeks. This is the same for all payload modes. Apple does not guarantee the exact time, so a push can still arrive a little later.
+
+So a push can wait in two places, and a trigger in none:
+
+| Where | What it waits for | How long |
+|---|---|---|
+| Nostr relay | Transponder | Not at all: Transponder ignores stored triggers, however long the relay keeps them |
+| Transponder | Its turn, or the next try after a [failure](#failed-pushes) | Until it is 5 minutes old |
+| APNs or FCM | The device | Until it is 24 hours old |
+
+Only the push expires, not the message, and a single push is enough for the app to fetch everything it missed. So a longer time offline only matters if no push came in the last 24 hours of it. Then the older messages show up with the next push, or when someone opens the app.
+
+What a device gets when it is back depends on the provider:
+
+- **APNs** keeps only one push for each app, usually the latest.
+- **FCM** keeps up to 100 pushes. If there are more, it deletes them all and tells the app (`onDeletedMessages`), which should then look for new messages.
+
+Transponder does not ask FCM to merge pushes (`collapse_key`), although one would be enough to wake the app. FCM limits such pushes to 20 in a row and then one every three minutes, so notifications from a busy group would come late.
+
 ## Security Considerations
 
 ### Credential Management
@@ -720,7 +741,7 @@ To ignore repeated triggers and to limit rates, the server remembers a little ab
 - The key of the hashes is random, never leaves the process, and is a different one for each limiter and after every restart. Without it, a hash cannot be matched to a token.
 - The use counts say how many uses fell into each 10 seconds of the last minute of use and each 10 minutes of its last hour. The limits need this much: with coarser counts, a device that reached a limit would stay blocked for longer.
 - A cleanup runs every minute. It removes everything that is due, whatever the other traffic is.
-- A push that waits to be sent is held with its device token, but without anything about the trigger it came from. It waits [five minutes at most](#failed-pushes), and a last try can take another minute.
+- A push that waits to be sent is held with its device token, but without anything about the trigger it came from. It waits [five minutes at most](#failed-pushes), and a last try takes a little longer.
 
 ### Logging Security
 

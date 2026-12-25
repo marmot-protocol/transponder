@@ -23,6 +23,7 @@
 
 ### Changed
 
+- APNs and FCM no longer keep a push for weeks when a device is offline. Transponder tells them to give up 24 hours after it accepted the push. Before, that took up to 30 days for APNs and four weeks for FCM. The messages themselves are not affected. The README says [what an offline device gets](README.md#devices-that-are-offline) when it is back ([#433](https://github.com/marmot-protocol/transponder/pull/433)).
 - `/ready` now counts every failed try to send a push, and not only the pushes that were given up. With the longer retries, an outage would otherwise show only after minutes. The log now says at most once a minute for each provider that pushes fail, and why; before, one failed push could cause four warnings ([#432](https://github.com/marmot-protocol/transponder/pull/432)).
 - `transponder_push_failed_total` has a new reason, `expired`, for a push that got too old before its turn came. A push that is given up after a `408` counts as `retries_exhausted` instead of `throttled`. `transponder_push_request_duration_seconds` starts when a push is accepted, so it now includes the wait for its turn ([#432](https://github.com/marmot-protocol/transponder/pull/432)).
 - Events that the server cannot use are logged at debug level instead of as warnings. A full push queue is logged once until it has been empty, and a device token of another app once after each start. Before, senders decided how much was logged: a flood could write tens of thousands of lines a second ([#427](https://github.com/marmot-protocol/transponder/pull/427)).

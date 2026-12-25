@@ -3,12 +3,13 @@
 //! Uses token-based (JWT) authentication with a .p8 key file.
 
 use std::sync::Once;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::Client;
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use tracing::{debug, trace, warn};
 use zeroize::Zeroizing;
 
@@ -167,12 +168,7 @@ impl AuthTokenGenerator for ApnsTokenGenerator {
             TokenAcquisitionError::permanent(Error::Apns("No encoding key configured".to_string()))
         })?;
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| {
-                TokenAcquisitionError::permanent(Error::Apns(format!("System time error: {e}")))
-            })?
-            .as_secs();
+        let now = crate::push::unix_seconds(SystemTime::now());
 
         // Backdate `iat` by the clock-skew leeway so a fast host clock does not
         // yield an `iat` in APNs's future (403 InvalidProviderToken); `exp`
@@ -297,6 +293,7 @@ impl ApnsClient {
         url: &str,
         auth_token: &str,
         request_parts: &ApnsRequestParts,
+        expires_at: SystemTime,
     ) -> reqwest::RequestBuilder {
         let authorization = Zeroizing::new(format!("bearer {auth_token}"));
         let mut request = self
@@ -305,6 +302,7 @@ impl ApnsClient {
             .header("apns-push-type", request_parts.push_type)
             .header("apns-priority", request_parts.priority)
             .header("apns-topic", &self.config.bundle_id)
+            .header("apns-expiration", crate::push::unix_seconds(expires_at))
             .header("authorization", authorization.as_str());
         if let Some(collapse_id) = &request_parts.collapse_id {
             request = request.header("apns-collapse-id", collapse_id);
@@ -441,7 +439,7 @@ impl Provider for ApnsClient {
     }
 
     /// Send the configured content-free push notification.
-    async fn send(&self, device_token: &str) -> SendAttemptResult {
+    async fn send(&self, device_token: &str, expires_at: Instant) -> SendAttemptResult {
         // The immutable request template is built once with the client. The
         // device-token URL is a zeroizing buffer (issue #126); reqwest still
         // materializes the serialized body/headers into non-zeroized buffers it
@@ -460,7 +458,8 @@ impl Provider for ApnsClient {
             Ok(token) => token,
             Err(error) => return error.into_send_attempt(),
         };
-        let request = self.build_request(&url, &token, &self.request_parts);
+        let expires_at = SystemTime::now() + expires_at.saturating_duration_since(Instant::now());
+        let request = self.build_request(&url, &token, &self.request_parts, expires_at);
         match request.send().await {
             Ok(response) => self.handle_response(response, &token).await,
             Err(error) => SendAttemptResult::without_answer(error),
@@ -530,6 +529,8 @@ impl ApnsClient {
 
 #[cfg(test)]
 mod tests {
+    use std::time::UNIX_EPOCH;
+
     use super::*;
     use crate::test_metrics::counter_value;
     use crate::test_support::LogCapture;
@@ -551,6 +552,17 @@ mod tests {
             alert_body: String::new(),
             collapse_id: String::new(),
         }
+    }
+
+    /// The request for a push that is valid until second 1,800,000,000.
+    fn built_request(config: ApnsConfig) -> reqwest::Request {
+        let client = ApnsClient::mock(config, false);
+        let url = "https://api.push.apple.com/3/device/aabbccdd11223344";
+        let expires_at = UNIX_EPOCH + Duration::from_millis(1_800_000_000_999);
+        client
+            .build_request(url, "test-token", &client.request_parts, expires_at)
+            .build()
+            .unwrap()
     }
 
     fn header_value<'a>(request: &'a reqwest::Request, name: &str) -> &'a str {
@@ -588,21 +600,12 @@ mod tests {
         let mut config = test_config();
         config.payload_mode = ApnsPayloadMode::Silent;
         config.bundle_id = "com.example.app".to_string();
-        let client = ApnsClient::mock(config, false);
-        let request_parts = ApnsRequestParts::for_config(&client.config).unwrap();
-
-        let request = client
-            .build_request(
-                "https://api.push.apple.com/3/device/aabbccdd11223344",
-                "test-token",
-                &request_parts,
-            )
-            .build()
-            .unwrap();
+        let request = built_request(config);
 
         assert_eq!(header_value(&request, "apns-push-type"), "background");
         assert_eq!(header_value(&request, "apns-priority"), "5");
         assert_eq!(header_value(&request, "apns-topic"), "com.example.app");
+        assert_eq!(header_value(&request, "apns-expiration"), "1800000000");
         assert!(request.headers().get("apns-collapse-id").is_none());
         assert_eq!(
             request_json(&request),
@@ -620,21 +623,12 @@ mod tests {
         config.payload_mode = ApnsPayloadMode::GenericAlert;
         config.alert_title = "New activity".to_string();
         config.alert_body = "You have a new notification".to_string();
-        let client = ApnsClient::mock(config, false);
-        let request_parts = ApnsRequestParts::for_config(&client.config).unwrap();
-
-        let request = client
-            .build_request(
-                "https://api.push.apple.com/3/device/aabbccdd11223344",
-                "test-token",
-                &request_parts,
-            )
-            .build()
-            .unwrap();
+        let request = built_request(config);
 
         assert_eq!(header_value(&request, "apns-push-type"), "alert");
         assert_eq!(header_value(&request, "apns-priority"), "10");
         assert_eq!(header_value(&request, "apns-topic"), "com.example.app");
+        assert_eq!(header_value(&request, "apns-expiration"), "1800000000");
         assert_eq!(
             request_json(&request),
             serde_json::json!({
@@ -655,21 +649,12 @@ mod tests {
         config.payload_mode = ApnsPayloadMode::MutableAlert;
         config.alert_title = "New activity".to_string();
         config.alert_body = "You have a new notification".to_string();
-        let client = ApnsClient::mock(config, false);
-        let request_parts = ApnsRequestParts::for_config(&client.config).unwrap();
-
-        let request = client
-            .build_request(
-                "https://api.push.apple.com/3/device/aabbccdd11223344",
-                "test-token",
-                &request_parts,
-            )
-            .build()
-            .unwrap();
+        let request = built_request(config);
 
         assert_eq!(header_value(&request, "apns-push-type"), "alert");
         assert_eq!(header_value(&request, "apns-priority"), "10");
         assert_eq!(header_value(&request, "apns-topic"), "com.example.app");
+        assert_eq!(header_value(&request, "apns-expiration"), "1800000000");
         assert_eq!(
             request_json(&request),
             serde_json::json!({
@@ -690,16 +675,7 @@ mod tests {
         let mut config = test_config();
         config.payload_mode = ApnsPayloadMode::GenericAlert;
         config.alert_title = "New activity".to_string();
-        let client = ApnsClient::mock(config, false);
-        let request_parts = ApnsRequestParts::for_config(&client.config).unwrap();
-        let request = client
-            .build_request(
-                "https://api.push.apple.com/3/device/aabbccdd11223344",
-                "test-token",
-                &request_parts,
-            )
-            .build()
-            .unwrap();
+        let request = built_request(config);
 
         assert_eq!(
             request_json(&request),
@@ -717,16 +693,7 @@ mod tests {
         let mut config = test_config();
         config.payload_mode = ApnsPayloadMode::GenericAlert;
         config.alert_body = "You have a new notification".to_string();
-        let client = ApnsClient::mock(config, false);
-        let request_parts = ApnsRequestParts::for_config(&client.config).unwrap();
-        let request = client
-            .build_request(
-                "https://api.push.apple.com/3/device/aabbccdd11223344",
-                "test-token",
-                &request_parts,
-            )
-            .build()
-            .unwrap();
+        let request = built_request(config);
 
         assert_eq!(
             request_json(&request),
@@ -744,16 +711,7 @@ mod tests {
         let mut config = test_config();
         config.payload_mode = ApnsPayloadMode::Silent;
         config.collapse_id = "sync".to_string();
-        let client = ApnsClient::mock(config, false);
-        let request_parts = ApnsRequestParts::for_config(&client.config).unwrap();
-        let request = client
-            .build_request(
-                "https://api.push.apple.com/3/device/aabbccdd11223344",
-                "test-token",
-                &request_parts,
-            )
-            .build()
-            .unwrap();
+        let request = built_request(config);
 
         assert_eq!(header_value(&request, "apns-collapse-id"), "sync");
     }
