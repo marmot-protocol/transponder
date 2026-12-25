@@ -1605,7 +1605,7 @@ mod tests {
 
         let keys = Keys::generate();
         let config = test_relay_config(vec![relay_url.to_string()]);
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         let client = RelayClient::with_metrics(keys, config, metrics.clone())
             .await
@@ -2072,7 +2072,7 @@ mod tests {
         let server_pubkey = server_keys.public_key();
         let config = test_relay_config(vec![relay_url.to_string()]);
 
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let (receiver, mut events) =
             RelayClient::with_optional_shutdown_trigger(server_keys, config, metrics.clone(), None)
                 .await
@@ -2942,7 +2942,7 @@ mod tests {
 
         let keys = Keys::generate();
         let config = test_relay_config(vec![relay_url.to_string()]);
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         let client = RelayClient::with_metrics(keys, config, metrics.clone())
             .await

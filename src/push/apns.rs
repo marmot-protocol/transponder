@@ -1047,7 +1047,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let mut client = ApnsClient::mock(test_config(), false);
         client.metrics = metrics.clone();
 
@@ -1099,7 +1099,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let mut client = ApnsClient::mock(test_config(), true);
         client.metrics = metrics.clone();
         client.test_base_url = Some(mock_server.uri());
@@ -2020,7 +2020,7 @@ OF/2NxApJCzGCEDdfSp6VQO30hyhRANCAAQRWz+jn65BtOMvdyHKcvjBeBSDZH2r
             collapse_id: String::new(),
         };
 
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let client = ApnsClient::with_metrics(config, metrics.clone())
             .await
             .unwrap();

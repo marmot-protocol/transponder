@@ -679,7 +679,7 @@ mod tests {
             connection_timeout_secs: 1,
         };
         let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         metrics.init_server_info("0.0.0");
         let push_dispatcher = Arc::new(PushDispatcher::with_metrics(
             Some(mock_apns()),
@@ -982,7 +982,7 @@ mod tests {
         };
         let relay_client = Arc::new(RelayClient::new(keys, relay_config).await.unwrap());
         let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         metrics.init_server_info("0.0.0");
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1049,7 +1049,7 @@ mod tests {
             },
             relay_client,
             push_dispatcher,
-            Metrics::new().unwrap(),
+            Metrics::new(),
         );
 
         let listener = server.bind().await.unwrap();

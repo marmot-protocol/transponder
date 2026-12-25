@@ -241,7 +241,7 @@ mod tests {
         // The kernel accepts connections to it, but nothing answers them.
         let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = provider.local_addr().unwrap();
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let expiry = SystemTime::now() + Duration::from_secs(3600);
         let config = serde_json::from_str("{}").unwrap();
         let mut apns = ApnsClient::with_metrics(config, metrics.clone())

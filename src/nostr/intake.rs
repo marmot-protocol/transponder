@@ -226,7 +226,7 @@ mod tests {
             Arc::new(DefaultWebsocketTransport),
             server.public_key(),
             LiveGiftWrapSubscriptions::default(),
-            Metrics::new().unwrap(),
+            Metrics::new(),
         )
     }
 

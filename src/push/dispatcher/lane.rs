@@ -341,7 +341,7 @@ mod tests {
     impl TestLane {
         fn open() -> Self {
             let (sender, requests) = mpsc::unbounded_channel();
-            let metrics = Metrics::new().unwrap();
+            let metrics = Metrics::new();
             let (tasks, shutdown) = (TaskTracker::new(), CancellationToken::new());
             Self {
                 lane: Lane::open(FakeProvider(sender), &tasks, &shutdown, &metrics),

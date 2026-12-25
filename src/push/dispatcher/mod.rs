@@ -373,7 +373,7 @@ mod tests {
             ResponseTemplate::new(status).set_body_json(serde_json::json!({ "error": error }))
         };
         Mock::given(any()).respond_with(answer).mount(&server).await;
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let dispatcher = dispatcher_sending_to(&server, &server, metrics.clone()).await;
         let log = LogCapture::start(tracing::Level::TRACE);
 
@@ -436,7 +436,7 @@ mod tests {
     async fn a_provider_that_does_not_answer_holds_up_only_its_own_pushes() {
         let apns_server = provider_server(Duration::ZERO).await;
         let fcm_server = provider_server(Duration::from_secs(60)).await;
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let dispatcher = dispatcher_sending_to(&apns_server, &fcm_server, metrics.clone()).await;
         let fcm_is_stuck = || {
             dispatcher.publish_gauges();

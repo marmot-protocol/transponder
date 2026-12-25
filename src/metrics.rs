@@ -11,6 +11,7 @@
 //! - No relay URLs (could reveal server topology)
 //! - Only aggregate counts and operational statistics
 
+use prometheus::core::Collector;
 use prometheus::{
     Gauge, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
     IntGaugeVec, Opts, Registry,
@@ -242,427 +243,331 @@ fn set_usize_gauge(gauge: &IntGauge, value: usize) {
     gauge.set(value as i64);
 }
 
+/// The metrics that `/metrics` will show.
+struct Definitions(Registry);
+
+impl Definitions {
+    /// Register a metric.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the definition is invalid or its name is taken. All definitions
+    /// are constants, so that is a mistake in this file, which any test shows.
+    fn add<M: Collector + Clone + 'static>(&self, metric: prometheus::Result<M>) -> M {
+        let metric = metric.expect("the definition is valid");
+        let registered = self.0.register(Box::new(metric.clone()));
+        registered.expect("the name is not taken");
+        metric
+    }
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Metrics {
     /// Create a new metrics instance with all metrics registered.
-    pub fn new() -> Result<Self, prometheus::Error> {
-        let registry = Registry::new();
-
-        // === Event Processing Metrics ===
-        let events_received_total = IntCounter::with_opts(Opts::new(
-            "transponder_events_received_total",
-            "Total number of events received from relays",
-        ))?;
-        registry.register(Box::new(events_received_total.clone()))?;
-
-        let events_processed_total = IntCounter::with_opts(Opts::new(
-            "transponder_events_processed_total",
-            "Total number of events successfully processed",
-        ))?;
-        registry.register(Box::new(events_processed_total.clone()))?;
-
-        let events_deduplicated_total = IntCounter::with_opts(Opts::new(
-            "transponder_events_deduplicated_total",
-            "Total number of events skipped due to deduplication",
-        ))?;
-        registry.register(Box::new(events_deduplicated_total.clone()))?;
-
-        let events_failed_total = IntCounter::with_opts(Opts::new(
-            "transponder_events_failed_total",
-            "Total number of events that failed processing",
-        ))?;
-        registry.register(Box::new(events_failed_total.clone()))?;
-
-        let event_processing_panicked_total = IntCounter::with_opts(Opts::new(
-            "transponder_event_processing_panicked_total",
-            "Total number of per-event processing tasks that panicked",
-        ))?;
-        registry.register(Box::new(event_processing_panicked_total.clone()))?;
-
-        let events_rate_limited_total = IntCounter::with_opts(Opts::new(
-            "transponder_events_rate_limited_total",
-            "Total number of events whose every carried token was shed purely by the per-token rate limiters, admitting zero notifications",
-        ))?;
-        registry.register(Box::new(events_rate_limited_total.clone()))?;
-
-        let events_in_flight = IntGauge::with_opts(Opts::new(
-            "transponder_events_in_flight",
-            "Current number of events actively being processed",
-        ))?;
-        registry.register(Box::new(events_in_flight.clone()))?;
-
-        let event_processing_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "transponder_event_processing_duration_seconds",
-                "End-to-end duration of event processing by outcome",
-            )
-            .buckets(EVENT_DURATION_BUCKETS.to_vec()),
-            &["outcome"],
-        )?;
-        registry.register(Box::new(event_processing_duration_seconds.clone()))?;
-
-        let gift_wrap_unwrap_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "transponder_gift_wrap_unwrap_duration_seconds",
-                "Duration of gift-wrap unwrap operations by outcome",
-            )
-            .buckets(EVENT_DURATION_BUCKETS.to_vec()),
-            &["outcome"],
-        )?;
-        registry.register(Box::new(gift_wrap_unwrap_duration_seconds.clone()))?;
-
-        let notification_parse_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "transponder_notification_parse_duration_seconds",
-                "Duration of notification parsing operations by outcome",
-            )
-            .buckets(PARSE_DURATION_BUCKETS.to_vec()),
-            &["outcome"],
-        )?;
-        registry.register(Box::new(notification_parse_duration_seconds.clone()))?;
-
-        let tokens_per_event = Histogram::with_opts(
-            HistogramOpts::new(
-                "transponder_tokens_per_event",
-                "Number of encrypted tokens carried by each parsed event",
-            )
-            .buckets(PER_EVENT_COUNT_BUCKETS.to_vec()),
-        )?;
-        registry.register(Box::new(tokens_per_event.clone()))?;
-
-        let notification_content_size_bytes = Histogram::with_opts(
-            HistogramOpts::new(
-                "transponder_notification_content_size_bytes",
-                "Size in bytes of the raw base64 token content received in kind 446 notification requests",
-            )
-            .buckets(NOTIFICATION_CONTENT_SIZE_BUCKETS.to_vec()),
-        )?;
-        registry.register(Box::new(notification_content_size_bytes.clone()))?;
-
-        let dedup_cache_size = IntGauge::with_opts(Opts::new(
-            "transponder_dedup_cache_size",
-            "Current number of entries in the deduplication cache",
-        ))?;
-        registry.register(Box::new(dedup_cache_size.clone()))?;
-
-        let dedup_cache_evictions_total = IntCounter::with_opts(Opts::new(
-            "transponder_dedup_cache_evictions_total",
-            "Total number of entries evicted from deduplication cache",
-        ))?;
-        registry.register(Box::new(dedup_cache_evictions_total.clone()))?;
-
-        let triggers_parsed_total = IntCounterVec::new(
-            Opts::new(
-                "transponder_triggers_parsed_total",
-                "Total structurally valid notification triggers parsed, by Marmot Push version",
-            ),
-            &["version"],
-        )?;
-        registry.register(Box::new(triggers_parsed_total.clone()))?;
-
-        // === Token Rate Limiting Metrics ===
-        let tokens_rate_limited_total = IntCounterVec::new(
-            Opts::new(
-                "transponder_tokens_rate_limited_total",
-                "Total number of tokens skipped due to rate limiting",
-            ),
-            &["type", "reason"],
-        )?;
-        registry.register(Box::new(tokens_rate_limited_total.clone()))?;
-
-        let rate_limit_cache_size = IntGaugeVec::new(
-            Opts::new(
-                "transponder_rate_limit_cache_size",
-                "Current number of entries in rate limit caches",
-            ),
-            &["type"],
-        )?;
-        registry.register(Box::new(rate_limit_cache_size.clone()))?;
-
-        let rate_limit_evictions_total = IntCounterVec::new(
-            Opts::new(
-                "transponder_rate_limit_evictions_total",
-                "Total number of stale rate limit entries removed during cleanup",
-            ),
-            &["type"],
-        )?;
-        registry.register(Box::new(rate_limit_evictions_total.clone()))?;
-
-        let rate_limit_admission_evictions_total = IntCounterVec::new(
-            Opts::new(
-                "transponder_rate_limit_admission_evictions_total",
-                "Total number of rate limit entries evicted on the admission hot path to admit a new key",
-            ),
-            &["type"],
-        )?;
-        registry.register(Box::new(rate_limit_admission_evictions_total.clone()))?;
-
-        let tokens_decrypted_total = IntCounter::with_opts(Opts::new(
-            "transponder_tokens_decrypted_total",
-            "Total number of tokens successfully decrypted",
-        ))?;
-        registry.register(Box::new(tokens_decrypted_total.clone()))?;
-
-        let tokens_decryption_failed_total = IntCounter::with_opts(Opts::new(
-            "transponder_tokens_decryption_failed_total",
-            "Total number of token decryption failures",
-        ))?;
-        registry.register(Box::new(tokens_decryption_failed_total.clone()))?;
-
-        let token_decrypt_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "transponder_token_decrypt_duration_seconds",
-                "Duration of individual token decrypt operations by outcome",
-            )
-            .buckets(TOKEN_DECRYPT_DURATION_BUCKETS.to_vec()),
-            &["outcome"],
-        )?;
-        registry.register(Box::new(token_decrypt_duration_seconds.clone()))?;
-
-        let notifications_admitted_per_event = Histogram::with_opts(
-            HistogramOpts::new(
-                "transponder_notifications_admitted_per_event",
-                "Number of notifications admitted to the push dispatcher per event",
-            )
-            .buckets(PER_EVENT_COUNT_BUCKETS.to_vec()),
-        )?;
-        registry.register(Box::new(notifications_admitted_per_event.clone()))?;
-
-        // === Push Dispatcher Metrics ===
-        let push_dispatched_total = IntCounterVec::new(
-            Opts::new(
-                "transponder_push_dispatched_total",
-                "Total number of notifications dispatched to push services",
-            ),
-            &["platform"],
-        )?;
-        registry.register(Box::new(push_dispatched_total.clone()))?;
-
-        let push_success_total = IntCounterVec::new(
-            Opts::new(
-                "transponder_push_success_total",
-                "Total number of successful push notifications",
-            ),
-            &["platform"],
-        )?;
-        registry.register(Box::new(push_success_total.clone()))?;
-
-        let push_failed_total = IntCounterVec::new(
-            Opts::new(
-                "transponder_push_failed_total",
-                "Total number of failed push notifications",
-            ),
-            &["platform", "reason"],
-        )?;
-        registry.register(Box::new(push_failed_total.clone()))?;
-
-        let push_send_task_panicked_total = IntCounter::with_opts(Opts::new(
-            "transponder_push_send_task_panicked_total",
-            "Total number of push send tasks that panicked",
-        ))?;
-        registry.register(Box::new(push_send_task_panicked_total.clone()))?;
-
-        let push_queue_size = IntGaugeVec::new(
-            Opts::new(
-                "transponder_push_queue_size",
-                "Number of pushes that wait for their turn or for another try",
-            ),
-            &["platform"],
-        )?;
-        registry.register(Box::new(push_queue_size.clone()))?;
-
-        let push_queue_capacity = IntGaugeVec::new(
-            Opts::new(
-                "transponder_push_queue_capacity",
-                "Maximum number of pushes the server holds, whether they wait or are being sent",
-            ),
-            &["platform"],
-        )?;
-        registry.register(Box::new(push_queue_capacity.clone()))?;
-
-        let push_semaphore_available = IntGaugeVec::new(
-            Opts::new(
-                "transponder_push_semaphore_available",
-                "Number of available permits for concurrent push requests",
-            ),
-            &["platform"],
-        )?;
-        registry.register(Box::new(push_semaphore_available.clone()))?;
-
-        let push_concurrency_limit = IntGaugeVec::new(
-            Opts::new(
-                "transponder_push_concurrency_limit",
-                "Maximum number of concurrent outbound push requests",
-            ),
-            &["platform"],
-        )?;
-        registry.register(Box::new(push_concurrency_limit.clone()))?;
-
-        let push_queue_rejected_total = IntCounter::with_opts(Opts::new(
-            "transponder_push_queue_rejected_total",
-            "Total number of notifications rejected because the push queue was full or the dispatcher was shutting down",
-        ))?;
-        registry.register(Box::new(push_queue_rejected_total.clone()))?;
-
-        let push_dispatch_admission_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "transponder_push_dispatch_admission_duration_seconds",
-                "Duration of push dispatcher admission by outcome",
-            )
-            .buckets(PUSH_ADMISSION_DURATION_BUCKETS.to_vec()),
-            &["outcome"],
-        )?;
-        registry.register(Box::new(push_dispatch_admission_duration_seconds.clone()))?;
-
-        let push_retries_total = IntCounterVec::new(
-            Opts::new(
-                "transponder_push_retries_total",
-                "Total number of push notification retry attempts",
-            ),
-            &["platform", "kind"],
-        )?;
-        registry.register(Box::new(push_retries_total.clone()))?;
-
-        // === Push Client Metrics ===
-        let push_request_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "transponder_push_request_duration_seconds",
-                "Duration of push notification requests in seconds",
-            )
-            // A logical push includes retry backoff, which for FCM can run to
-            // the five-minute delivery deadline.
-            .buckets(vec![
-                0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
-            ]),
-            &["platform"],
-        )?;
-        registry.register(Box::new(push_request_duration_seconds.clone()))?;
-
-        let push_response_status_total = IntCounterVec::new(
-            Opts::new(
-                "transponder_push_response_status_total",
-                "Total number of push responses by HTTP status code",
-            ),
-            &["platform", "status"],
-        )?;
-        registry.register(Box::new(push_response_status_total.clone()))?;
-
-        let auth_token_refreshes_total = IntCounterVec::new(
-            Opts::new(
-                "transponder_auth_token_refreshes_total",
-                "Total number of authentication token refreshes",
-            ),
-            &["service"],
-        )?;
-        registry.register(Box::new(auth_token_refreshes_total.clone()))?;
-
-        // === Relay Connection Metrics ===
-        let relays_connected = IntGaugeVec::new(
-            Opts::new(
-                "transponder_relays_connected",
-                "Number of currently connected relays",
-            ),
-            &["type"],
-        )?;
-        registry.register(Box::new(relays_connected.clone()))?;
-
-        let relay_live_subscriptions = IntGauge::new(
-            "transponder_relay_live_subscriptions",
-            "Number of relays with a live gift-wrap subscription delivering triggers",
-        )?;
-        registry.register(Box::new(relay_live_subscriptions.clone()))?;
-
-        let relays_configured = IntGaugeVec::new(
-            Opts::new(
-                "transponder_relays_configured",
-                "Number of configured relays",
-            ),
-            &["type"],
-        )?;
-        registry.register(Box::new(relays_configured.clone()))?;
-
-        let relay_backlog_events_ignored_total = IntCounter::with_opts(Opts::new(
-            "transponder_relay_backlog_events_ignored_total",
-            "Total number of stored or stale relay events ignored before live admission",
-        ))?;
-        registry.register(Box::new(relay_backlog_events_ignored_total.clone()))?;
-
-        let relay_subscription_lookback_seconds = IntGauge::with_opts(Opts::new(
-            "transponder_relay_subscription_lookback_seconds",
-            "Relay subscription timestamp-filter lookback in seconds",
-        ))?;
-        registry.register(Box::new(relay_subscription_lookback_seconds.clone()))?;
-
-        let inbox_relay_publish_failed_total = IntCounter::with_opts(Opts::new(
-            "transponder_inbox_relay_publish_failed_total",
-            "Total number of kind-10050 inbox-relay-list publications that failed to reach any relay",
-        ))?;
-        registry.register(Box::new(inbox_relay_publish_failed_total.clone()))?;
-
-        // === Server Metrics ===
-        let server_start_time_seconds = Gauge::with_opts(Opts::new(
-            "transponder_server_start_time_seconds",
-            "Unix timestamp when the server started",
-        ))?;
-        registry.register(Box::new(server_start_time_seconds.clone()))?;
-
-        let server_info = IntGaugeVec::new(
-            Opts::new(
-                "transponder_server_info",
-                "Server version and build information",
-            ),
-            &["version"],
-        )?;
-        registry.register(Box::new(server_info.clone()))?;
-
-        Ok(Self {
+    #[must_use]
+    pub fn new() -> Self {
+        let definitions = Definitions(Registry::new());
+        Self {
             enabled: true,
-            registry,
-            events_received_total,
-            events_processed_total,
-            events_deduplicated_total,
-            events_failed_total,
-            event_processing_panicked_total,
-            events_rate_limited_total,
-            events_in_flight,
-            event_processing_duration_seconds,
-            gift_wrap_unwrap_duration_seconds,
-            notification_parse_duration_seconds,
-            tokens_per_event,
-            notification_content_size_bytes,
-            dedup_cache_size,
-            dedup_cache_evictions_total,
-            triggers_parsed_total,
-            tokens_rate_limited_total,
-            rate_limit_cache_size,
-            rate_limit_evictions_total,
-            rate_limit_admission_evictions_total,
-            tokens_decrypted_total,
-            tokens_decryption_failed_total,
-            token_decrypt_duration_seconds,
-            notifications_admitted_per_event,
-            push_dispatched_total,
-            push_success_total,
-            push_failed_total,
-            push_send_task_panicked_total,
-            push_queue_size,
-            push_queue_capacity,
-            push_semaphore_available,
-            push_concurrency_limit,
-            push_queue_rejected_total,
-            push_dispatch_admission_duration_seconds,
-            push_retries_total,
-            push_request_duration_seconds,
-            push_response_status_total,
-            auth_token_refreshes_total,
-            relays_connected,
-            relay_live_subscriptions,
-            relays_configured,
-            relay_backlog_events_ignored_total,
-            relay_subscription_lookback_seconds,
-            inbox_relay_publish_failed_total,
-            server_start_time_seconds,
-            server_info,
-        })
+
+            // === Event Processing Metrics ===
+            events_received_total: definitions.add(IntCounter::new(
+                "transponder_events_received_total",
+                "Total number of events received from relays",
+            )),
+            events_processed_total: definitions.add(IntCounter::new(
+                "transponder_events_processed_total",
+                "Total number of events successfully processed",
+            )),
+            events_deduplicated_total: definitions.add(IntCounter::new(
+                "transponder_events_deduplicated_total",
+                "Total number of events skipped due to deduplication",
+            )),
+            events_failed_total: definitions.add(IntCounter::new(
+                "transponder_events_failed_total",
+                "Total number of events that failed processing",
+            )),
+            event_processing_panicked_total: definitions.add(IntCounter::new(
+                "transponder_event_processing_panicked_total",
+                "Total number of per-event processing tasks that panicked",
+            )),
+            events_rate_limited_total: definitions.add(IntCounter::new(
+                "transponder_events_rate_limited_total",
+                "Total number of events whose every carried token was shed purely by \
+                 the per-token rate limiters, admitting zero notifications",
+            )),
+            events_in_flight: definitions.add(IntGauge::new(
+                "transponder_events_in_flight",
+                "Current number of events actively being processed",
+            )),
+            event_processing_duration_seconds: definitions.add(HistogramVec::new(
+                HistogramOpts::new(
+                    "transponder_event_processing_duration_seconds",
+                    "End-to-end duration of event processing by outcome",
+                )
+                .buckets(EVENT_DURATION_BUCKETS.to_vec()),
+                &["outcome"],
+            )),
+            gift_wrap_unwrap_duration_seconds: definitions.add(HistogramVec::new(
+                HistogramOpts::new(
+                    "transponder_gift_wrap_unwrap_duration_seconds",
+                    "Duration of gift-wrap unwrap operations by outcome",
+                )
+                .buckets(EVENT_DURATION_BUCKETS.to_vec()),
+                &["outcome"],
+            )),
+            notification_parse_duration_seconds: definitions.add(HistogramVec::new(
+                HistogramOpts::new(
+                    "transponder_notification_parse_duration_seconds",
+                    "Duration of notification parsing operations by outcome",
+                )
+                .buckets(PARSE_DURATION_BUCKETS.to_vec()),
+                &["outcome"],
+            )),
+            tokens_per_event: definitions.add(Histogram::with_opts(
+                HistogramOpts::new(
+                    "transponder_tokens_per_event",
+                    "Number of encrypted tokens carried by each parsed event",
+                )
+                .buckets(PER_EVENT_COUNT_BUCKETS.to_vec()),
+            )),
+            notification_content_size_bytes: definitions.add(Histogram::with_opts(
+                HistogramOpts::new(
+                    "transponder_notification_content_size_bytes",
+                    "Size in bytes of the raw base64 token content received in kind 446 \
+                     notification requests",
+                )
+                .buckets(NOTIFICATION_CONTENT_SIZE_BUCKETS.to_vec()),
+            )),
+            dedup_cache_size: definitions.add(IntGauge::new(
+                "transponder_dedup_cache_size",
+                "Current number of entries in the deduplication cache",
+            )),
+            dedup_cache_evictions_total: definitions.add(IntCounter::new(
+                "transponder_dedup_cache_evictions_total",
+                "Total number of entries evicted from deduplication cache",
+            )),
+            triggers_parsed_total: definitions.add(IntCounterVec::new(
+                Opts::new(
+                    "transponder_triggers_parsed_total",
+                    "Total structurally valid notification triggers parsed, by Marmot \
+                     Push version",
+                ),
+                &["version"],
+            )),
+
+            // === Token Rate Limiting Metrics ===
+            tokens_rate_limited_total: definitions.add(IntCounterVec::new(
+                Opts::new(
+                    "transponder_tokens_rate_limited_total",
+                    "Total number of tokens skipped due to rate limiting",
+                ),
+                &["type", "reason"],
+            )),
+            rate_limit_cache_size: definitions.add(IntGaugeVec::new(
+                Opts::new(
+                    "transponder_rate_limit_cache_size",
+                    "Current number of entries in rate limit caches",
+                ),
+                &["type"],
+            )),
+            rate_limit_evictions_total: definitions.add(IntCounterVec::new(
+                Opts::new(
+                    "transponder_rate_limit_evictions_total",
+                    "Total number of stale rate limit entries removed during cleanup",
+                ),
+                &["type"],
+            )),
+            rate_limit_admission_evictions_total: definitions.add(IntCounterVec::new(
+                Opts::new(
+                    "transponder_rate_limit_admission_evictions_total",
+                    "Total number of rate limit entries evicted on the admission hot path \
+                     to admit a new key",
+                ),
+                &["type"],
+            )),
+            tokens_decrypted_total: definitions.add(IntCounter::new(
+                "transponder_tokens_decrypted_total",
+                "Total number of tokens successfully decrypted",
+            )),
+            tokens_decryption_failed_total: definitions.add(IntCounter::new(
+                "transponder_tokens_decryption_failed_total",
+                "Total number of token decryption failures",
+            )),
+            token_decrypt_duration_seconds: definitions.add(HistogramVec::new(
+                HistogramOpts::new(
+                    "transponder_token_decrypt_duration_seconds",
+                    "Duration of individual token decrypt operations by outcome",
+                )
+                .buckets(TOKEN_DECRYPT_DURATION_BUCKETS.to_vec()),
+                &["outcome"],
+            )),
+            notifications_admitted_per_event: definitions.add(Histogram::with_opts(
+                HistogramOpts::new(
+                    "transponder_notifications_admitted_per_event",
+                    "Number of notifications admitted to the push dispatcher per event",
+                )
+                .buckets(PER_EVENT_COUNT_BUCKETS.to_vec()),
+            )),
+
+            // === Push Dispatcher Metrics ===
+            push_dispatched_total: definitions.add(IntCounterVec::new(
+                Opts::new(
+                    "transponder_push_dispatched_total",
+                    "Total number of notifications dispatched to push services",
+                ),
+                &["platform"],
+            )),
+            push_success_total: definitions.add(IntCounterVec::new(
+                Opts::new(
+                    "transponder_push_success_total",
+                    "Total number of successful push notifications",
+                ),
+                &["platform"],
+            )),
+            push_failed_total: definitions.add(IntCounterVec::new(
+                Opts::new(
+                    "transponder_push_failed_total",
+                    "Total number of failed push notifications",
+                ),
+                &["platform", "reason"],
+            )),
+            push_send_task_panicked_total: definitions.add(IntCounter::new(
+                "transponder_push_send_task_panicked_total",
+                "Total number of push send tasks that panicked",
+            )),
+            push_queue_size: definitions.add(IntGaugeVec::new(
+                Opts::new(
+                    "transponder_push_queue_size",
+                    "Number of pushes that wait for their turn or for another try",
+                ),
+                &["platform"],
+            )),
+            push_queue_capacity: definitions.add(IntGaugeVec::new(
+                Opts::new(
+                    "transponder_push_queue_capacity",
+                    "Maximum number of pushes the server holds, whether they wait or are \
+                     being sent",
+                ),
+                &["platform"],
+            )),
+            push_semaphore_available: definitions.add(IntGaugeVec::new(
+                Opts::new(
+                    "transponder_push_semaphore_available",
+                    "Number of available permits for concurrent push requests",
+                ),
+                &["platform"],
+            )),
+            push_concurrency_limit: definitions.add(IntGaugeVec::new(
+                Opts::new(
+                    "transponder_push_concurrency_limit",
+                    "Maximum number of concurrent outbound push requests",
+                ),
+                &["platform"],
+            )),
+            push_queue_rejected_total: definitions.add(IntCounter::new(
+                "transponder_push_queue_rejected_total",
+                "Total number of notifications rejected because the push queue was \
+                 full or the dispatcher was shutting down",
+            )),
+            push_dispatch_admission_duration_seconds: definitions.add(HistogramVec::new(
+                HistogramOpts::new(
+                    "transponder_push_dispatch_admission_duration_seconds",
+                    "Duration of push dispatcher admission by outcome",
+                )
+                .buckets(PUSH_ADMISSION_DURATION_BUCKETS.to_vec()),
+                &["outcome"],
+            )),
+            push_retries_total: definitions.add(IntCounterVec::new(
+                Opts::new(
+                    "transponder_push_retries_total",
+                    "Total number of push notification retry attempts",
+                ),
+                &["platform", "kind"],
+            )),
+
+            // === Push Client Metrics ===
+            push_request_duration_seconds: definitions.add(HistogramVec::new(
+                HistogramOpts::new(
+                    "transponder_push_request_duration_seconds",
+                    "Duration of push notification requests in seconds",
+                )
+                // A logical push includes retry backoff, which for FCM can run to
+                // the five-minute delivery deadline.
+                .buckets(vec![
+                    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
+                    300.0,
+                ]),
+                &["platform"],
+            )),
+            push_response_status_total: definitions.add(IntCounterVec::new(
+                Opts::new(
+                    "transponder_push_response_status_total",
+                    "Total number of push responses by HTTP status code",
+                ),
+                &["platform", "status"],
+            )),
+            auth_token_refreshes_total: definitions.add(IntCounterVec::new(
+                Opts::new(
+                    "transponder_auth_token_refreshes_total",
+                    "Total number of authentication token refreshes",
+                ),
+                &["service"],
+            )),
+
+            // === Relay Connection Metrics ===
+            relays_connected: definitions.add(IntGaugeVec::new(
+                Opts::new(
+                    "transponder_relays_connected",
+                    "Number of currently connected relays",
+                ),
+                &["type"],
+            )),
+            relay_live_subscriptions: definitions.add(IntGauge::new(
+                "transponder_relay_live_subscriptions",
+                "Number of relays with a live gift-wrap subscription delivering triggers",
+            )),
+            relays_configured: definitions.add(IntGaugeVec::new(
+                Opts::new(
+                    "transponder_relays_configured",
+                    "Number of configured relays",
+                ),
+                &["type"],
+            )),
+            relay_backlog_events_ignored_total: definitions.add(IntCounter::new(
+                "transponder_relay_backlog_events_ignored_total",
+                "Total number of stored or stale relay events ignored before live admission",
+            )),
+            relay_subscription_lookback_seconds: definitions.add(IntGauge::new(
+                "transponder_relay_subscription_lookback_seconds",
+                "Relay subscription timestamp-filter lookback in seconds",
+            )),
+            inbox_relay_publish_failed_total: definitions.add(IntCounter::new(
+                "transponder_inbox_relay_publish_failed_total",
+                "Total number of kind-10050 inbox-relay-list publications that failed \
+                 to reach any relay",
+            )),
+
+            // === Server Metrics ===
+            server_start_time_seconds: definitions.add(Gauge::new(
+                "transponder_server_start_time_seconds",
+                "Unix timestamp when the server started",
+            )),
+            server_info: definitions.add(IntGaugeVec::new(
+                Opts::new(
+                    "transponder_server_info",
+                    "Server version and build information",
+                ),
+                &["version"],
+            )),
+
+            registry: definitions.0,
+        }
     }
 
     /// Return a copy with recording enabled or disabled.
@@ -681,7 +586,7 @@ impl Metrics {
     /// Return a metrics handle that never records (for tests and fallback init).
     #[must_use]
     pub fn disabled() -> Self {
-        Self::new().expect("metrics registry").with_enabled(false)
+        Self::new().with_enabled(false)
     }
 
     /// Initialize server startup metrics.
@@ -1048,7 +953,7 @@ impl Metrics {
             .inc();
     }
 
-    /// Observe push request duration.
+    /// Observe the time from accepting a push to its end.
     pub fn observe_push_duration(&self, platform: &str, duration_secs: f64) {
         if !self.enabled {
             return;
@@ -1139,13 +1044,13 @@ mod tests {
 
     #[test]
     fn test_metrics_creation() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         assert!(!metrics.registry.gather().is_empty());
     }
 
     #[test]
     fn test_disabled_metrics_observers_are_no_ops() {
-        let metrics = Metrics::new().unwrap().with_enabled(false);
+        let metrics = Metrics::new().with_enabled(false);
         assert!(!metrics.is_enabled());
         metrics.record_push_send_task_panic();
         assert_eq!(metrics.push_send_task_panicked_total.get(), 0);
@@ -1171,7 +1076,7 @@ mod tests {
 
     #[test]
     fn test_event_metrics() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.record_event_received();
         metrics.record_event_processed();
@@ -1257,7 +1162,7 @@ mod tests {
 
     #[test]
     fn test_push_metrics() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.record_push_dispatched("apns");
         metrics.record_push_dispatched("fcm");
@@ -1367,7 +1272,7 @@ mod tests {
 
     #[test]
     fn test_push_client_metrics() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.observe_push_duration("apns", 0.125);
         metrics.record_push_response_status("apns", 200);
@@ -1410,7 +1315,7 @@ mod tests {
 
     #[test]
     fn test_relay_metrics() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.set_relay_counts(3, 2);
         metrics.set_relays_connected("clearnet", 2);
@@ -1479,7 +1384,7 @@ mod tests {
 
     #[test]
     fn test_relay_subscription_lookback_saturates_large_values() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.set_relay_subscription_lookback(u64::MAX);
 
@@ -1495,7 +1400,7 @@ mod tests {
 
     #[test]
     fn test_server_info() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.init_server_info("0.1.0");
 
@@ -1508,7 +1413,7 @@ mod tests {
 
     #[test]
     fn test_dedup_cache_metrics() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.set_dedup_cache_size(50000);
         metrics.record_dedup_evictions(100);
@@ -1525,7 +1430,7 @@ mod tests {
 
     #[test]
     fn test_token_metrics() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.record_token_decrypted();
         metrics.record_token_decryption_failed();
@@ -1560,7 +1465,7 @@ mod tests {
 
     #[test]
     fn test_rate_limit_metrics_creation() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         // Verify rate limit metrics exist by exercising them
         metrics.record_rate_limited("encrypted_token", "minute");
@@ -1575,7 +1480,7 @@ mod tests {
 
     #[test]
     fn test_record_rate_limited() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.record_rate_limited("encrypted_token", "minute");
         metrics.record_rate_limited("encrypted_token", "minute");
@@ -1603,7 +1508,7 @@ mod tests {
 
     #[test]
     fn test_set_rate_limit_cache_size() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.set_rate_limit_cache_size("encrypted_token", 5000);
         metrics.set_rate_limit_cache_size("device_token", 3000);
@@ -1623,7 +1528,7 @@ mod tests {
 
     #[test]
     fn test_record_rate_limit_evictions() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.record_rate_limit_evictions("encrypted_token", 100);
         metrics.record_rate_limit_evictions("device_token", 50);
@@ -1644,7 +1549,7 @@ mod tests {
 
     #[test]
     fn test_rate_limit_admission_evictions_metric_registered() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.record_rate_limit_admission_eviction("encrypted_token");
         metrics.record_rate_limit_admission_eviction("device_token");
@@ -1658,7 +1563,7 @@ mod tests {
 
     #[test]
     fn test_record_rate_limit_admission_evictions() {
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
 
         metrics.record_rate_limit_admission_eviction("encrypted_token");
         metrics.record_rate_limit_admission_eviction("encrypted_token");

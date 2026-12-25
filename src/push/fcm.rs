@@ -1266,7 +1266,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let config = FcmConfig {
             enabled: true,
             service_account_path: String::new(),
@@ -1325,7 +1325,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let config = FcmConfig {
             enabled: true,
             service_account_path: String::new(),

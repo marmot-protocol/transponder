@@ -1271,7 +1271,7 @@ mod tests {
             initial_backoff: Duration::from_millis(1),
             ..RetryConfig::default()
         };
-        let metrics = Metrics::new().unwrap();
+        let metrics = Metrics::new();
         let attempt_count = Arc::new(AtomicU32::new(0));
         let attempt_count_clone = attempt_count.clone();
 
