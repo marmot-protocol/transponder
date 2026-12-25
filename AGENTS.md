@@ -95,7 +95,7 @@ src/
 │   ├── client.rs     # Relay connections (ClearNet + Tor via nostr-sdk)
 │   ├── intake.rs     # Takes new gift wraps from relay messages, before nostr-sdk
 │   ├── relays.rs     # Which relays are connected, and which send new gift wraps
-│   └── events.rs     # Notification-trigger processing, replay protection, and admission
+│   └── events/       # Notification-trigger processing, replay protection, and admission
 ├── push/
 │   ├── mod.rs        # Module exports and the `Provider` trait
 │   ├── apns.rs       # APNs HTTP/2 client with JWT token auth
@@ -134,7 +134,7 @@ src/
 - A single loop (`RelayClient::stay_subscribed`) sends the subscription requests that are due: at once for a new connection, later after a CLOSED or if it could not be sent
 - `/ready` and the relay gauges read this state when they are asked
 
-### Event Processing (nostr/events.rs)
+### Event Processing (nostr/events/)
 - Replay protection retains `(v, SHA-256(decoded kind 446 content))` keys in memory for minutes; it never keys on outer gift-wrap IDs or persists trigger state
 - The parser requires `["v", "marmot-push-v1"]` or `["v", "marmot-push-v2"]` as the rumor's only tag (v2 only when a KEM key is configured) and standard padded base64 content of 1,084-byte (v1) or 2,170-byte (v2) chunks
 - Silently ignores invalid, stale, or replayed notification triggers as local push hygiene under the adopted feature

@@ -1,11 +1,11 @@
-use std::{fs, process::Command};
+use std::fs;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-fn transponder() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_transponder"))
-}
+use common::transponder;
+
+mod common;
 
 fn hex_64_tokens(text: &str) -> Vec<&str> {
     text.split(|ch: char| !ch.is_ascii_hexdigit())

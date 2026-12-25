@@ -660,13 +660,20 @@ mod tests {
             .finalize(&sender_keys)
             .unwrap();
 
-        // Tamper with a signed field after signing: id/signature no longer match.
-        let mut seal_value: serde_json::Value = serde_json::from_str(&seal.as_json()).unwrap();
-        seal_value["created_at"] = (seal.created_at.as_secs() + 1).into();
-        let gift_wrap = wrap_seal_json(&server_keys, &seal_value.to_string()).await;
+        let other_seal = EventBuilder::new(Kind::Seal, "").finalize(&sender_keys);
+        for (field, value) in [
+            // Then the ID is wrong.
+            ("created_at", (seal.created_at.as_secs() + 1).into()),
+            // The ID is still right.
+            ("sig", other_seal.unwrap().sig.to_string().into()),
+        ] {
+            let mut tampered: serde_json::Value = serde_json::from_str(&seal.as_json()).unwrap();
+            tampered[field] = value;
+            let gift_wrap = wrap_seal_json(&server_keys, &tampered.to_string()).await;
 
-        let error = handler.unwrap(&gift_wrap).await.unwrap_err().to_string();
-        assert!(error.contains("Invalid seal"));
+            let error = handler.unwrap(&gift_wrap).await.unwrap_err().to_string();
+            assert!(error.contains("Invalid seal"), "{field}: {error}");
+        }
     }
 
     #[tokio::test]

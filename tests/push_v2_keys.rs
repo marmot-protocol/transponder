@@ -1,18 +1,18 @@
 //! CLI coverage for the `marmot-push-v2` operator commands.
 
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+use common::transponder;
 use nostr_sdk::prelude::Keys;
+
+mod common;
 
 const NOSTR_SECRET_HEX: &str = "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f";
 
-fn transponder() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_transponder"))
-}
-
+/// Returns everything that the program prints meanwhile.
 fn generate_key_file(path: &Path) -> String {
     let output = transponder()
         .args(["generate-push-v2-key", "--output"])
@@ -20,7 +20,7 @@ fn generate_key_file(path: &Path) -> String {
         .output()
         .expect("generate-push-v2-key should run");
     assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).expect("stdout should be utf-8")
+    String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
 }
 
 fn line_value<'a>(stdout: &'a str, label: &str) -> &'a str {
@@ -58,16 +58,16 @@ fn public_info(config: &Path) -> serde_json::Value {
 fn generate_push_v2_key_writes_restricted_seed_and_prints_only_public_values() {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("push-v2.keys");
-    let stdout = generate_key_file(&key_path);
+    let printed = generate_key_file(&key_path);
 
     let seed = fs::read_to_string(&key_path).unwrap();
     let seed = seed.trim();
     assert_eq!(seed.len(), 64);
     assert!(seed.chars().all(|ch| ch.is_ascii_hexdigit()));
-    assert!(!stdout.contains(seed), "seed must not be printed");
-    assert!(stdout.contains("push_v2_kem_keys_file ="));
-    assert_eq!(line_value(&stdout, "server_key_id:").len(), 16);
-    assert_eq!(line_value(&stdout, "server_kem_pk:").len(), 2 * 1216);
+    assert!(!printed.contains(seed), "seed must not be printed");
+    assert!(printed.contains("push_v2_kem_keys_file ="));
+    assert_eq!(line_value(&printed, "server_key_id:").len(), 16);
+    assert_eq!(line_value(&printed, "server_kem_pk:").len(), 2 * 1216);
 
     #[cfg(unix)]
     {
@@ -146,11 +146,11 @@ fn push_v2_public_key_prints_active_key_and_server_pubkey() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    let printed = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
     let seed = fs::read_to_string(&key_path).unwrap();
-    assert!(!stdout.contains(seed.trim()));
-    assert!(!stdout.contains(NOSTR_SECRET_HEX));
-    assert!(stdout.contains(info["server_kem_pk_hex"].as_str().unwrap()));
+    assert!(!printed.contains(seed.trim()));
+    assert!(!printed.contains(NOSTR_SECRET_HEX));
+    assert!(printed.contains(info["server_kem_pk_hex"].as_str().unwrap()));
 }
 
 #[test]

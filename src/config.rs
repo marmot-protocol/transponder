@@ -873,7 +873,7 @@ fn parse_string_list_env(
 }
 
 impl AppConfig {
-    fn load_with_env_iter<P, I>(path: P, env_iter: I) -> Result<Self>
+    pub(crate) fn load_with_env_iter<P, I>(path: P, env_iter: I) -> Result<Self>
     where
         P: AsRef<Path>,
         I: IntoIterator<Item = (OsString, OsString)>,

@@ -94,7 +94,8 @@ shutdown_timeout_secs = 10
 # max_concurrent_event_processing = 64
 
 [relays]
-# ClearNet relays to subscribe to
+# ClearNet relays to subscribe to. Clients find them in a public list, which the
+# server publishes (kind 10050).
 clearnet = [
     "wss://relay.eu.whitenoise.chat",
     "wss://relay.us.whitenoise.chat"

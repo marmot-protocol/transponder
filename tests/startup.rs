@@ -1,10 +1,10 @@
 //! The server as operators run it.
 
-use std::env;
 use std::net::TcpListener;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use common::transponder;
 use nostr_sdk::local_relay::MockRelay;
 use nostr_sdk::prelude::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -12,23 +12,18 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdout};
 use tokio::time::{sleep, timeout};
 
-/// The program with the default configuration.
-fn transponder() -> Command {
-    // Leave out the developer's own settings, such as a real GlitchTip DSN.
-    let env =
-        env::vars_os().filter(|(name, _)| !name.to_string_lossy().starts_with("TRANSPONDER_"));
-    let mut command = Command::new(env!("CARGO_BIN_EXE_transponder"));
-    command
-        .args(["--config", "config/default.toml"])
-        .env_clear()
-        .envs(env)
-        .env_remove("RUST_LOG");
+mod common;
+
+/// The server with the default configuration.
+fn default_server() -> Command {
+    let mut command = transponder();
+    command.args(["--config", "config/default.toml"]);
     command
 }
 
 #[test]
 fn a_variable_without_an_effect_is_reported_in_the_log() {
-    let output = transponder()
+    let output = default_server()
         .env("TRANSPONDER_LOG_LEVEL", "debug")
         .env("TRANSPONDER_SERVER_DEDUP_STATE_PATH", "/state/dedup")
         .output()
@@ -46,7 +41,7 @@ fn a_variable_without_an_effect_is_reported_in_the_log() {
 #[test]
 fn the_log_says_why_the_server_stops_but_does_not_show_its_key() {
     let key = "7f".repeat(32);
-    let output = transponder()
+    let output = default_server()
         // By mistake the key itself, and not the path of its file.
         .env("TRANSPONDER_SERVER_PRIVATE_KEY_FILE", &key)
         .output()
@@ -217,7 +212,7 @@ async fn start_sending_a_push(mut command: Command) -> SendingServer {
 #[cfg(unix)]
 #[tokio::test]
 async fn the_server_sends_the_push_for_a_trigger_even_if_it_has_to_stop() {
-    let mut sending = start_sending_a_push(transponder()).await;
+    let mut sending = start_sending_a_push(default_server()).await;
     let metrics = format!("{}/metrics", sending.health_url);
     wait_until("the metrics show what each part does", async || {
         let answer = reqwest::get(&metrics).await.unwrap();
@@ -249,7 +244,7 @@ async fn the_server_sends_the_push_for_a_trigger_even_if_it_has_to_stop() {
 #[cfg(unix)]
 #[tokio::test]
 async fn the_server_does_not_wait_forever_for_a_push() {
-    let mut command = transponder();
+    let mut command = default_server();
     command.env("TRANSPONDER_SERVER_SHUTDOWN_TIMEOUT_SECS", "1");
     let mut sending = start_sending_a_push(command).await;
 
@@ -268,7 +263,7 @@ async fn the_server_does_not_wait_forever_for_a_push() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_second_signal_stops_the_server_at_once() {
-    let mut sending = start_sending_a_push(transponder()).await;
+    let mut sending = start_sending_a_push(default_server()).await;
 
     sending.server.signal("-INT");
     let shutdown = "Initiating graceful shutdown";
@@ -287,7 +282,7 @@ async fn a_signal_stops_the_server_while_it_connects() {
     let relay_url = format!("ws://{}", relay.local_addr().unwrap());
     for signal in ["-INT", "-TERM"] {
         let health_address = format!("127.0.0.1:{}", free_port());
-        let mut command = transponder();
+        let mut command = default_server();
         command.envs([
             ("TRANSPONDER_SERVER_PRIVATE_KEY", "7f".repeat(32).as_str()),
             ("TRANSPONDER_RELAYS_CLEARNET", &relay_url),

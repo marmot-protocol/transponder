@@ -116,7 +116,8 @@ shutdown_timeout_secs = 10
 # max_concurrent_event_processing = 64
 
 [relays]
-# ClearNet relays to subscribe to
+# ClearNet relays to subscribe to. Clients find them in a public list, which the
+# server publishes (kind 10050).
 clearnet = [
     "wss://relay.eu.whitenoise.chat",
     "wss://relay.us.whitenoise.chat"
@@ -481,7 +482,7 @@ When enabled, Transponder exposes HTTP endpoints for monitoring:
 | Endpoint | Description | Success |
 |----------|-------------|---------|
 | `GET /health` | Liveness check - is the server running? | Always 200 OK |
-| `GET /ready` | Readiness check - can the server currently deliver notifications? | 200 if at least one relay is connected with a live gift-wrap subscription, at least one push service configured, and no configured push service has crossed the delivery-failure score threshold |
+| `GET /ready` | Readiness check - can the server currently deliver notifications? | 200 if at least one relay is connected with a live gift-wrap subscription, and at least one push service is configured and below the delivery-failure score threshold |
 | `GET /metrics` | Prometheus metrics (when metrics enabled - served even if the health endpoints are disabled) | 200 with metrics in Prometheus text format |
 
 The default bind address is `127.0.0.1:8080` so these unauthenticated endpoints stay local. If external health checks are required, bind to a specific internal interface or put the endpoints behind a reverse proxy, VPN, or load balancer with access controls. The listener additionally enforces a per-request timeout, a small request-body limit, and a global concurrency cap.
@@ -496,11 +497,11 @@ The default bind address is `127.0.0.1:8080` so these unauthenticated endpoints 
   "apns_configured": true,
   "fcm_configured": false,
   "apns_delivering": true,
-  "fcm_delivering": true
+  "fcm_delivering": false
 }
 ```
 
-The answer shows the state at the moment of the request, and asking for it changes nothing. `relays_subscribed` is true only when at least one relay's live gift-wrap subscription has reached EOSE: a relay can stay connected after closing the subscription (for example `rate-limited`), and it delivers no triggers until Transponder re-subscribes. The `*_delivering` fields expose a passive per-provider signal derived from real send outcomes - a provider is reported as not delivering (and `/ready` returns 503) once its bounded failure score crosses the threshold. Every failed try increases the score, also when the push [is tried again](#failed-pushes) and gets through later; successful sends and definitive invalid-token responses decay it. A provider that only throttles the server (`429`), or asks it to sign in again, leaves it as it is. Senders choose the device tokens, so an error about a token never increases the score. A server set up for the wrong app or Firebase project therefore stays ready; it shows as `invalid_token` push failures and as warnings in the log. Bounding the score keeps recovery time independent of outage duration. The signal never probes the providers, so with zero push traffic it retains its last observed state.
+The answer shows the state at the moment of the request, and asking for it changes nothing. `relays_subscribed` is true only when at least one relay's live gift-wrap subscription has reached EOSE: a relay can stay connected after closing the subscription (for example `rate-limited`), and it delivers no triggers until Transponder re-subscribes. The `*_delivering` fields expose a passive per-provider signal derived from real send outcomes - a provider is reported as not delivering once its bounded failure score crosses the threshold, and `/ready` returns 503 when no configured provider is delivering. Every failed try increases the score, also when the push [is tried again](#failed-pushes) and gets through later; successful sends and definitive invalid-token responses decay it. A provider that only throttles the server (`429`), or asks it to sign in again, leaves it as it is. Senders choose the device tokens, so an error about a token never increases the score. A server set up for the wrong app or Firebase project therefore stays ready; it shows as `invalid_token` push failures and as warnings in the log. Bounding the score keeps recovery time independent of outage duration. The signal never probes the providers, so with zero push traffic it retains its last observed state.
 
 ## Metrics
 
@@ -556,7 +557,7 @@ A full limiter forgets the token unused for longest to make room for a new one, 
 | `transponder_push_dispatched_total` | Counter | `platform` | Notifications dispatched to push services |
 | `transponder_push_success_total` | Counter | `platform` | Successful push notifications |
 | `transponder_push_failed_total` | Counter | `platform`, `reason` | Failed push notifications |
-| `transponder_push_send_task_panicked_total` | Counter | - | Push send tasks that panicked; aggregate only, with panic reporting handled by the existing global hook |
+| `transponder_push_send_task_panicked_total` | Counter | - | Push send tasks that panicked. Each panic is also reported to GlitchTip, if a DSN is set |
 | `transponder_push_queue_size` | Gauge | `platform` | Pushes to the provider that wait for their turn or, after a failure, for another try |
 | `transponder_push_queue_capacity` | Gauge | `platform` | Maximum number of pushes to the provider that the server holds, whether they wait or are being sent |
 | `transponder_push_semaphore_available` | Gauge | `platform` | Available concurrent push permits for the provider |
