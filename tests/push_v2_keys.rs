@@ -1,26 +1,31 @@
 //! CLI coverage for the `marmot-push-v2` operator commands.
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, process::Command};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use common::transponder;
-use nostr_sdk::prelude::Keys;
+use nostr_sdk::prelude::{Keys, ToBech32};
 
 mod common;
 
 const NOSTR_SECRET_HEX: &str = "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f";
 
-/// Returns everything that the program prints meanwhile.
-fn generate_key_file(path: &Path) -> String {
-    let output = transponder()
-        .args(["generate-push-v2-key", "--output"])
-        .arg(path)
-        .output()
-        .expect("generate-push-v2-key should run");
+/// The output of a command that succeeds. Nothing may be on stderr, least of all a key.
+fn stdout_of(command: &mut Command) -> String {
+    let output = command.output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
+    assert!(output.stderr.is_empty(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn generate_key_file(path: &Path) -> String {
+    stdout_of(
+        transponder()
+            .args(["generate-push-v2-key", "--output"])
+            .arg(path),
+    )
 }
 
 fn line_value<'a>(stdout: &'a str, label: &str) -> &'a str {
@@ -45,29 +50,30 @@ fn write_config(dir: &Path, keys_file: &Path) -> std::path::PathBuf {
 }
 
 fn public_info(config: &Path) -> serde_json::Value {
-    let output = transponder()
-        .args(["push-v2-public-key", "--json", "--config"])
-        .arg(config)
-        .output()
-        .expect("push-v2-public-key should run");
-    assert!(output.status.success(), "{output:?}");
-    serde_json::from_slice(&output.stdout).expect("stdout should be JSON")
+    let args = ["push-v2-public-key", "--json", "--config"];
+    serde_json::from_str(&stdout_of(transponder().args(args).arg(config))).unwrap()
+}
+
+/// The same as text.
+fn public_info_text(config: &Path) -> String {
+    let args = ["push-v2-public-key", "--config"];
+    stdout_of(transponder().args(args).arg(config))
 }
 
 #[test]
 fn generate_push_v2_key_writes_restricted_seed_and_prints_only_public_values() {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("push-v2.keys");
-    let printed = generate_key_file(&key_path);
+    let stdout = generate_key_file(&key_path);
 
     let seed = fs::read_to_string(&key_path).unwrap();
     let seed = seed.trim();
     assert_eq!(seed.len(), 64);
     assert!(seed.chars().all(|ch| ch.is_ascii_hexdigit()));
-    assert!(!printed.contains(seed), "seed must not be printed");
-    assert!(printed.contains("push_v2_kem_keys_file ="));
-    assert_eq!(line_value(&printed, "server_key_id:").len(), 16);
-    assert_eq!(line_value(&printed, "server_kem_pk:").len(), 2 * 1216);
+    assert!(!stdout.contains(seed), "seed must not be printed");
+    assert!(stdout.contains("push_v2_kem_keys_file ="));
+    assert_eq!(line_value(&stdout, "server_key_id:").len(), 16);
+    assert_eq!(line_value(&stdout, "server_kem_pk:").len(), 2 * 1216);
 
     #[cfg(unix)]
     {
@@ -125,32 +131,24 @@ fn push_v2_public_key_prints_active_key_and_server_pubkey() {
     let config = write_config(dir.path(), &key_path);
 
     let info = public_info(&config);
-    let expected_pubkey = Keys::parse(NOSTR_SECRET_HEX).unwrap().public_key();
-    assert_eq!(info["server_pubkey_hex"], expected_pubkey.to_hex());
-    assert!(info["server_npub"].as_str().unwrap().starts_with("npub1"));
-    assert_eq!(info["kem_id"], "0x647a");
-    assert_eq!(
-        info["server_key_id_hex"],
-        line_value(&generated, "server_key_id:")
-    );
-    assert_eq!(
-        info["server_kem_pk_hex"],
-        line_value(&generated, "server_kem_pk:")
-    );
-    assert_eq!(info["retained_server_key_ids_hex"], serde_json::json!([]));
+    let server = Keys::parse(NOSTR_SECRET_HEX).unwrap().public_key();
+    let server_kem_pk = line_value(&generated, "server_kem_pk:");
+    // And nothing else, such as a private key.
+    let expected = serde_json::json!({
+        "server_pubkey_hex": server.to_hex(),
+        "server_npub": server.to_bech32().unwrap(),
+        "kem_id": "0x647a",
+        "server_kem_pk_hex": server_kem_pk,
+        "server_key_id_hex": line_value(&generated, "server_key_id:"),
+        "retained_server_key_ids_hex": [],
+    });
+    assert_eq!(info, expected);
 
-    // The text form carries the same values and never the private seed.
-    let output = transponder()
-        .args(["push-v2-public-key", "--config"])
-        .arg(&config)
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let printed = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    let text = public_info_text(&config);
     let seed = fs::read_to_string(&key_path).unwrap();
-    assert!(!printed.contains(seed.trim()));
-    assert!(!printed.contains(NOSTR_SECRET_HEX));
-    assert!(printed.contains(info["server_kem_pk_hex"].as_str().unwrap()));
+    assert!(!text.contains(seed.trim()));
+    assert!(!text.contains(NOSTR_SECRET_HEX));
+    assert!(text.contains(server_kem_pk));
 }
 
 #[test]
@@ -185,14 +183,15 @@ fn push_v2_public_key_reports_rotation() {
         serde_json::json!([old_id])
     );
 
-    let output = transponder()
-        .args(["push-v2-public-key", "--config"])
-        .arg(&config)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(line_value(&stdout, "server_key_id (active):"), new_id);
-    assert_eq!(line_value(&stdout, "server_key_id (retained):"), old_id);
+    let text = public_info_text(&config);
+    assert_eq!(line_value(&text, "server_key_id (active):"), new_id);
+    assert_eq!(line_value(&text, "server_key_id (retained):"), old_id);
+
+    let printed = info.to_string() + &text;
+    for path in [old_path, new_path] {
+        let seed = fs::read_to_string(path).unwrap();
+        assert!(!printed.contains(seed.trim()));
+    }
 }
 
 #[cfg(unix)]
