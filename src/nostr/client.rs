@@ -726,15 +726,17 @@ mod tests {
     #[tokio::test]
     async fn the_inbox_relay_list_is_an_event_as_in_nip_17() {
         let relay = MockRelay::run().await.unwrap();
-        let (client, _events) = test_client(config_for(&relay).await).await;
+        let url = relay.url().await.to_string();
+        // One relay in two spellings.
+        let config = test_relay_config(vec![url.to_uppercase(), url.clone()]);
+        let (client, _events) = test_client(config).await;
         client.connect().await.unwrap();
 
         client.publish_inbox_relays().await.unwrap();
 
         let list = newest_inbox_relay_list(&client).await;
         // Not `r` as in NIP-65.
-        let tag = ["relay".to_string(), relay.url().await.to_string()];
-        assert_eq!(list.tags.as_slice(), [Tag::parse(tag).unwrap()]);
+        assert_eq!(list.tags.as_slice(), [Tag::custom("relay", [url])]);
         assert_eq!(list.content, "");
     }
 
