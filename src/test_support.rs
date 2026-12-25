@@ -1,4 +1,5 @@
-//! Shared test fixtures: common configuration shapes and log capture.
+//! Shared test fixtures: common configuration shapes, mock provider clients and
+//! log capture.
 
 use std::sync::Arc;
 
@@ -8,11 +9,12 @@ use tracing::subscriber::{DefaultGuard, set_default};
 use tracing::{Dispatch, Level};
 use zeroize::Zeroizing;
 
-use crate::config::ServerConfig;
+use crate::config::{ApnsConfig, ApnsEnvironment, FcmConfig, ServerConfig};
 use crate::defaults::{
     DEFAULT_DEDUP_RETENTION_SECS, DEFAULT_MAX_DEDUP_CACHE_SIZE, DEFAULT_MAX_SIZE,
     DEFAULT_MAX_TOKENS_PER_EVENT, DEFAULT_RATE_LIMIT_PER_HOUR, DEFAULT_RATE_LIMIT_PER_MINUTE,
 };
+use crate::push::{ApnsClient, FcmClient};
 
 /// Return a [`ServerConfig`] populated with production-default tuning values.
 #[must_use]
@@ -46,6 +48,38 @@ pub fn server_config_with(
 ) -> ServerConfig {
     f(&mut config);
     config
+}
+
+/// An APNs client that never reaches Apple.
+///
+/// Its key cannot sign a token, so every push fails before it is sent. To see a
+/// request, give the client a token and the address of a mock server.
+#[must_use]
+pub fn mock_apns() -> ApnsClient {
+    let config = ApnsConfig {
+        enabled: true,
+        key_id: "KEY123".to_string(),
+        team_id: "TEAM456".to_string(),
+        private_key_path: String::new(),
+        environment: ApnsEnvironment::Sandbox,
+        bundle_id: "com.example.app".to_string(),
+        payload_mode: Default::default(),
+        alert_title: String::new(),
+        alert_body: String::new(),
+        collapse_id: String::new(),
+    };
+    ApnsClient::mock(config, true)
+}
+
+/// An FCM client that never reaches Google (see [`mock_apns`]).
+#[must_use]
+pub fn mock_fcm() -> FcmClient {
+    let config = FcmConfig {
+        enabled: true,
+        service_account_path: String::new(),
+        project_id: "test-project".to_string(),
+    };
+    FcmClient::mock(config, true)
 }
 
 /// Collects what the current thread logs while it exists.

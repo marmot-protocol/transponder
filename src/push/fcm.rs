@@ -2014,12 +2014,8 @@ mod tests {
             project_id: "test-project".to_string(),
         };
 
-        let result = FcmClient::new(config).await;
-        assert!(result.is_err());
-        match result {
-            Err(e) => assert!(e.to_string().contains("Failed to read service account")),
-            Ok(_) => panic!("Expected error"),
-        }
+        let error = FcmClient::new(config).await.err().unwrap();
+        assert!(error.to_string().contains("Failed to read service account"));
     }
 
     #[tokio::test]
@@ -2055,14 +2051,9 @@ mod tests {
 
         // Client without service account - cache is empty, so it will try to refresh
         let client = FcmClient::mock(config, false);
-        let result = client.get_access_token().await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            TokenAcquisitionError::Permanent(err) => {
-                assert!(err.to_string().contains("No service account"));
-            }
-            TokenAcquisitionError::Retriable { .. } => panic!("expected permanent error"),
-        }
+        let error = client.get_access_token().await.unwrap_err();
+        assert!(matches!(error, TokenAcquisitionError::Permanent(error)
+            if error.to_string().contains("No service account")));
     }
 
     #[test]
@@ -2135,12 +2126,12 @@ mod tests {
             project_id: "test-project".to_string(),
         };
 
-        let result = FcmClient::new(config).await;
-        assert!(result.is_err());
-        match result {
-            Err(e) => assert!(e.to_string().contains("Failed to parse service account")),
-            Ok(_) => panic!("Expected error"),
-        }
+        let error = FcmClient::new(config).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to parse service account")
+        );
     }
 
     #[tokio::test]
@@ -2166,15 +2157,12 @@ mod tests {
             project_id: "test-project".to_string(),
         };
 
-        let result = FcmClient::new(config).await;
-        assert!(result.is_err());
-        match result {
-            Err(e) => assert!(
-                e.to_string()
-                    .contains("Failed to parse service account key")
-            ),
-            Ok(_) => panic!("Expected error"),
-        }
+        let error = FcmClient::new(config).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to parse service account key")
+        );
     }
 
     #[tokio::test]
@@ -2194,14 +2182,9 @@ mod tests {
             .await;
 
         // Should try to refresh but fail since no service account
-        let result = client.get_access_token().await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            TokenAcquisitionError::Permanent(err) => {
-                assert!(err.to_string().contains("No service account"));
-            }
-            TokenAcquisitionError::Retriable { .. } => panic!("expected permanent error"),
-        }
+        let error = client.get_access_token().await.unwrap_err();
+        assert!(matches!(error, TokenAcquisitionError::Permanent(error)
+            if error.to_string().contains("No service account")));
     }
 
     #[test]

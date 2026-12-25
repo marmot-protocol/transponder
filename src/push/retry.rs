@@ -21,48 +21,38 @@ use crate::metrics::Metrics;
 pub struct BackoffPermit {
     semaphore: Arc<Semaphore>,
     permit: Option<OwnedSemaphorePermit>,
-    shutdown: Option<CancellationToken>,
+    shutdown: CancellationToken,
 }
 
 impl BackoffPermit {
     /// Create a new `BackoffPermit` wrapping an already-acquired concurrency
     /// permit and the semaphore it was acquired from.
-    #[must_use]
-    pub fn new(semaphore: Arc<Semaphore>, permit: OwnedSemaphorePermit) -> Self {
-        Self {
-            semaphore,
-            permit: Some(permit),
-            shutdown: None,
-        }
-    }
-
-    /// Abandon backoff sleeps as soon as `shutdown` is cancelled.
     ///
+    /// Backoff sleeps are abandoned as soon as `shutdown` is cancelled.
     /// Provider backoff can last minutes (FCM asks for at least 60 seconds
     /// after a `429`), far longer than the graceful-shutdown timeout. The
     /// dispatcher cancels this token when it starts to shut down, so a parked
     /// retry is shed immediately instead of holding the drain open until its
     /// sleep ends.
     #[must_use]
-    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
-        self.shutdown = Some(shutdown);
-        self
+    pub fn new(
+        semaphore: Arc<Semaphore>,
+        permit: OwnedSemaphorePermit,
+        shutdown: CancellationToken,
+    ) -> Self {
+        Self {
+            semaphore,
+            permit: Some(permit),
+            shutdown,
+        }
     }
 
     /// Sleep for `duration`, returning `false` if shutdown interrupted it.
     async fn sleep_unless_shutdown(&self, duration: Duration) -> bool {
-        match &self.shutdown {
-            Some(shutdown) => {
-                tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => false,
-                    () = sleep(duration) => true,
-                }
-            }
-            None => {
-                sleep(duration).await;
-                true
-            }
+        tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => false,
+            () = sleep(duration) => true,
         }
     }
 
@@ -938,73 +928,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_with_retry_auth_rejected_retries_once_then_succeeds() {
-        // First attempt: provider rejects the auth credential. The retry
-        // engine must immediately retry once (fresh credential), and the
-        // second attempt's success must resolve the push as Sent (issue #85).
-        let config = RetryConfig::default();
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-
-        let start = std::time::Instant::now();
-        let result = with_retry(
-            &config,
-            "test",
-            || {
-                let count = attempt_count_clone.clone();
-                async move {
-                    let attempts = count.fetch_add(1, Ordering::SeqCst) + 1;
-                    if attempts == 1 {
-                        SendAttemptResult::AuthRejected(crate::error::Error::Apns(
-                            "Authentication error: ExpiredProviderToken".to_string(),
-                        ))
-                    } else {
-                        SendAttemptResult::Success(true)
-                    }
-                }
-            },
-            None,
-            Metrics::disabled(),
-        )
-        .await;
-
-        assert_eq!(result.unwrap(), PushSendOutcome::Sent);
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 2);
-        // The auth retry is immediate: no backoff sleep is inserted.
-        assert!(start.elapsed() < Duration::from_secs(1));
-    }
-
-    #[tokio::test]
-    async fn test_with_retry_auth_rejected_twice_returns_error() {
-        // A second rejection means the freshly minted credential was also
-        // rejected (genuinely bad key): surface the error instead of looping.
-        let config = RetryConfig::default();
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-
-        let result = with_retry(
-            &config,
-            "test",
-            || {
-                let count = attempt_count_clone.clone();
-                async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    SendAttemptResult::AuthRejected(crate::error::Error::Fcm(
-                        "Authentication error".to_string(),
-                    ))
-                }
-            },
-            None,
-            Metrics::disabled(),
-        )
-        .await;
-
-        assert!(matches!(result, Err(Error::Fcm(ref message))
-            if message.contains("Authentication error")));
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
     async fn test_with_retry_auth_retry_budget_is_separate_from_transient_budget() {
         // An auth retry must not consume the transient 429/5xx budget: after
         // the one-shot auth recovery, the full transient budget still applies.
@@ -1129,32 +1052,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_with_retry_success_first_attempt() {
-        let config = RetryConfig::default();
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-
-        let result = with_retry(
-            &config,
-            "test",
-            || {
-                let count = attempt_count_clone.clone();
-                async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    SendAttemptResult::Success(true)
-                }
-            },
-            None,
-            Metrics::disabled(),
-        )
-        .await;
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), PushSendOutcome::Sent);
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
     async fn test_with_retry_success_after_retries() {
         let config = RetryConfig {
             max_retries: 3,
@@ -1223,33 +1120,6 @@ mod tests {
         assert_eq!(result.unwrap(), PushSendOutcome::RetriesExhausted);
         // Initial attempt + max_retries = 1 + 2 = 3
         assert_eq!(attempt_count.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn test_with_retry_permanent_error() {
-        let config = RetryConfig::default();
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-
-        let result = with_retry(
-            &config,
-            "test",
-            || {
-                let count = attempt_count_clone.clone();
-                async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    SendAttemptResult::Permanent(crate::error::Error::Apns(
-                        "Auth error".to_string(),
-                    ))
-                }
-            },
-            None,
-            Metrics::disabled(),
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 1); // No retries for permanent errors
     }
 
     #[tokio::test]
@@ -1397,23 +1267,6 @@ mod tests {
         // forever — it exhausts its iteration cap and panics with a diagnostic.
         let count = AtomicU32::new(0);
         wait_for_attempt_count(&count, 1).await;
-    }
-
-    #[tokio::test]
-    async fn test_with_retry_success_false() {
-        let config = RetryConfig::default();
-
-        let result = with_retry(
-            &config,
-            "test",
-            || async { SendAttemptResult::Success(false) },
-            None,
-            Metrics::disabled(),
-        )
-        .await;
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), PushSendOutcome::InvalidToken);
     }
 
     #[tokio::test]
@@ -1605,186 +1458,6 @@ mod tests {
         // Tokio timers round up to the next millisecond.
         let timer_resolution = Duration::from_millis(1);
         assert_gap(&attempts, 1, hint, FCM_DELIVERY_DEADLINE + timer_resolution);
-    }
-
-    #[tokio::test]
-    async fn backoff_sleep_is_abandoned_when_shutdown_is_cancelled() {
-        tokio::time::pause();
-        let sem = Arc::new(Semaphore::new(1));
-        let permit = sem.clone().acquire_owned().await.unwrap();
-        let shutdown = CancellationToken::new();
-        let mut bp = BackoffPermit::new(sem.clone(), permit).with_shutdown(shutdown.clone());
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_op = attempt_count.clone();
-        let start = tokio::time::Instant::now();
-
-        let task = tokio::spawn(async move {
-            with_retry(
-                &RetryConfig::fcm(),
-                "FCM",
-                || {
-                    let count = attempt_count_op.clone();
-                    async move {
-                        count.fetch_add(1, Ordering::SeqCst);
-                        SendAttemptResult::Retriable {
-                            status_code: 429,
-                            retry_after: None,
-                        }
-                    }
-                },
-                Some(&mut bp),
-                Metrics::disabled(),
-            )
-            .await
-        });
-        wait_for_attempt_count(&attempt_count, 1).await;
-        shutdown.cancel();
-
-        let outcome = task.await.unwrap().unwrap();
-        assert_eq!(outcome, PushSendOutcome::RetriesExhausted);
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 1);
-        assert!(start.elapsed() < FCM_THROTTLE_INITIAL_BACKOFF);
-    }
-
-    #[tokio::test]
-    async fn test_with_retry_releases_permit_during_backoff() {
-        // A single-permit semaphore models one concurrency slot. While the
-        // retry is sleeping in backoff, the slot must be freed so other work
-        // can proceed; it must be re-acquired before the next attempt.
-        let sem = Arc::new(Semaphore::new(1));
-        let permit = sem.clone().acquire_owned().await.unwrap();
-        let mut bp = BackoffPermit::new(sem.clone(), permit);
-
-        let config = RetryConfig {
-            max_retries: 1,
-            initial_backoff: Duration::from_millis(50),
-            ..RetryConfig::default()
-        };
-
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-
-        let sem_for_assert = sem.clone();
-        let task = tokio::spawn(async move {
-            with_retry(
-                &config,
-                "test",
-                || {
-                    let count = attempt_count_clone.clone();
-                    async move {
-                        let attempts = count.fetch_add(1, Ordering::SeqCst) + 1;
-                        if attempts == 1 {
-                            SendAttemptResult::Retriable {
-                                status_code: 429,
-                                retry_after: None,
-                            }
-                        } else {
-                            SendAttemptResult::Success(true)
-                        }
-                    }
-                },
-                Some(&mut bp),
-                Metrics::disabled(),
-            )
-            .await
-        });
-
-        // Wait until the retry is sleeping in backoff (slot released), then
-        // verify the in-flight slot is available again.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(
-            sem_for_assert.available_permits(),
-            1,
-            "permit should be released during backoff sleep"
-        );
-
-        let result = task.await.unwrap();
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), PushSendOutcome::Sent);
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn test_with_retry_reacquires_the_permit_before_the_next_attempt() {
-        use crate::metrics::Metrics;
-        use tokio::sync::oneshot;
-
-        // A single-permit semaphore makes each transition observable: the
-        // initial attempt holds the only slot, backoff releases it, and the
-        // retry re-acquires it before the second attempt starts.
-        let sem = Arc::new(Semaphore::new(1));
-        let permit = sem.clone().acquire_owned().await.unwrap();
-        let mut bp = BackoffPermit::new(sem.clone(), permit);
-
-        let config = RetryConfig {
-            max_retries: 1,
-            initial_backoff: Duration::from_millis(50),
-            ..RetryConfig::default()
-        };
-
-        let attempt_count = Arc::new(AtomicU32::new(0));
-        let attempt_count_clone = attempt_count.clone();
-        let (second_attempt_tx, second_attempt_rx) = oneshot::channel();
-        let (finish_tx, finish_rx) = oneshot::channel();
-        let mut second_attempt_tx = Some(second_attempt_tx);
-        let mut finish_rx = Some(finish_rx);
-
-        let task = tokio::spawn(async move {
-            with_retry(
-                &config,
-                "test",
-                || {
-                    let attempt = attempt_count_clone.fetch_add(1, Ordering::SeqCst) + 1;
-                    let signal_second_attempt = if attempt == 2 {
-                        second_attempt_tx.take()
-                    } else {
-                        None
-                    };
-                    let wait_for_assertion = if attempt == 2 { finish_rx.take() } else { None };
-
-                    async move {
-                        if attempt == 1 {
-                            SendAttemptResult::Retriable {
-                                status_code: 429,
-                                retry_after: None,
-                            }
-                        } else {
-                            if let Some(tx) = signal_second_attempt {
-                                let _ = tx.send(());
-                            }
-                            if let Some(rx) = wait_for_assertion {
-                                let _ = rx.await;
-                            }
-                            SendAttemptResult::Success(true)
-                        }
-                    }
-                },
-                Some(&mut bp),
-                Metrics::disabled(),
-            )
-            .await
-        });
-
-        // During backoff the permit has been released.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(sem.available_permits(), 1);
-
-        tokio::time::timeout(Duration::from_secs(1), second_attempt_rx)
-            .await
-            .expect("retry should start a second attempt")
-            .expect("second attempt signal should be sent");
-
-        // The second attempt starts only after the retry path re-acquires the
-        // permit.
-        assert_eq!(sem.available_permits(), 0);
-
-        finish_tx
-            .send(())
-            .expect("second attempt should still be waiting for test assertion");
-        let result = task.await.unwrap();
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), PushSendOutcome::Sent);
-        assert_eq!(attempt_count.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

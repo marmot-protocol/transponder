@@ -84,10 +84,6 @@ impl ApnsPayload {
     }
 }
 
-fn redacted_device_token_id(_device_token: &str) -> &'static str {
-    "<redacted_device_token>"
-}
-
 fn device_token_url(base_url: &str, device_token: &str) -> Zeroizing<String> {
     Zeroizing::new(format!("{base_url}/3/device/{device_token}"))
 }
@@ -220,9 +216,6 @@ pub struct ApnsClient {
     /// Test-only override for the APNs base URL (scheme + host + port).
     #[cfg(test)]
     pub(crate) test_base_url: Option<String>,
-    /// Inject a send-path panic without involving the provider in dispatcher tests.
-    #[cfg(test)]
-    pub(crate) test_panic_on_send: bool,
 }
 
 impl ApnsClient {
@@ -288,8 +281,6 @@ impl ApnsClient {
             other_app_warning: Once::new(),
             #[cfg(test)]
             test_base_url: None,
-            #[cfg(test)]
-            test_panic_on_send: false,
         })
     }
 
@@ -560,11 +551,6 @@ impl Provider for ApnsClient {
         device_token: Zeroizing<String>,
         permit: Option<&mut BackoffPermit>,
     ) -> Result<PushSendOutcome> {
-        #[cfg(test)]
-        if self.test_panic_on_send {
-            panic!("injected push send panic");
-        }
-
         // The immutable request template is built once with the client. The
         // device-token URL is a zeroizing buffer (issue #126); reqwest still
         // materializes the serialized body/headers into non-zeroized buffers it
@@ -576,7 +562,6 @@ impl Provider for ApnsClient {
             push_type = self.config.payload_mode.push_type(),
             priority = self.config.payload_mode.priority(),
             topic = %self.config.bundle_id,
-            device_token = redacted_device_token_id(device_token.as_str()),
             "Sending APNs notification"
         );
 
@@ -622,8 +607,6 @@ impl ApnsClient {
             metrics: Metrics::disabled(),
             other_app_warning: Once::new(),
             test_base_url: None,
-            #[cfg(test)]
-            test_panic_on_send: false,
         }
     }
 
@@ -707,18 +690,6 @@ mod tests {
         let json = serde_json::to_string(&payload).unwrap();
         assert!(json.contains("content-available"));
         assert!(json.contains("1"));
-    }
-
-    #[test]
-    fn test_device_token_redaction_is_not_token_derived() {
-        assert_eq!(
-            redacted_device_token_id("00112233445566778899aabbccddeeff"),
-            "<redacted_device_token>"
-        );
-        assert_eq!(
-            redacted_device_token_id("ffeeddccbbaa99887766554433221100"),
-            "<redacted_device_token>"
-        );
     }
 
     #[test]
@@ -1901,12 +1872,8 @@ mod tests {
             collapse_id: String::new(),
         };
 
-        let result = ApnsClient::new(config).await;
-        assert!(result.is_err());
-        match result {
-            Err(e) => assert!(e.to_string().contains("Failed to read APNs key file")),
-            Ok(_) => panic!("Expected error"),
-        }
+        let error = ApnsClient::new(config).await.err().unwrap();
+        assert!(error.to_string().contains("Failed to read APNs key file"));
     }
 
     #[tokio::test]
@@ -2070,37 +2037,9 @@ OF/2NxApJCzGCEDdfSp6VQO30hyhRANCAAQRWz+jn65BtOMvdyHKcvjBeBSDZH2r
         let parts: Vec<&str> = token.split('.').collect();
         assert_eq!(parts.len(), 3, "JWT should have 3 parts");
 
-        // Verify metrics
-        let metric_families = metrics.gather();
-        let mut found = false;
-        for family in &metric_families {
-            if family.name() == "transponder_auth_token_refreshes_total" {
-                for metric in family.get_metric() {
-                    for label in metric.get_label() {
-                        if label.name() == "service" && label.value() == "apns_jwt" {
-                            assert_eq!(metric.get_counter().value, Some(1.0));
-                            found = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        if !found {
-            println!("Available metrics:");
-            for f in &metric_families {
-                println!(" - {}", f.name());
-            }
-        }
-
-        assert!(
-            found,
-            "Metric transponder_auth_token_refreshes_total not found"
-        );
-        assert!(
-            found,
-            "Metric transponder_auth_token_refresh_total not found"
-        );
+        let service = [("service", "apns_jwt")];
+        let mints = counter_value(&metrics, "transponder_auth_token_refreshes_total", &service);
+        assert_eq!(mints, 1.0);
 
         // Verify the header contains the key ID
         let header_json = base64::prelude::BASE64_URL_SAFE_NO_PAD

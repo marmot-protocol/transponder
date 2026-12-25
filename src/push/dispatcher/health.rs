@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// processed the request. The threshold trades detection speed against
 /// flapping: five hard failures without enough processed requests to decay the
 /// score is a sustained outage signal, not an isolated transient blip.
-pub const DELIVERY_FAILURE_STREAK_THRESHOLD: u32 = 9;
+pub(super) const DELIVERY_FAILURE_STREAK_THRESHOLD: u32 = 9;
 
 /// Maximum retained failure score.
 ///
@@ -36,14 +36,14 @@ const DELIVERY_FAILURE_SCORE_MAX: u32 = DELIVERY_FAILURE_STREAK_THRESHOLD * 2;
 /// probes the providers. If push traffic stops entirely, the last observed
 /// state is retained until the next send.
 #[derive(Debug, Default)]
-pub struct DeliveryHealth {
+pub(super) struct DeliveryHealth {
     failure_score: AtomicU32,
 }
 
 impl DeliveryHealth {
     /// Record that the provider processed a request (successful send, or a
     /// definitive invalid-token verdict), decaying the failure score.
-    pub(crate) fn record_processed(&self) {
+    pub(super) fn record_processed(&self) {
         let _ = self
             .failure_score
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |score| {
@@ -55,7 +55,7 @@ impl DeliveryHealth {
     ///
     /// Caps the score so an arbitrarily long outage cannot wrap it or make
     /// recovery time grow with the outage duration.
-    pub(crate) fn record_hard_failure(&self) {
+    pub(super) fn record_hard_failure(&self) {
         let _ = self
             .failure_score
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |score| {
@@ -66,7 +66,83 @@ impl DeliveryHealth {
     /// Whether the provider's accumulated hard-failure score is below
     /// [`DELIVERY_FAILURE_STREAK_THRESHOLD`].
     #[must_use]
-    pub fn is_delivering(&self) -> bool {
+    pub(super) fn is_delivering(&self) -> bool {
         self.failure_score.load(Ordering::SeqCst) < DELIVERY_FAILURE_STREAK_THRESHOLD
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_health_defaults_to_delivering() {
+        let health = DeliveryHealth::default();
+
+        assert!(health.is_delivering());
+    }
+
+    #[test]
+    fn delivery_health_flags_provider_after_sustained_hard_failure_score() {
+        let health = DeliveryHealth::default();
+        let failures_to_trip = DELIVERY_FAILURE_STREAK_THRESHOLD.div_ceil(2);
+
+        for _ in 0..failures_to_trip - 1 {
+            health.record_hard_failure();
+        }
+        assert!(
+            health.is_delivering(),
+            "a score below the threshold must not flag the provider"
+        );
+
+        health.record_hard_failure();
+        assert!(
+            !health.is_delivering(),
+            "reaching the threshold must flag the provider as not delivering"
+        );
+    }
+
+    #[test]
+    fn delivery_health_processed_request_decays_score() {
+        let health = DeliveryHealth::default();
+
+        for _ in 0..DELIVERY_FAILURE_STREAK_THRESHOLD.div_ceil(2) {
+            health.record_hard_failure();
+        }
+        assert!(!health.is_delivering());
+
+        health.record_processed();
+        assert!(
+            !health.is_delivering(),
+            "one processed request must not erase accumulated outage evidence"
+        );
+        for _ in 0..DELIVERY_FAILURE_STREAK_THRESHOLD {
+            health.record_processed();
+        }
+        assert!(health.is_delivering());
+    }
+
+    #[test]
+    fn delivery_health_recovery_is_bounded_after_long_outage() {
+        let health = DeliveryHealth::default();
+
+        for _ in 0..10_000 {
+            health.record_hard_failure();
+        }
+        assert!(!health.is_delivering());
+
+        for _ in 0..DELIVERY_FAILURE_STREAK_THRESHOLD {
+            health.record_processed();
+        }
+        assert!(
+            !health.is_delivering(),
+            "the bounded score must retain outage evidence through the threshold"
+        );
+
+        health.record_processed();
+        assert!(
+            health.is_delivering(),
+            "recovery must be bounded independently of outage duration"
+        );
     }
 }
