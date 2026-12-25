@@ -17,13 +17,13 @@ use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
 use crate::crypto::Platform;
-use retry::{BackoffPermit, PushSendOutcome};
+use retry::SendAttemptResult;
 
 /// Longest wait for a provider connection to open: DNS, TCP and TLS.
 ///
 /// The time is divided between the provider's addresses, so a dead one does not
-/// use it all up. Nothing has been sent yet when it runs out, so the push is
-/// tried once more (see [`retry::with_transport_retry`]).
+/// use it all up. Nothing has been sent yet when it runs out, so the push gets
+/// another try.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Longest wait for a provider request, including the connection.
@@ -52,8 +52,9 @@ const AUTH_JWT_CLOCK_SKEW_LEEWAY_SECS: u64 = 30;
 
 /// A service that delivers pushes to the devices of one platform.
 ///
-/// This is all the dispatcher knows about a service. Queues, limits, metrics
-/// and shutdown are the same for each of them (see [`dispatcher`]).
+/// This is all the dispatcher knows about a service. Queues, limits, further
+/// tries, metrics and shutdown are the same for each of them (see
+/// [`dispatcher`]).
 pub(crate) trait Provider: Send + Sync + 'static {
     /// The platform whose devices the service reaches.
     const PLATFORM: Platform;
@@ -63,16 +64,10 @@ pub(crate) trait Provider: Send + Sync + 'static {
     /// Returns `None` if the service cannot have issued the token.
     fn encode_token(device_token: &[u8]) -> Option<Zeroizing<String>>;
 
-    /// Send a push to a device, and try again after a failure that may pass.
+    /// Try once to send a push to a device.
     ///
-    /// `device_token` comes from [`Self::encode_token`]. The push gives up its
-    /// `permit` while it waits for another try, so that a sleeping push does
-    /// not take the place of a request.
-    fn send(
-        &self,
-        device_token: Zeroizing<String>,
-        permit: Option<&mut BackoffPermit>,
-    ) -> impl Future<Output = crate::error::Result<PushSendOutcome>> + Send;
+    /// `device_token` comes from [`Self::encode_token`].
+    fn send(&self, device_token: &str) -> impl Future<Output = SendAttemptResult> + Send;
 }
 
 #[derive(Debug)]
@@ -161,6 +156,7 @@ mod tests {
     use super::*;
     use crate::metrics::Metrics;
     use serde::Deserialize;
+    use tokio::net::TcpListener;
     use tokio::time::timeout;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -236,10 +232,9 @@ mod tests {
         assert_eq!(parsed, Some(TestError { reason }));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_provider_that_does_not_answer_is_given_up() {
-        // The kernel accepts connections to it, but nothing answers them.
-        let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = provider.local_addr().unwrap();
         let metrics = Metrics::new();
         let expiry = SystemTime::now() + Duration::from_secs(3600);
@@ -255,27 +250,37 @@ mod tests {
         fcm.seed_token("token", expiry).await;
 
         // The request gets no answer, and then the TLS connection never opens.
-        for scheme in ["http", "https"] {
-            metrics.push_retries_total.reset();
+        for (scheme, was_sent) in [("http", true), ("https", false)] {
             apns.test_base_url = Some(format!("{scheme}://{address}"));
             fcm.test_fcm_api_base_url = Some(format!("{scheme}://{address}"));
-            let pushes = async {
-                tokio::join!(
-                    apns.send("aa".to_string().into(), None),
-                    fcm.send("aa".to_string().into(), None),
-                )
+            let pushes = async { tokio::join!(apns.send("aabbcc"), fcm.send("aabbcc")) };
+            // With a paused clock, the timeouts pass at once. It must not stop
+            // before both have sent something, or connecting could time out.
+            let pause = async {
+                let (first, _) = provider.accept().await.unwrap();
+                let (second, _) = provider.accept().await.unwrap();
+                first.readable().await.unwrap();
+                second.readable().await.unwrap();
+                tokio::time::pause();
+                (first, second)
             };
-            let (apns, fcm) = timeout(Duration::from_secs(60), pushes)
+            let both = async { tokio::join!(pushes, pause) };
+            let ((apns, fcm), _connections) = timeout(Duration::from_secs(60), both)
                 .await
                 .expect("both give up");
-            assert!(apns.is_err() && fcm.is_err());
-        }
+            tokio::time::resume();
 
-        // Without a connection nothing was sent, so each push was tried again.
-        for platform in ["apns", "fcm"] {
-            let retries = &metrics.push_retries_total;
-            let retries = retries.with_label_values(&[platform, "transport"]).get();
-            assert_eq!(retries, 1, "{platform}");
+            for result in [apns, fcm] {
+                // Only what was not sent can be sent again without a doubt.
+                let error = match result {
+                    SendAttemptResult::Permanent(error) if was_sent => error.to_string(),
+                    SendAttemptResult::Retriable(failure) if !was_sent => failure.error,
+                    result => panic!("{scheme}: {result:?}"),
+                };
+                assert!(error.contains("timed out"), "{error}");
+                // The URL of an APNs request contains the device token (#172).
+                assert!(!error.contains("aabbcc"), "{error}");
+            }
         }
     }
 

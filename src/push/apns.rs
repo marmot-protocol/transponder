@@ -3,7 +3,7 @@
 //! Uses token-based (JWT) authentication with a .p8 key file.
 
 use std::sync::Once;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::Client;
@@ -18,7 +18,7 @@ use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::push::Provider;
 use crate::push::auth::{AuthTokenGenerator, MintedToken, TokenAcquisitionError, TokenCache};
-use crate::push::retry::{self, BackoffPermit, PushSendOutcome, RetryConfig, SendAttemptResult};
+use crate::push::retry::{SendAttemptResult, TemporaryFailure};
 
 /// APNs JWT token lifetime (50 minutes, less than the 1 hour max).
 const TOKEN_LIFETIME: Duration = Duration::from_secs(50 * 60);
@@ -322,6 +322,9 @@ impl ApnsClient {
         self.metrics
             .record_push_response_status("apns", status.as_u16());
 
+        if let Some(failure) = TemporaryFailure::from_response(&response) {
+            return SendAttemptResult::Retriable(failure);
+        }
         match status.as_u16() {
             200 => {
                 debug!(
@@ -362,11 +365,6 @@ impl ApnsClient {
                         // Configuration/request error (e.g. BadTopic, MissingTopic,
                         // BadPriority): surface as a permanent error instead of
                         // silently dropping the notification.
-                        warn!(
-                            payload_mode = %self.config.payload_mode,
-                            reason,
-                            "APNs rejected request (configuration or request error)"
-                        );
                         SendAttemptResult::Permanent(Error::Apns(format!("Bad request: {reason}")))
                     }
                 }
@@ -391,36 +389,13 @@ impl ApnsClient {
                         .invalidate_if_matches(auth_token, MIN_REPLACEABLE_JWT_AGE)
                         .await
                 {
-                    // The JWT may be stale: ask the retry engine to retry once
-                    // with a freshly minted one (issue #85).
-                    debug!(
-                        payload_mode = %self.config.payload_mode,
-                        reason = %error.reason,
-                        "APNs provider-token rejected; will retry once with a fresh JWT"
-                    );
+                    // The JWT may be stale: ask for one more try with a freshly
+                    // minted one (issue #85).
                     SendAttemptResult::AuthRejected(apns_error)
                 } else {
                     // Another JWT cannot help: surface as a permanent error so a
                     // config fault is not mistaken for a recoverable rejection.
-                    warn!(
-                        payload_mode = %self.config.payload_mode,
-                        reason = %error.reason,
-                        "APNs rejected request (key, configuration or environment error)"
-                    );
                     SendAttemptResult::Permanent(apns_error)
-                }
-            }
-            408 => {
-                // Request timeout - retriable. Honor Retry-After if present.
-                let retry_after = retry::retry_after_from_headers(response.headers());
-                debug!(
-                    payload_mode = %self.config.payload_mode,
-                    status = %status,
-                    "APNs request timeout (retriable)"
-                );
-                SendAttemptResult::Retriable {
-                    status_code: 408,
-                    retry_after,
                 }
             }
             410 => {
@@ -431,93 +406,15 @@ impl ApnsClient {
                 );
                 SendAttemptResult::Success(false)
             }
-            429 => {
-                // Rate limited - retriable
-                let retry_after = retry::retry_after_from_headers(response.headers());
-                debug!(
-                    payload_mode = %self.config.payload_mode,
-                    "APNs rate limited request"
-                );
-                SendAttemptResult::Retriable {
-                    status_code: 429,
-                    retry_after,
-                }
-            }
-            500..=599 => {
-                // Server error - retriable. Honor an explicit Retry-After
-                // backpressure hint when the provider supplies one.
-                let retry_after = retry::retry_after_from_headers(response.headers());
-                debug!(
-                    payload_mode = %self.config.payload_mode,
-                    status = %status,
-                    "APNs server error (retriable)"
-                );
-                SendAttemptResult::Retriable {
-                    status_code: status.as_u16(),
-                    retry_after,
-                }
-            }
             _ => {
                 // Unknown statuses are provider/protocol errors, not evidence
                 // that the device token is dead. Keep them out of the
                 // invalid-token path so operators do not prune live tokens.
-                warn!(
-                    payload_mode = %self.config.payload_mode,
-                    status = %status,
-                    "APNs unexpected response"
-                );
                 SendAttemptResult::Permanent(Error::Apns(format!(
                     "Unexpected APNs response status: {status}"
                 )))
             }
         }
-    }
-
-    /// Send a single push notification attempt (one `with_retry` iteration).
-    ///
-    /// Borrows the request template built once in [`Self::send`]; a transport
-    /// retry re-sends the same borrowed template rather than rebuilding it
-    /// (issue #198). Returns a `SendAttemptResult` indicating success, a
-    /// retriable error, an auth rejection, or a permanent error.
-    async fn send_once(&self, url: &str, request_parts: &ApnsRequestParts) -> SendAttemptResult {
-        self.send_once_with_transport_retry_config(url, request_parts, &RetryConfig::transport())
-            .await
-    }
-
-    async fn send_once_with_transport_retry_config(
-        &self,
-        url: &str,
-        request_parts: &ApnsRequestParts,
-        transport_retry: &RetryConfig,
-    ) -> SendAttemptResult {
-        // Mint/read the JWT via the shared cache. A transient acquisition
-        // failure (none for APNs's pure-CPU signing today, but the shared
-        // classification allows it) maps to a retriable attempt.
-        let token = match self.token_cache.get().await {
-            Ok(t) => t,
-            Err(e) => return e.into_send_attempt(),
-        };
-
-        let response = match retry::with_transport_retry(
-            transport_retry,
-            "APNs",
-            || async {
-                self.build_request(url, token.as_str(), request_parts)
-                    .send()
-                    .await
-                    // Strip the URL (which embeds the device token) before the
-                    // error can reach any log sink downstream (issue #172).
-                    .map_err(|e| Error::from(e).redact_transport_url())
-            },
-            &self.metrics,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => return SendAttemptResult::Permanent(e),
-        };
-
-        self.handle_response(response, token.as_str()).await
     }
 
     /// Check if the client is properly configured.
@@ -544,18 +441,12 @@ impl Provider for ApnsClient {
     }
 
     /// Send the configured content-free push notification.
-    ///
-    /// Retries transient failures (408, 429, 5xx) with exponential backoff.
-    async fn send(
-        &self,
-        device_token: Zeroizing<String>,
-        permit: Option<&mut BackoffPermit>,
-    ) -> Result<PushSendOutcome> {
+    async fn send(&self, device_token: &str) -> SendAttemptResult {
         // The immutable request template is built once with the client. The
         // device-token URL is a zeroizing buffer (issue #126); reqwest still
         // materializes the serialized body/headers into non-zeroized buffers it
         // owns, which is the accepted #126 posture (see build_request).
-        let url = device_token_url(self.base_url(), device_token.as_str());
+        let url = device_token_url(self.base_url(), device_token);
 
         debug!(
             payload_mode = %self.config.payload_mode,
@@ -565,24 +456,15 @@ impl Provider for ApnsClient {
             "Sending APNs notification"
         );
 
-        let retry_config = RetryConfig::default();
-        // Record one duration sample per logical push, measured across all
-        // retries, so `push_request_duration_seconds` counts notifications
-        // rather than HTTP attempts (issue #168). Per-attempt HTTP status is
-        // still recorded in handle_response.
-        let start = Instant::now();
-        let result = retry::with_retry(
-            &retry_config,
-            "APNs",
-            || self.send_once(url.as_str(), &self.request_parts),
-            permit,
-            self.metrics.clone(),
-        )
-        .await;
-        self.metrics
-            .observe_push_duration("apns", start.elapsed().as_secs_f64());
-
-        result
+        let token = match self.token_cache.get().await {
+            Ok(token) => token,
+            Err(error) => return error.into_send_attempt(),
+        };
+        let request = self.build_request(&url, &token, &self.request_parts);
+        match request.send().await {
+            Ok(response) => self.handle_response(response, &token).await,
+            Err(error) => SendAttemptResult::without_answer(error),
+        }
     }
 }
 
@@ -629,7 +511,7 @@ impl ApnsClient {
             .map(|minted| minted.token)
             .map_err(|e| match e {
                 TokenAcquisitionError::Permanent(err) => err,
-                TokenAcquisitionError::Retriable { .. } => {
+                TokenAcquisitionError::Retriable(_) => {
                     Error::Apns("transient mint failure".to_string())
                 }
             })
@@ -639,7 +521,7 @@ impl ApnsClient {
     async fn get_token(&self) -> Result<Zeroizing<String>> {
         self.token_cache.get().await.map_err(|e| match e {
             TokenAcquisitionError::Permanent(err) => err,
-            TokenAcquisitionError::Retriable { .. } => {
+            TokenAcquisitionError::Retriable(_) => {
                 Error::Apns("transient mint failure".to_string())
             }
         })
@@ -649,7 +531,7 @@ impl ApnsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_metrics::{counter_value, histogram_sample_count};
+    use crate::test_metrics::counter_value;
     use crate::test_support::LogCapture;
     use base64::Engine;
     use wiremock::matchers::{header, method, path_regex};
@@ -678,10 +560,6 @@ mod tests {
     fn request_json(request: &reqwest::Request) -> serde_json::Value {
         let body = request.body().and_then(reqwest::Body::as_bytes).unwrap();
         serde_json::from_slice(body).unwrap()
-    }
-
-    fn zeroizing_token(token: &str) -> Zeroizing<String> {
-        Zeroizing::new(token.to_owned())
     }
 
     #[test]
@@ -889,51 +767,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_once_returns_transport_error_after_connect_retries() {
-        let proxy_addr = {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let addr = listener.local_addr().unwrap();
-            drop(listener);
-            addr
-        };
-        let http_client = Client::builder()
-            .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).unwrap())
-            .connect_timeout(Duration::from_millis(50))
-            .timeout(Duration::from_millis(50))
-            .build()
-            .unwrap();
-        let mut client = ApnsClient::mock(test_config(), false);
-        client.http_client = http_client;
-        client
-            .seed_token(
-                "cached-token",
-                SystemTime::now() + Duration::from_secs(3600),
-            )
-            .await;
-        let retry_config = RetryConfig {
-            max_retries: 3,
-            initial_backoff: Duration::from_millis(1),
-            ..RetryConfig::default()
-        };
-
-        let request_parts = ApnsRequestParts::for_config(&client.config).unwrap();
-        let url = device_token_url(client.config.base_url(), "aabbccdd11223344");
-        let result = client
-            .send_once_with_transport_retry_config(url.as_str(), &request_parts, &retry_config)
-            .await;
-
-        // The propagated transport error must not carry the device-token URL
-        // (issue #172): the retry engine and send path both strip it.
-        let SendAttemptResult::Permanent(Error::Http(ref http_error)) = result else {
-            panic!("expected a permanent transport error, got {result:?}");
-        };
-        assert!(
-            !http_error.to_string().contains("aabbccdd11223344"),
-            "device token leaked into transport error: {http_error}"
-        );
-    }
-
-    #[tokio::test]
     async fn test_client_not_configured_when_disabled() {
         let config = ApnsConfig {
             enabled: false,
@@ -1033,113 +866,6 @@ mod tests {
         assert_eq!(body.reason, "BadDeviceToken");
     }
 
-    #[tokio::test]
-    async fn test_handle_response_records_per_attempt_status_not_duration() {
-        // Metric layering (issue #168): handle_response runs once per HTTP
-        // attempt and records only the per-attempt response-status counter.
-        // Per-logical-push duration is now recorded once in send(), so
-        // handle_response must NOT observe the duration histogram.
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let metrics = Metrics::new();
-        let mut client = ApnsClient::mock(test_config(), false);
-        client.metrics = metrics.clone();
-
-        let response = Client::new()
-            .post(format!("{}/3/device/{}", mock_server.uri(), "deadbeef1234"))
-            .send()
-            .await
-            .unwrap();
-
-        let result = client.handle_response(response, "test-token").await;
-
-        assert!(matches!(result, SendAttemptResult::Success(true)));
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_response_status_total",
-                &[("platform", "apns"), ("status", "200")]
-            ),
-            1.0
-        );
-        // No duration sample from handle_response — send() owns that now. The
-        // HistogramVec has no children until send() observes one, so the
-        // family is absent from the gathered output entirely.
-        assert!(
-            !metrics
-                .gather()
-                .iter()
-                .any(|family| { family.name() == "transponder_push_request_duration_seconds" }),
-            "handle_response must not observe the per-push duration histogram"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_send_records_one_duration_sample_per_logical_push_across_retries() {
-        // A logical push that succeeds after one 429 retry must record exactly
-        // one duration sample (issue #168) and two per-attempt status counts.
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(429))
-            .up_to_n_times(1)
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let metrics = Metrics::new();
-        let mut client = ApnsClient::mock(test_config(), true);
-        client.metrics = metrics.clone();
-        client.test_base_url = Some(mock_server.uri());
-        client
-            .seed_token("cached", SystemTime::now() + Duration::from_secs(3600))
-            .await;
-
-        let outcome = client
-            .send(zeroizing_token("aabbccdd11223344"), None)
-            .await
-            .unwrap();
-
-        assert_eq!(outcome, PushSendOutcome::Sent);
-        assert_eq!(
-            histogram_sample_count(
-                &metrics,
-                "transponder_push_request_duration_seconds",
-                &[("platform", "apns")]
-            ),
-            1,
-            "duration must be sampled once per logical push, not per attempt"
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_response_status_total",
-                &[("platform", "apns"), ("status", "429")]
-            ),
-            1.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_response_status_total",
-                &[("platform", "apns"), ("status", "200")]
-            ),
-            1.0
-        );
-    }
-
     async fn apns_400_result(reason: &str) -> SendAttemptResult {
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1225,86 +951,12 @@ mod tests {
         ));
     }
 
-    /// Drive `handle_response` against a mock server returning `status_code`
-    /// with an optional `retry-after` header, returning the classified result.
-    async fn apns_status_result(status_code: u16, retry_after: Option<&str>) -> SendAttemptResult {
-        let mock_server = MockServer::start().await;
-        let mut template = ResponseTemplate::new(status_code);
-        if let Some(value) = retry_after {
-            template = template.insert_header("retry-after", value);
-        }
-        Mock::given(method("POST"))
-            .and(path_regex(r"/3/device/[a-f0-9]+"))
-            .respond_with(template)
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let client = ApnsClient::mock(test_config(), false);
-        let response = Client::new()
-            .post(format!("{}/3/device/{}", mock_server.uri(), "deadbeef1234"))
-            .send()
-            .await
-            .unwrap();
-
-        client.handle_response(response, "test-token").await
-    }
-
-    #[tokio::test]
-    async fn test_handle_response_503_honors_retry_after_header() {
-        // A 503 with an explicit Retry-After must surface the provider's
-        // backpressure hint, not fall back to the default backoff.
-        let result = apns_status_result(503, Some("120")).await;
-        assert!(matches!(
-            result,
-            SendAttemptResult::Retriable {
-                status_code: 503,
-                retry_after: Some(delay),
-            } if delay == Duration::from_secs(120)
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_handle_response_500_without_retry_after_is_retriable_without_hint() {
-        // A 5xx without a Retry-After stays retriable but carries no hint,
-        // preserving the default exponential-backoff behavior.
-        let result = apns_status_result(500, None).await;
-        assert!(matches!(
-            result,
-            SendAttemptResult::Retriable {
-                status_code: 500,
-                retry_after: None,
-            }
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_handle_response_429_honors_retry_after_header() {
-        let result = apns_status_result(429, Some("30")).await;
-        assert!(matches!(
-            result,
-            SendAttemptResult::Retriable {
-                status_code: 429,
-                retry_after: Some(delay),
-            } if delay == Duration::from_secs(30)
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_handle_response_408_is_retriable() {
-        let result = apns_status_result(408, None).await;
-        assert!(matches!(
-            result,
-            SendAttemptResult::Retriable {
-                status_code: 408,
-                retry_after: None,
-            }
-        ));
-    }
-
     #[tokio::test]
     async fn test_handle_response_unexpected_status_is_permanent_error() {
-        let result = apns_status_result(404, None).await;
+        let client = ApnsClient::mock(test_config(), false);
+        let result = client
+            .handle_response(rejection(404, "BadPath"), "jwt")
+            .await;
         assert!(matches!(
             result,
             SendAttemptResult::Permanent(Error::Apns(ref message))
@@ -1547,10 +1199,8 @@ mod tests {
 
         assert!(matches!(
             result,
-            SendAttemptResult::Retriable {
-                status_code: 429,
-                retry_after: Some(delay)
-            } if delay == Duration::from_secs(2)
+            SendAttemptResult::Retriable(ref failure)
+                if failure.is_throttled() && failure.retry_after == Some(Duration::from_secs(2))
         ));
         assert_eq!(
             client.cached_token_value().await.as_deref(),

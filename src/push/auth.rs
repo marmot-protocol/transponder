@@ -25,7 +25,7 @@ use tracing::debug;
 use zeroize::Zeroizing;
 
 use crate::error::Error;
-use crate::push::retry::SendAttemptResult;
+use crate::push::retry::{SendAttemptResult, TemporaryFailure};
 
 /// A freshly minted provider credential and the time it should be evicted
 /// from the cache.
@@ -49,13 +49,7 @@ pub(crate) enum TokenAcquisitionError {
     /// Configuration, credential, or non-retriable provider rejection.
     Permanent(Error),
     /// Transient endpoint or transport failure.
-    Retriable {
-        /// The HTTP status that triggered the failure (0 for transport
-        /// errors that never produced a response).
-        status_code: u16,
-        /// Optional provider-supplied backpressure hint.
-        retry_after: Option<Duration>,
-    },
+    Retriable(TemporaryFailure),
 }
 
 impl TokenAcquisitionError {
@@ -68,13 +62,7 @@ impl TokenAcquisitionError {
     pub(crate) fn into_send_attempt(self) -> SendAttemptResult {
         match self {
             Self::Permanent(error) => SendAttemptResult::Permanent(error),
-            Self::Retriable {
-                status_code,
-                retry_after,
-            } => SendAttemptResult::Retriable {
-                status_code,
-                retry_after,
-            },
+            Self::Retriable(failure) => SendAttemptResult::Retriable(failure),
         }
     }
 }
@@ -135,8 +123,7 @@ const MINT_FAILURE_COOLDOWN: Duration = Duration::from_millis(100);
 
 struct RecentMintFailure {
     retry_at: Instant,
-    status_code: u16,
-    retry_after: Option<Duration>,
+    failure: TemporaryFailure,
 }
 
 impl<G> TokenCache<G> {
@@ -180,10 +167,7 @@ impl<G> TokenCache<G> {
             *failure = None;
             return None;
         }
-        Some(TokenAcquisitionError::Retriable {
-            status_code: current.status_code,
-            retry_after: current.retry_after,
-        })
+        Some(TokenAcquisitionError::Retriable(current.failure.clone()))
     }
 
     async fn mint_and_store(&self) -> Result<Zeroizing<String>, TokenAcquisitionError>
@@ -193,15 +177,10 @@ impl<G> TokenCache<G> {
         let minted = match self.generator.mint().await {
             Ok(minted) => minted,
             Err(error) => {
-                if let TokenAcquisitionError::Retriable {
-                    status_code,
-                    retry_after,
-                } = &error
-                {
+                if let TokenAcquisitionError::Retriable(failure) = &error {
                     *self.recent_failure.lock().await = Some(RecentMintFailure {
                         retry_at: Instant::now() + MINT_FAILURE_COOLDOWN,
-                        status_code: *status_code,
-                        retry_after: *retry_after,
+                        failure: failure.clone(),
                     });
                 }
                 return Err(error);
@@ -271,7 +250,7 @@ impl<G: AuthTokenGenerator> TokenCache<G> {
             return match self.mint_and_store().await {
                 // Re-read after the mint: the earlier clone may have expired
                 // or been invalidated by a concurrent provider rejection.
-                Err(error @ TokenAcquisitionError::Retriable { .. }) => {
+                Err(error @ TokenAcquisitionError::Retriable(_)) => {
                     self.read_valid().await.ok_or(error)
                 }
                 result => result,
@@ -326,6 +305,7 @@ impl<G> TokenCache<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::StatusCode;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
@@ -341,6 +321,14 @@ mod tests {
         fail_first: u32,
         retriable_failure: bool,
         ttl: Duration,
+    }
+
+    fn unavailable() -> TemporaryFailure {
+        TemporaryFailure {
+            status: Some(StatusCode::SERVICE_UNAVAILABLE),
+            retry_after: Some(Duration::from_secs(5)),
+            error: "unavailable".to_string(),
+        }
     }
 
     impl StubGenerator {
@@ -368,10 +356,7 @@ mod tests {
             let n = self.mints.fetch_add(1, Ordering::SeqCst) + 1;
             if n <= self.fail_first {
                 if self.retriable_failure {
-                    return Err(TokenAcquisitionError::Retriable {
-                        status_code: 503,
-                        retry_after: Some(Duration::from_secs(5)),
-                    });
+                    return Err(TokenAcquisitionError::Retriable(unavailable()));
                 }
                 return Err(TokenAcquisitionError::permanent(Error::Fcm(format!(
                     "mint failure {n}"
@@ -650,6 +635,27 @@ mod tests {
         assert_eq!(mints.load(Ordering::SeqCst), 2);
     }
 
+    /// Otherwise every push that needs a credential would ask for one.
+    #[tokio::test(start_paused = true)]
+    async fn a_temporary_failure_holds_for_all_for_a_moment() {
+        let mut generator = StubGenerator::new();
+        generator.fail_first = 1;
+        generator.retriable_failure = true;
+        let mints = generator.mints.clone();
+        let cache = TokenCache::new(generator);
+
+        for _ in 0..2 {
+            assert!(matches!(
+                cache.get().await,
+                Err(TokenAcquisitionError::Retriable(failure)) if failure == unavailable()
+            ));
+        }
+        assert_eq!(mints.load(Ordering::SeqCst), 1);
+
+        tokio::time::advance(MINT_FAILURE_COOLDOWN).await;
+        assert_eq!(cache.get().await.unwrap().as_str(), "token-2");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_proactive_refresh_retriable_failure_reuses_valid_cached_token() {
         let mut generator = StubGenerator::new();
@@ -716,10 +722,7 @@ mod tests {
 
         assert!(matches!(
             refresher.await.unwrap(),
-            Err(TokenAcquisitionError::Retriable {
-                status_code: 503,
-                retry_after: Some(delay),
-            }) if delay == Duration::from_secs(5)
+            Err(TokenAcquisitionError::Retriable(failure)) if failure == unavailable()
         ));
         assert!(cache.read_valid().await.is_none());
     }
@@ -746,10 +749,7 @@ mod tests {
 
         assert!(matches!(
             refresher.await.unwrap(),
-            Err(TokenAcquisitionError::Retriable {
-                status_code: 503,
-                retry_after: Some(delay),
-            }) if delay == Duration::from_secs(5)
+            Err(TokenAcquisitionError::Retriable(failure)) if failure == unavailable()
         ));
         assert_eq!(cache.cached_token_value().await, None);
     }
@@ -836,16 +836,10 @@ mod tests {
             SendAttemptResult::Permanent(Error::Apns(_))
         ));
 
-        let retriable = TokenAcquisitionError::Retriable {
-            status_code: 503,
-            retry_after: Some(Duration::from_secs(5)),
-        };
+        let retriable = TokenAcquisitionError::Retriable(unavailable());
         assert!(matches!(
             retriable.into_send_attempt(),
-            SendAttemptResult::Retriable {
-                status_code: 503,
-                retry_after: Some(delay),
-            } if delay == Duration::from_secs(5)
+            SendAttemptResult::Retriable(failure) if failure == unavailable()
         ));
     }
 }

@@ -38,7 +38,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
 
     /// HTTP request error.
-    #[error("HTTP error: {0}")]
+    #[error("HTTP error: {}", with_causes(.0))]
     Http(#[from] reqwest::Error),
 
     /// JSON serialization/deserialization error.
@@ -74,6 +74,14 @@ impl Error {
             other => other,
         }
     }
+}
+
+/// An error followed by its causes. `reqwest` says only that a request failed,
+/// and not, for example, that the name of the server could not be resolved.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let causes = std::iter::successors(Some(error), |error| error.source());
+    let causes: Vec<_> = causes.map(ToString::to_string).collect();
+    causes.join(": ")
 }
 
 /// Result type alias using our Error type.

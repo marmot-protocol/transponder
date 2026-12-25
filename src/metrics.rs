@@ -137,7 +137,7 @@ pub struct Metrics {
     pub push_retries_total: IntCounterVec,
 
     // === Push Client Metrics ===
-    /// Duration of push notification requests in seconds.
+    /// Time from accepting a push to its end, including all waits.
     pub push_request_duration_seconds: HistogramVec,
 
     /// Total number of push responses by status code.
@@ -495,10 +495,9 @@ impl Metrics {
             push_request_duration_seconds: definitions.add(HistogramVec::new(
                 HistogramOpts::new(
                     "transponder_push_request_duration_seconds",
-                    "Duration of push notification requests in seconds",
+                    "Seconds from accepting a push to its end, including all waits",
                 )
-                // A logical push includes retry backoff, which for FCM can run to
-                // the five-minute delivery deadline.
+                // A push is given up when it is five minutes old.
                 .buckets(vec![
                     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
                     300.0,

@@ -5,14 +5,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// Accumulated hard-failure score after which a provider is reported as not
 /// delivering (see [`DeliveryHealth`]).
 ///
-/// "Hard" failures are outcomes indicating the provider itself is refusing or
-/// failing requests: permanent send errors (which include authentication
-/// rejections such as a revoked APNs signing key or an expired FCM service
-/// account) and exhausted retry budgets. Invalid device tokens do NOT count —
-/// a definitive invalid-token verdict proves the provider authenticated and
-/// processed the request. The threshold trades detection speed against
-/// flapping: five hard failures without enough processed requests to decay the
-/// score is a sustained outage signal, not an isolated transient blip.
+/// "Hard" failures are requests that the provider itself refused or failed:
+/// permanent send errors (which include authentication rejections such as a
+/// revoked APNs signing key or an expired FCM service account), server errors
+/// and missing connections. Each try counts, also when the push gets another
+/// one. Otherwise an outage would show only once the pushes are given up, which
+/// takes minutes. Being throttled or asked to sign in again does NOT count,
+/// because it proves the provider is reachable. Invalid device tokens do NOT
+/// count either — a definitive invalid-token verdict proves the provider
+/// authenticated and processed the request. The threshold trades detection
+/// speed against flapping: five hard failures without enough processed requests
+/// to decay the score is a sustained outage signal, not an isolated transient
+/// blip.
 pub(super) const DELIVERY_FAILURE_STREAK_THRESHOLD: u32 = 9;
 
 /// Maximum retained failure score.
@@ -51,7 +55,7 @@ impl DeliveryHealth {
             });
     }
 
-    /// Record a hard send failure (permanent error or exhausted retries).
+    /// Record that the provider refused or failed a request.
     ///
     /// Caps the score so an arbitrarily long outage cannot wrap it or make
     /// recovery time grow with the outage duration.
