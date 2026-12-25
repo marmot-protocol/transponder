@@ -1,12 +1,15 @@
 //! Server startup, event loop, and operational wiring.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use nostr_sdk::prelude::*;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
-use tokio_util::task::TaskTracker;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
+use tokio::time::sleep;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
@@ -18,7 +21,9 @@ use crate::nostr::client::RelayClient;
 use crate::nostr::events::EventProcessor;
 use crate::push::PushDispatcher;
 use crate::server::HealthServer;
-use crate::shutdown::{ShutdownHandler, ShutdownTrigger};
+use crate::shutdown::{
+    ShutdownHandler, ShutdownReason, force_quit_on_next_signal, graceful_shutdown,
+};
 
 /// Cadence of the background relay-status refresh.
 ///
@@ -30,187 +35,32 @@ use crate::shutdown::{ShutdownHandler, ShutdownTrigger};
 /// periods (10s+) while enumerating the relay pool rarely.
 const RELAY_STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How often [`clean_up`] does its work.
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+
 /// First retry delay after a kind 10050 inbox relay list reached no relay.
 const INBOX_RELAY_PUBLISH_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Upper bound on the kind 10050 publication retry delay.
 const INBOX_RELAY_PUBLISH_RETRY_MAX_DELAY: Duration = Duration::from_secs(30 * 60);
 
-/// Number of permits to use for the event-processing semaphore.
+/// Process the events in the queue, at most `max_concurrent` at a time.
 ///
-/// Bounds total in-flight gift-wrap unwrap (ECDH) work. Load-time config
-/// validation rejects zero, so this preserves the operator's configured cap.
-#[must_use]
-/// Outcome of racing relay startup against a shutdown signal.
-#[derive(Debug)]
-enum StartupOutcome<T, S> {
-    /// Startup finished; carries the connect result.
-    Connected(T),
-    /// A shutdown signal arrived before startup finished; carries the signal
-    /// future's output (e.g. the [`crate::shutdown::ShutdownReason`]).
-    ShutdownRequested(S),
-}
-
-/// Awaits a startup future while remaining responsive to a shutdown signal.
+/// While that many are in progress, no event leaves the queue. The queue fills,
+/// and relays are read more slowly.
 ///
-/// The signal future must already have its SIGTERM/SIGINT handlers installed
-/// *before* the startup work is awaited, so a signal that arrives while waiting
-/// for relay connections exits promptly instead of being ignored until the
-/// connect timeout elapses. Shutdown is preferred (`biased`) so a signal that is
-/// already pending wins over a startup future that resolves in the same poll.
-async fn run_startup_or_shutdown<T, S, StartupFut, SignalFut>(
-    startup: StartupFut,
-    signal_fut: SignalFut,
-) -> StartupOutcome<T, S>
-where
-    StartupFut: std::future::Future<Output = T>,
-    SignalFut: std::future::Future<Output = S>,
-{
-    tokio::select! {
-        biased;
-
-        reason = signal_fut => StartupOutcome::ShutdownRequested(reason),
-        result = startup => StartupOutcome::Connected(result),
-    }
-}
-
-/// Map how shutdown was initiated to the process exit result.
-///
-/// A signal-initiated stop is a clean exit. An internally triggered stop means
-/// a supervised critical task failed; exiting non-zero makes orchestrators
-/// with on-failure restart policies reschedule the process instead of
-/// treating the stop as intentional.
-fn shutdown_result(reason: crate::shutdown::ShutdownReason) -> Result<()> {
-    match reason {
-        crate::shutdown::ShutdownReason::Signal => Ok(()),
-        crate::shutdown::ShutdownReason::InternalTrigger => Err(anyhow::anyhow!(
-            "shutting down after a critical task failure"
-        )),
-    }
-}
-
-async fn acquire_event_processing_permit_or_shutdown(
-    semaphore: Arc<Semaphore>,
-    shutdown: &mut watch::Receiver<bool>,
-) -> Option<OwnedSemaphorePermit> {
-    // Prefer shutdown over newly available capacity so teardown does not admit
-    // more event-processing work after a shutdown signal is visible.
-    tokio::select! {
-        biased;
-
-        _ = shutdown.changed() => {
-            debug!("Event processor shutting down before permit acquisition");
-            None
-        },
-        permit = semaphore.acquire_owned() => permit.ok(),
-    }
-}
-
-/// Why the event-consumer loop exited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EventLoopExit {
-    /// The loop observed the shutdown signal; expected during teardown.
-    ShutdownRequested,
-    /// The relay event queue closed while the process was supposed to keep
-    /// running; unexpected, must tear the process down.
-    ChannelClosed,
-}
-
-/// Map an event-loop exit to a supervision result.
-///
-/// A shutdown-signal exit is the expected teardown path; a channel close means
-/// event processing silently died and, left alone, the process would become a
-/// zombie that reports healthy while handling zero events (#151).
-fn event_loop_exit_to_supervision_result(
-    exit: EventLoopExit,
-) -> std::result::Result<(), &'static str> {
-    match exit {
-        EventLoopExit::ShutdownRequested => Ok(()),
-        EventLoopExit::ChannelClosed => Err("relay event queue closed"),
-    }
-}
-
-/// Trigger a process-wide shutdown when a critical task fails.
-///
-/// Expected exits pass `Ok(())` and are left alone. Any `Err` means a task the
-/// process cannot live without (health server, event loop) died while the rest
-/// of the process kept running; triggering shutdown makes the process exit so
-/// the orchestrator restarts it instead of leaving a zombie.
-fn supervise_critical_task<E: std::fmt::Display>(
-    task: &'static str,
-    result: std::result::Result<(), E>,
-    shutdown_trigger: &ShutdownTrigger,
-) {
-    if let Err(error) = result {
-        error!(task, error = %error, "Critical task exited unexpectedly; triggering shutdown");
-        shutdown_trigger.trigger();
-    }
-}
-
-/// Await a spawned critical task and trigger shutdown if it fails, panics, or
-/// is cancelled.
-async fn supervise_critical_task_handle<E: std::fmt::Display>(
-    task: &'static str,
-    handle: tokio::task::JoinHandle<std::result::Result<(), E>>,
-    shutdown_trigger: ShutdownTrigger,
-) {
-    match handle.await {
-        Ok(result) => supervise_critical_task(task, result, &shutdown_trigger),
-        Err(error) => {
-            error!(
-                task,
-                task_panic = error.is_panic(),
-                task_cancelled = error.is_cancelled(),
-                "Critical task join failed; triggering shutdown"
-            );
-            shutdown_trigger.trigger();
-        }
-    }
-}
-
-/// Process queued relay events with bounded concurrency.
-///
-/// Each event is processed in its own task spawned onto `event_tasks`, gated
-/// by a semaphore that caps total in-flight gift-wrap unwrap (ECDH) work, so a
-/// flood cannot spawn unbounded crypto tasks. An owned permit is acquired
-/// BEFORE spawning and dropped when the spawned task finishes; when the budget
-/// is exhausted the loop awaits a free permit, the queue fills, and relays are
-/// read more slowly. The loop stays responsive to shutdown signals throughout.
-///
-/// Spawning through the [`TaskTracker`] keeps in-flight unwrap work joinable:
-/// [`staged_teardown`] waits for these tasks before draining the push
-/// dispatcher, so notifications mid-unwrap at shutdown are delivered instead
-/// of aborted (#84, #173).
-async fn run_event_loop(
+/// Each event has a task in `event_tasks`, so that [`tear_down`] can wait for
+/// those in progress. Their notifications are still sent (#84, #173).
+async fn handle_events(
     mut events: mpsc::Receiver<Event>,
-    mut shutdown: watch::Receiver<bool>,
-    event_semaphore: Arc<Semaphore>,
     processor: Arc<EventProcessor>,
     event_tasks: TaskTracker,
+    max_concurrent: usize,
     metrics: Metrics,
-) -> EventLoopExit {
+) -> Result<Infallible> {
+    let permits = Arc::new(Semaphore::new(max_concurrent));
     loop {
-        let event = tokio::select! {
-            _ = shutdown.changed() => {
-                info!("Event processor shutting down");
-                return EventLoopExit::ShutdownRequested;
-            }
-            event = events.recv() => match event {
-                Some(event) => event,
-                None => return EventLoopExit::ChannelClosed,
-            },
-        };
-
-        // Acquire a permit before spawning so total in-flight unwrap work stays
-        // bounded. `None` means shutdown won while waiting (or the semaphore
-        // closed, which never happens here), so intentionally drop this event.
-        let Some(permit) = acquire_event_processing_permit_or_shutdown(
-            Arc::clone(&event_semaphore),
-            &mut shutdown,
-        )
-        .await
-        else {
-            return EventLoopExit::ShutdownRequested;
-        };
+        let permit = Arc::clone(&permits).acquire_owned().await?;
+        let event = events.recv().await.context("Relay event queue closed")?;
 
         let processor = processor.clone();
         let task_metrics = metrics.clone();
@@ -238,83 +88,46 @@ async fn run_event_loop(
     }
 }
 
-async fn run_periodic_cleanup(
-    mut shutdown: watch::Receiver<bool>,
-    event_processor: Arc<EventProcessor>,
-) -> std::result::Result<(), &'static str> {
-    let period = std::time::Duration::from_secs(60);
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
+/// Drop what is no longer needed to recognize duplicates and to limit rates.
+async fn clean_up(event_processor: Arc<EventProcessor>) -> Result<Infallible> {
     loop {
-        tokio::select! {
-            biased;
-
-            changed = shutdown.changed() => {
-                return changed
-                    .map(|_| ())
-                    .map_err(|_| "shutdown channel closed before cleanup task observed shutdown");
-            }
-            _ = interval.tick() => {
-                event_processor.cleanup().await;
-            }
-        }
+        sleep(CLEANUP_INTERVAL).await;
+        event_processor.cleanup().await;
     }
 }
 
-async fn run_relay_status_refresher(
-    mut shutdown: watch::Receiver<bool>,
-    relay_client: Arc<RelayClient>,
-) -> std::result::Result<(), &'static str> {
-    let mut interval = tokio::time::interval(RELAY_STATUS_REFRESH_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        tokio::select! {
-            biased;
-
-            changed = shutdown.changed() => {
-                return changed
-                    .map(|_| ())
-                    .map_err(|_| "shutdown channel closed before relay status refresher observed shutdown");
-            }
-            _ = interval.tick() => {
-                relay_client.refresh_status().await;
-            }
-        }
-    }
-}
-
-async fn finish_relay_startup(
-    relay_client: Arc<RelayClient>,
-    public_key: PublicKey,
-    shutdown: watch::Receiver<bool>,
-) -> Result<()> {
+/// Connect to the relays and subscribe to the triggers for `public_key`. Then
+/// keep the cached relay status current.
+async fn run_relays(relay_client: Arc<RelayClient>, public_key: PublicKey) -> Result<Infallible> {
+    relay_client
+        .connect()
+        .await
+        .context("Failed to connect to relays")?;
     relay_client
         .subscribe(public_key)
         .await
         .context("Failed to subscribe to events")?;
+    info!("Transponder running");
 
-    std::mem::drop(tokio::spawn(publish_inbox_relays_with_retry(
-        relay_client,
-        shutdown,
-        INBOX_RELAY_PUBLISH_RETRY_DELAY,
-    )));
+    // This reads what relays answer. If it panics, that must not stop the server,
+    // so it has a task of its own.
+    let publication =
+        publish_inbox_relays_with_retry(relay_client.clone(), INBOX_RELAY_PUBLISH_RETRY_DELAY);
+    let _publication = AbortOnDropHandle::new(tokio::spawn(publication));
 
-    Ok(())
+    loop {
+        relay_client.refresh_status().await;
+        sleep(RELAY_STATUS_REFRESH_INTERVAL).await;
+    }
 }
 
 /// Advertise the kind 10050 inbox relay list, retrying with capped backoff
-/// until a relay accepts it or shutdown begins.
+/// until a relay accepts it.
 ///
 /// Clients without a relay hint route triggers by this list, so a list that
 /// no relay accepted at startup must not wait for the next restart. Only the
 /// first failure is reported at `ERROR` (and so to GlitchTip).
-async fn publish_inbox_relays_with_retry(
-    relay_client: Arc<RelayClient>,
-    mut shutdown: watch::Receiver<bool>,
-    initial_delay: Duration,
-) {
+async fn publish_inbox_relays_with_retry(relay_client: Arc<RelayClient>, initial_delay: Duration) {
     let mut delay = initial_delay;
     for attempt in 1u32.. {
         match relay_client.publish_inbox_relays().await {
@@ -326,13 +139,40 @@ async fn publish_inbox_relays_with_retry(
                 warn!(error = %error, attempt, "Failed to publish inbox relay list; retrying");
             }
         }
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            () = tokio::time::sleep(delay) => {}
-        }
+        sleep(delay).await;
         delay = delay
             .saturating_mul(2)
             .min(INBOX_RELAY_PUBLISH_RETRY_MAX_DELAY);
+    }
+}
+
+/// Wait until the server has to stop. That is an error unless a signal asks for it.
+///
+/// `tasks` are those the server cannot do without. If one of them ends, the server
+/// would look alive and do nothing (#151). With an error, the orchestrator starts
+/// it again.
+async fn wait_for_stop(
+    tasks: &mut JoinSet<Result<Infallible>>,
+    shutdown: &ShutdownHandler,
+) -> Result<()> {
+    tokio::select! {
+        // A failure counts even if a signal comes at the same moment.
+        biased;
+
+        Some(ended) = tasks.join_next() => {
+            force_quit_on_next_signal();
+            Err(match ended {
+                Ok(Err(error)) => error,
+                // The panic itself was reported when it happened.
+                Err(_) => anyhow!("A critical task panicked"),
+            })
+        }
+        reason = shutdown.wait_for_signal_or_trigger() => match reason {
+            ShutdownReason::Signal => Ok(()),
+            ShutdownReason::InternalTrigger => {
+                Err(anyhow!("shutting down after a critical task failure"))
+            }
+        },
     }
 }
 
@@ -340,31 +180,23 @@ async fn publish_inbox_relays_with_retry(
 ///
 /// The stage order is load-bearing (#173, #84):
 ///
-/// 1. Join the event loop. The shutdown watch has already fired, so it stops
-///    admitting events; joining it guarantees no new processing task can be
-///    spawned after the tracker is closed.
-/// 2. Close and drain the task tracker. In-flight gift-wrap unwraps run to
-///    completion and their `dispatch()` calls are still accepted, because the
-///    push queues are still open.
+/// 1. Stop `tasks`. After that, no new event starts to be processed.
+/// 2. Wait for the events in progress. Their `dispatch()` calls are still
+///    accepted, because the push queues are still open.
 /// 3. Drain the push dispatcher. `wait_for_completion` closes the queues, after
 ///    which they reject pushes, so it must run only after every producer above
 ///    is quiesced.
 /// 4. Disconnect relays. Nothing has read their events since step 1.
-/// 5. Join the remaining supervised tasks (health server, cleanup, relay
-///    status refresher).
 ///
 /// The caller bounds the whole sequence with the configured shutdown timeout
-/// via [`crate::shutdown::graceful_shutdown`].
-async fn staged_teardown(
-    event_handle: tokio::task::JoinHandle<()>,
+/// via [`graceful_shutdown`].
+async fn tear_down(
+    mut tasks: JoinSet<Result<Infallible>>,
     event_tasks: TaskTracker,
     push_dispatcher: Arc<PushDispatcher>,
     relay_client: Arc<RelayClient>,
-    health_handle: tokio::task::JoinHandle<()>,
-    cleanup_handle: tokio::task::JoinHandle<()>,
-    status_refresh_handle: tokio::task::JoinHandle<()>,
 ) {
-    let _ = event_handle.await;
+    tasks.shutdown().await;
 
     event_tasks.close();
     event_tasks.wait().await;
@@ -374,8 +206,6 @@ async fn staged_teardown(
     if let Err(e) = relay_client.disconnect().await {
         warn!(error = %e, "Error disconnecting from relays");
     }
-
-    let _ = tokio::join!(health_handle, cleanup_handle, status_refresh_handle);
 }
 
 /// Bring the server up and run until shutdown.
@@ -446,8 +276,7 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
     }
 
     // Create the event processor with configured replay protection and rate
-    // limiting. Constructed before any relay network work so the event
-    // consumer can start before the first subscription (see below).
+    // limiting.
     let rate_limit_config =
         crate::nostr::events::TokenRateLimitConfig::from_server_config(&config.server);
     let replay_config =
@@ -491,209 +320,50 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         .await
         .context("Failed to start health server")?;
 
-    // Serve under supervision: a runtime health-server failure triggers global
-    // shutdown so the orchestrator restarts the process instead of leaving it
-    // running with no external health signal.
-    let health_shutdown = shutdown.subscribe();
-    let health_trigger = shutdown.trigger_handle();
-    let health_task =
-        tokio::spawn(async move { health_server.serve(health_listener, health_shutdown).await });
-    let health_handle = tokio::spawn(supervise_critical_task_handle(
-        "health server",
-        health_task,
-        health_trigger,
-    ));
-
-    // Connect to relays, but bail out immediately if a shutdown signal (or an
-    // internal trigger from a supervised task) arrives while we are still
-    // waiting for the first relay to connect.
-    match run_startup_or_shutdown(
-        relay_client.connect(),
-        shutdown.wait_for_signal_or_trigger(),
-    )
-    .await
-    {
-        StartupOutcome::Connected(result) => {
-            result.context("Failed to connect to relays")?;
-        }
-        StartupOutcome::ShutdownRequested(reason) => {
-            info!("Shutdown signal received during startup; stopping before relay connection");
-            crate::shutdown::graceful_shutdown(
-                || async {
-                    if let Err(e) = relay_client.disconnect().await {
-                        warn!(error = %e, "Error disconnecting from relays during startup shutdown");
-                    }
-                    let _ = health_handle.await;
-                },
-                config.server.shutdown_timeout_secs,
-            )
-            .await;
-            info!("Transponder stopped");
-            return shutdown_result(reason);
-        }
-    }
-
-    // Spawn the event consumer before `subscribe()` so the first live event is
-    // processed at once.
-    //
-    // The loop runs under supervision: an unexpected exit (event queue closed)
-    // triggers global shutdown instead of leaving a zombie process that reports
-    // healthy while processing nothing.
-    let event_semaphore = Arc::new(Semaphore::new(
-        config.server.max_concurrent_event_processing,
-    ));
+    let mut tasks = JoinSet::new();
     let event_tasks = TaskTracker::new();
-    let event_shutdown = shutdown.subscribe();
-    let event_trigger = shutdown.trigger_handle();
-    let event_task = {
-        let processor = event_processor.clone();
-        let event_tasks = event_tasks.clone();
-        let event_metrics = metrics.clone();
-        tokio::spawn(async move {
-            let exit = run_event_loop(
-                events,
-                event_shutdown,
-                event_semaphore,
-                processor,
-                event_tasks,
-                event_metrics,
-            )
-            .await;
-            event_loop_exit_to_supervision_result(exit)
-        })
-    };
-    let event_handle = tokio::spawn(supervise_critical_task_handle(
-        "event loop",
-        event_task,
-        event_trigger,
-    ));
-
-    // Finish relay startup, but keep a shutdown listener registered across the
-    // subscribe and inbox-relay publication awaits. If a signal arrives here,
-    // the event loop and health server are already running, so use the normal
-    // staged teardown to drain any work admitted while startup was completing.
-    match run_startup_or_shutdown(
-        finish_relay_startup(
-            relay_client.clone(),
-            keys.public_key(),
-            shutdown.subscribe(),
-        ),
-        shutdown.wait_for_signal_or_trigger(),
-    )
-    .await
-    {
-        StartupOutcome::Connected(result) => {
-            if let Err(error) = result {
-                crate::shutdown::graceful_shutdown(
-                    || {
-                        staged_teardown(
-                            event_handle,
-                            event_tasks,
-                            push_dispatcher,
-                            relay_client,
-                            health_handle,
-                            tokio::spawn(async {}),
-                            tokio::spawn(async {}),
-                        )
-                    },
-                    config.server.shutdown_timeout_secs,
-                )
-                .await;
-                return Err(error);
-            }
-        }
-        StartupOutcome::ShutdownRequested(reason) => {
-            info!("Shutdown signal received during relay startup; stopping before run loop");
-            crate::shutdown::graceful_shutdown(
-                || {
-                    staged_teardown(
-                        event_handle,
-                        event_tasks,
-                        push_dispatcher,
-                        relay_client,
-                        health_handle,
-                        tokio::spawn(async {}),
-                        tokio::spawn(async {}),
-                    )
-                },
-                config.server.shutdown_timeout_secs,
-            )
-            .await;
-            info!("Transponder stopped");
-            return shutdown_result(reason);
-        }
+    if let Some(listener) = health_listener {
+        tasks.spawn(health_server.serve(listener));
     }
-
-    // Start periodic cleanup task
-    let cleanup_shutdown = shutdown.subscribe();
-    let event_processor_cleanup = event_processor.clone();
-    let cleanup_trigger = shutdown.trigger_handle();
-    let cleanup_task = tokio::spawn(run_periodic_cleanup(
-        cleanup_shutdown,
-        event_processor_cleanup,
+    tasks.spawn(handle_events(
+        events,
+        event_processor.clone(),
+        event_tasks.clone(),
+        config.server.max_concurrent_event_processing,
+        metrics,
     ));
-    let cleanup_handle = tokio::spawn(supervise_critical_task_handle(
-        "cleanup task",
-        cleanup_task,
-        cleanup_trigger,
-    ));
+    tasks.spawn(clean_up(event_processor));
+    tasks.spawn(run_relays(relay_client.clone(), keys.public_key()));
 
-    // Start the background relay-status refresher. After startup it is the
-    // only writer of the cached relay status (and the relays_connected
-    // gauges): `/ready` and other readers consume the snapshot without
-    // recomputing it, so unauthenticated probes cannot drive lock or gauge
-    // churn (see RelayClient::refresh_status).
-    let status_refresh_shutdown = shutdown.subscribe();
-    let status_refresh_client = relay_client.clone();
-    let status_refresh_trigger = shutdown.trigger_handle();
-    let status_refresh_task = tokio::spawn(run_relay_status_refresher(
-        status_refresh_shutdown,
-        status_refresh_client,
-    ));
-    let status_refresh_handle = tokio::spawn(supervise_critical_task_handle(
-        "relay status refresher",
-        status_refresh_task,
-        status_refresh_trigger,
-    ));
-
-    info!("Transponder running");
-
-    // Wait for a shutdown signal or an internal trigger from a supervised
-    // task (health-server failure, event queue close).
-    let shutdown_reason = shutdown.wait_for_signal_or_trigger().await;
+    let result = wait_for_stop(&mut tasks, &shutdown).await;
 
     info!("Initiating graceful shutdown");
 
     // Wait for the full shutdown sequence under one deadline. If an early step
     // consumes the budget, `graceful_shutdown` drops the future and later cleanup
     // steps are skipped rather than extending the configured shutdown bound.
-    crate::shutdown::graceful_shutdown(
-        || {
-            staged_teardown(
-                event_handle,
-                event_tasks,
-                push_dispatcher,
-                relay_client,
-                health_handle,
-                cleanup_handle,
-                status_refresh_handle,
-            )
-        },
+    graceful_shutdown(
+        || tear_down(tasks, event_tasks, push_dispatcher, relay_client),
         config.server.shutdown_timeout_secs,
     )
     .await;
 
     info!("Transponder stopped");
-    shutdown_result(shutdown_reason)
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::{Platform, TokenPayload};
+    use crate::defaults::DEFAULT_DEDUP_RETENTION_SECS;
     use crate::nostr::events::EventProcessorBuilder;
+    use crate::test_support::{mock_apns, test_relay_config};
+    use nostr_sdk::local_relay::{LocalRelay, MockRelay};
     use std::io::Write;
     use tempfile::NamedTempFile;
     use tokio::net::TcpListener;
+    use tokio::time::timeout;
 
     fn startup_test_config(private_key: &str, health_bind_address: &str) -> AppConfig {
         let mut file = NamedTempFile::new().unwrap();
@@ -760,6 +430,8 @@ mod tests {
         // The log shows the error with its causes, and should not repeat itself.
         let logged = format!("{error:#}");
         assert_eq!(logged.matches(&address).count(), 1, "{logged}");
+        let reason = TcpListener::bind(&address).await.unwrap_err().to_string();
+        assert!(logged.contains(&reason), "{logged}");
     }
 
     #[tokio::test]
@@ -787,211 +459,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_semaphore_caps_in_flight_permits() {
-        let permits = 3;
-        let semaphore = Arc::new(Semaphore::new(permits));
+    async fn run_gives_up_if_no_relay_answers() {
+        let mut config = startup_test_config(&"11".repeat(32), "127.0.0.1:9");
+        config.health.enabled = false;
+        config.relays.connection_timeout_secs = 0;
 
-        // Acquire up to the cap; all succeed.
-        let p1 = Arc::clone(&semaphore).acquire_owned().await.unwrap();
-        let _p2 = Arc::clone(&semaphore).acquire_owned().await.unwrap();
-        let _p3 = Arc::clone(&semaphore).acquire_owned().await.unwrap();
-        assert_eq!(semaphore.available_permits(), 0);
+        // Nothing is in progress, so the shutdown must not take its full 10 seconds.
+        let result = timeout(Duration::from_secs(5), run(config)).await;
 
-        // No permit is available while the cap is reached.
-        assert!(Arc::clone(&semaphore).try_acquire_owned().is_err());
-
-        // Releasing one permit frees a slot for the next event.
-        drop(p1);
-        assert_eq!(semaphore.available_permits(), 1);
-        assert!(Arc::clone(&semaphore).try_acquire_owned().is_ok());
-    }
-
-    #[tokio::test]
-    async fn event_permit_wait_acquires_available_permit() {
-        let semaphore = Arc::new(Semaphore::new(1));
-        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
-
-        let permit =
-            acquire_event_processing_permit_or_shutdown(Arc::clone(&semaphore), &mut shutdown_rx)
-                .await
-                .expect("available permit should be acquired");
-
-        assert_eq!(semaphore.available_permits(), 0);
-        drop(permit);
-        assert_eq!(semaphore.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    async fn event_permit_wait_exits_when_shutdown_arrives() {
-        let semaphore = Arc::new(Semaphore::new(1));
-        let _held_permit = Arc::clone(&semaphore).acquire_owned().await.unwrap();
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-
-        let permit_wait =
-            acquire_event_processing_permit_or_shutdown(Arc::clone(&semaphore), &mut shutdown_rx);
-        tokio::pin!(permit_wait);
-
-        let pending_before_shutdown =
-            tokio::time::timeout(Duration::from_millis(10), &mut permit_wait).await;
-        assert!(pending_before_shutdown.is_err());
-
-        shutdown_tx.send(true).unwrap();
-
-        let result = tokio::time::timeout(Duration::from_secs(1), &mut permit_wait)
-            .await
-            .expect("shutdown should interrupt a saturated permit wait");
-
-        assert!(result.is_none());
-        assert_eq!(semaphore.available_permits(), 0);
-    }
-
-    #[tokio::test]
-    async fn periodic_cleanup_exits_cleanly_on_shutdown() {
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        shutdown_tx.send(true).unwrap();
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            run_periodic_cleanup(shutdown_rx, test_event_processor()),
-        )
-        .await
-        .expect("cleanup task must observe shutdown");
-
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn periodic_cleanup_reports_closed_shutdown_channel() {
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        drop(shutdown_tx);
-
-        let error = tokio::time::timeout(
-            Duration::from_secs(1),
-            run_periodic_cleanup(shutdown_rx, test_event_processor()),
-        )
-        .await
-        .expect("cleanup task must observe closed channel")
-        .expect_err("closed shutdown channel is unexpected");
-
-        assert!(error.contains("shutdown channel closed"));
-    }
-
-    #[tokio::test]
-    async fn relay_status_refresher_exits_cleanly_on_shutdown() {
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        shutdown_tx.send(true).unwrap();
-        let relay_client = Arc::new(
-            RelayClient::new(Keys::generate(), test_relay_client_config())
-                .await
-                .unwrap(),
-        );
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            run_relay_status_refresher(shutdown_rx, relay_client),
-        )
-        .await
-        .expect("relay status refresher must observe shutdown");
-
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn relay_status_refresher_reports_closed_shutdown_channel() {
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        drop(shutdown_tx);
-        let relay_client = Arc::new(
-            RelayClient::new(Keys::generate(), test_relay_client_config())
-                .await
-                .unwrap(),
-        );
-
-        let error = tokio::time::timeout(
-            Duration::from_secs(1),
-            run_relay_status_refresher(shutdown_rx, relay_client),
-        )
-        .await
-        .expect("relay status refresher must observe closed channel")
-        .expect_err("closed shutdown channel is unexpected");
-
-        assert!(error.contains("shutdown channel closed"));
-    }
-
-    #[tokio::test]
-    async fn run_startup_or_shutdown_returns_connected_when_startup_finishes_first() {
-        // A signal future that never resolves models no signal arriving; the
-        // startup future's result must be surfaced verbatim.
-        let outcome = run_startup_or_shutdown(
-            async { Ok::<(), anyhow::Error>(()) },
-            std::future::pending::<()>(),
-        )
-        .await;
-
-        assert!(matches!(outcome, StartupOutcome::Connected(Ok(()))));
-    }
-
-    #[tokio::test]
-    async fn run_startup_or_shutdown_surfaces_startup_error() {
-        let outcome = run_startup_or_shutdown(
-            async { Err::<(), anyhow::Error>(anyhow::anyhow!("connect failed")) },
-            std::future::pending::<()>(),
-        )
-        .await;
-
-        match outcome {
-            StartupOutcome::Connected(Err(error)) => {
-                assert_eq!(error.to_string(), "connect failed");
-            }
-            other => panic!("expected a surfaced startup error, got {other:?}"),
+        let error = result.expect("the server should stop").unwrap_err();
+        let logged = format!("{error:#}");
+        for reason in ["Failed to connect to relays", "within 0 seconds"] {
+            assert!(logged.contains(reason), "{logged}");
         }
     }
 
-    #[tokio::test]
-    async fn run_startup_or_shutdown_returns_shutdown_when_signal_arrives_first() {
-        // Startup never finishes, so only the already-ready signal can win.
-        // The signal future's output (here the shutdown reason) is carried
-        // through so the caller can map it to the process exit result.
-        let outcome = run_startup_or_shutdown(
-            std::future::pending::<Result<()>>(),
-            std::future::ready(crate::shutdown::ShutdownReason::Signal),
-        )
-        .await;
-
-        assert!(matches!(
-            outcome,
-            StartupOutcome::ShutdownRequested(crate::shutdown::ShutdownReason::Signal)
-        ));
+    /// Why the server stops if this task ends while another one is still running.
+    async fn reason_to_stop(
+        task: impl Future<Output = Result<Infallible>> + Send + 'static,
+    ) -> String {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(std::future::pending());
+        tasks.spawn(task);
+        let result = wait_for_stop(&mut tasks, &ShutdownHandler::new()).await;
+        result.unwrap_err().to_string()
     }
 
     #[tokio::test]
-    async fn run_startup_or_shutdown_prefers_shutdown_when_both_ready() {
-        // When both futures are ready in the same poll, the `biased` select must
-        // prefer shutdown so a pending signal is never masked by a connect that
-        // resolves simultaneously.
-        let outcome = run_startup_or_shutdown(
-            std::future::ready(Ok::<(), anyhow::Error>(())),
-            std::future::ready(()),
-        )
-        .await;
-
-        assert!(matches!(outcome, StartupOutcome::ShutdownRequested(())));
+    async fn the_server_stops_with_the_error_of_a_critical_task() {
+        let reason = reason_to_stop(async { Err(anyhow!("queue closed")) }).await;
+        assert_eq!(reason, "queue closed");
     }
 
-    #[test]
-    fn shutdown_result_treats_signal_as_clean_exit() {
-        assert!(shutdown_result(crate::shutdown::ShutdownReason::Signal).is_ok());
+    #[tokio::test]
+    async fn the_server_stops_with_an_error_if_a_critical_task_panics() {
+        let reason = reason_to_stop(async { panic!("simulated panic") }).await;
+        assert_eq!(reason, "A critical task panicked");
     }
 
-    #[test]
-    fn shutdown_result_treats_internal_trigger_as_failure() {
-        let error = shutdown_result(crate::shutdown::ShutdownReason::InternalTrigger)
-            .expect_err("an internally triggered shutdown must exit non-zero");
+    #[tokio::test]
+    async fn the_server_stops_with_an_error_if_the_relay_client_asks_for_it() {
+        let shutdown = ShutdownHandler::new();
+        shutdown.trigger_handle().trigger();
 
-        assert!(error.to_string().contains("critical task failure"));
-    }
+        let result = wait_for_stop(&mut JoinSet::new(), &shutdown).await;
 
-    fn test_event_processor() -> Arc<EventProcessor> {
-        test_event_processor_with_keys().0
+        assert!(result.is_err());
     }
 
     fn test_event_processor_with_keys() -> (Arc<EventProcessor>, Keys) {
@@ -1019,375 +532,143 @@ mod tests {
         .await
     }
 
-    fn test_relay_client_config() -> crate::config::RelayConfig {
-        crate::config::RelayConfig {
-            clearnet: vec![],
-            allow_unencrypted_clearnet_relays: true,
-            onion: vec![],
-            tor_data_dir: String::new(),
-            reconnect_interval_secs: 5,
-            max_reconnect_attempts: 10,
-            connection_timeout_secs: 5,
-        }
-    }
-
-    /// Poll until the processor has reserved exactly `expected` event IDs,
-    /// proving the spawned processing task actually ran.
-    async fn wait_for_cache_len(processor: &EventProcessor, expected: usize) -> bool {
-        for _ in 0..100 {
-            if processor.cache_len() == expected {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        false
-    }
-
-    #[test]
-    fn event_loop_shutdown_exit_is_expected() {
-        assert!(event_loop_exit_to_supervision_result(EventLoopExit::ShutdownRequested).is_ok());
-    }
-
-    #[test]
-    fn event_loop_channel_close_exit_is_a_supervised_failure() {
-        let error = event_loop_exit_to_supervision_result(EventLoopExit::ChannelClosed)
-            .expect_err("channel close must be supervised as a failure");
-
-        assert!(error.contains("event queue closed"));
-    }
-
-    #[test]
-    fn supervise_critical_task_triggers_shutdown_on_error() {
-        let handler = ShutdownHandler::new();
-        let receiver = handler.subscribe();
-
-        supervise_critical_task("test task", Err::<(), _>("boom"), &handler.trigger_handle());
-
-        assert!(*receiver.borrow());
-    }
-
-    #[test]
-    fn supervise_critical_task_leaves_clean_exits_alone() {
-        let handler = ShutdownHandler::new();
-        let receiver = handler.subscribe();
-
-        supervise_critical_task("test task", Ok::<(), &str>(()), &handler.trigger_handle());
-
-        assert!(!*receiver.borrow());
-    }
-
     #[tokio::test]
-    async fn supervise_critical_task_handle_triggers_shutdown_on_panic() {
-        let handler = ShutdownHandler::new();
-        let receiver = handler.subscribe();
-        let task = tokio::spawn(async {
-            panic!("simulated critical task panic");
-            #[allow(unreachable_code)]
-            Ok::<(), &str>(())
-        });
-
-        supervise_critical_task_handle("test task", task, handler.trigger_handle()).await;
-
-        assert!(*receiver.borrow());
-    }
-
-    #[tokio::test]
-    async fn run_event_loop_exits_when_shutdown_signal_fires() {
-        let (_event_tx, events) = mpsc::channel(4);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        shutdown_tx.send(true).unwrap();
-
-        let exit = tokio::time::timeout(
-            Duration::from_secs(1),
-            run_event_loop(
-                events,
-                shutdown_rx,
-                Arc::new(Semaphore::new(1)),
-                test_event_processor(),
-                TaskTracker::new(),
-                Metrics::disabled(),
-            ),
-        )
-        .await
-        .expect("shutdown signal must end the event loop");
-
-        assert_eq!(exit, EventLoopExit::ShutdownRequested);
-    }
-
-    #[tokio::test]
-    async fn run_event_loop_reports_channel_close_as_unexpected_exit() {
-        let (event_tx, events) = mpsc::channel(4);
-        drop(event_tx);
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let exit = tokio::time::timeout(
-            Duration::from_secs(1),
-            run_event_loop(
-                events,
-                shutdown_rx,
-                Arc::new(Semaphore::new(1)),
-                test_event_processor(),
-                TaskTracker::new(),
-                Metrics::disabled(),
-            ),
-        )
-        .await
-        .expect("channel close must end the event loop");
-
-        assert_eq!(exit, EventLoopExit::ChannelClosed);
-    }
-
-    #[tokio::test]
-    async fn run_event_loop_processes_events_through_the_task_tracker() {
-        let (event_tx, events) = mpsc::channel(16);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let semaphore = Arc::new(Semaphore::new(2));
+    async fn events_are_processed_a_limited_number_at_a_time() {
         let (processor, server_keys) = test_event_processor_with_keys();
+        let (queue, events) = mpsc::channel(3);
+        for _ in 0..3 {
+            queue.send(test_event(&server_keys).await).await.unwrap();
+        }
         let event_tasks = TaskTracker::new();
-
-        let loop_handle = tokio::spawn(run_event_loop(
+        let mut handling = tokio_test::task::spawn(handle_events(
             events,
-            shutdown_rx,
-            Arc::clone(&semaphore),
-            Arc::clone(&processor),
+            processor.clone(),
             event_tasks.clone(),
+            2,
             Metrics::disabled(),
         ));
 
-        event_tx.send(test_event(&server_keys).await).await.unwrap();
+        // The tasks it starts cannot run before this test waits for something.
+        tokio_test::assert_pending!(handling.poll());
+        assert_eq!(event_tasks.len(), 2);
 
-        assert!(
-            wait_for_cache_len(&processor, 1).await,
-            "the event-processing task must run and reserve the event ID"
-        );
-
-        shutdown_tx.send(true).unwrap();
-        let exit = tokio::time::timeout(Duration::from_secs(1), loop_handle)
-            .await
-            .expect("loop must exit on shutdown")
-            .expect("loop task must not panic");
-        assert_eq!(exit, EventLoopExit::ShutdownRequested);
-
-        // In-flight processing work is tracked, joinable, and releases its
-        // semaphore permit when done.
+        // Then the third event gets its turn.
+        drop(queue);
+        let error = timeout(Duration::from_secs(5), handling).await.unwrap();
+        assert_eq!(error.unwrap_err().to_string(), "Relay event queue closed");
         event_tasks.close();
-        tokio::time::timeout(Duration::from_secs(1), event_tasks.wait())
-            .await
-            .expect("tracked processing tasks must drain");
-        assert_eq!(semaphore.available_permits(), 2);
+        event_tasks.wait().await;
+        assert_eq!(processor.cache_len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn processed_events_are_forgotten_after_a_while() {
+        let (processor, server_keys) = test_event_processor_with_keys();
+        let event = test_event(&server_keys).await;
+        processor.process(&event).await.unwrap();
+        assert_eq!(processor.cache_len(), 1);
+
+        // The cleanup itself never ends.
+        let retention = Duration::from_secs(DEFAULT_DEDUP_RETENTION_SECS);
+        let _ = timeout(
+            retention + 2 * CLEANUP_INTERVAL,
+            clean_up(processor.clone()),
+        )
+        .await;
+        assert_eq!(processor.cache_len(), 0);
     }
 
     #[tokio::test]
-    async fn inbox_relay_publication_is_retried_until_shutdown() {
+    async fn inbox_relay_publication_is_retried() {
         // A kind 10050 list that no relay accepted at startup must be retried,
         // or clients that route by it keep using a stale inbox until restart.
         use crate::test_metrics::counter_value;
-        use nostr_sdk::local_relay::MockRelay;
 
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
+        // It refuses every event.
+        let relay = LocalRelay::builder().max_event_size(0).build();
+        relay.run().await.unwrap();
+        let config = test_relay_config(vec![relay.url().await.to_string()]);
         let metrics = Metrics::new();
-        let relay_client = Arc::new(
-            RelayClient::with_metrics(
-                Keys::generate(),
-                crate::config::RelayConfig {
-                    clearnet: vec![relay_url.to_string()],
-                    allow_unencrypted_clearnet_relays: true,
-                    connection_timeout_secs: 1,
-                    ..test_relay_client_config()
-                },
-                metrics.clone(),
-            )
-            .await
-            .unwrap(),
-        );
+        let relay_client = RelayClient::with_metrics(Keys::generate(), config, metrics.clone());
+        let relay_client = Arc::new(relay_client.await.unwrap());
         relay_client.connect().await.unwrap();
-        mock.shutdown();
-        tokio::time::sleep(Duration::from_millis(200)).await;
 
-        let failures = || {
-            counter_value(
-                &metrics,
-                "transponder_inbox_relay_publish_failed_total",
-                &[],
-            )
-        };
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = tokio::spawn(publish_inbox_relays_with_retry(
-            relay_client.clone(),
-            shutdown_rx,
-            Duration::from_millis(10),
-        ));
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while failures() < 2.0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        let failures = "transponder_inbox_relay_publish_failed_total";
+        let two_failures = async {
+            while counter_value(&metrics, failures, &[]) < 2.0 {
+                sleep(Duration::from_millis(20)).await;
             }
-        })
-        .await
-        .expect("a failed publication must be retried");
-
-        shutdown_tx.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), handle)
-            .await
-            .expect("the retry loop must stop on shutdown")
-            .unwrap();
-        relay_client.disconnect().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn relay_startup_subscribes_and_advertises_the_inbox_list_once() {
-        // Startup subscribes, then advertises the kind 10050 list in the
-        // background; the retry loop ends as soon as a relay accepts it,
-        // without waiting for shutdown.
-        use nostr_sdk::local_relay::MockRelay;
-
-        let mock = MockRelay::run().await.unwrap();
-        let relay_url = mock.url().await;
-        let keys = Keys::generate();
-        let relay_client = Arc::new(
-            RelayClient::new(
-                keys.clone(),
-                crate::config::RelayConfig {
-                    clearnet: vec![relay_url.to_string()],
-                    allow_unencrypted_clearnet_relays: true,
-                    ..test_relay_client_config()
-                },
-            )
-            .await
-            .unwrap(),
-        );
-        relay_client.connect().await.unwrap();
-
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        finish_relay_startup(relay_client.clone(), keys.public_key(), shutdown_rx.clone())
-            .await
-            .unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            publish_inbox_relays_with_retry(
-                relay_client.clone(),
-                shutdown_rx,
-                Duration::from_secs(3600),
-            ),
-        )
-        .await
-        .expect("an accepted publication must end the retry loop");
-
-        let observer = nostr_sdk::prelude::Client::default();
-        observer.add_relay(&relay_url).await.unwrap();
-        observer.connect().await;
-        let lists = observer
-            .fetch_events(
-                Filter::new()
-                    .kind(Kind::Custom(10050))
-                    .author(keys.public_key()),
-            )
-            .timeout(Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert!(!lists.is_empty(), "the inbox relay list must be published");
-
-        observer.disconnect().await;
-        relay_client.disconnect().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn staged_teardown_waits_for_in_flight_event_tasks() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let event_tasks = TaskTracker::new();
-        let finished = Arc::new(AtomicBool::new(false));
-        let finished_flag = Arc::clone(&finished);
-        event_tasks.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            finished_flag.store(true, Ordering::SeqCst);
-        });
-
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-        let relay_client = Arc::new(
-            RelayClient::new(Keys::generate(), test_relay_client_config())
-                .await
-                .unwrap(),
-        );
-
-        let event_handle = tokio::spawn(async {});
-        let health_handle = tokio::spawn(async {});
-        let cleanup_handle = tokio::spawn(async {});
-        let status_refresh_handle = tokio::spawn(async {});
-
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            staged_teardown(
-                event_handle,
-                event_tasks.clone(),
-                push_dispatcher,
-                relay_client,
-                health_handle,
-                cleanup_handle,
-                status_refresh_handle,
-            ),
-        )
-        .await
-        .expect("staged teardown must complete");
-
-        assert!(
-            finished.load(Ordering::SeqCst),
-            "in-flight event tasks must finish before teardown completes"
-        );
-        assert!(event_tasks.is_closed());
-    }
-
-    #[tokio::test]
-    async fn staged_teardown_joins_the_event_loop_before_closing_the_tracker() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        // Model the shutdown race from the teardown-ordering bug: the event
-        // loop admits one final event right before it exits. Because teardown
-        // joins the loop before closing the tracker, that late task is still
-        // tracked, drained, and its dispatch window stays open.
-        let event_tasks = TaskTracker::new();
-        let late_task_finished = Arc::new(AtomicBool::new(false));
-
-        let event_handle = {
-            let event_tasks = event_tasks.clone();
-            let finished = Arc::clone(&late_task_finished);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                event_tasks.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(30)).await;
-                    finished.store(true, Ordering::SeqCst);
-                });
-            })
         };
+        tokio::select! {
+            () = publish_inbox_relays_with_retry(relay_client, Duration::from_millis(10)) => {
+                panic!("no relay can have accepted the list")
+            }
+            result = timeout(Duration::from_secs(5), two_failures) => {
+                result.expect("a failed publication must be retried");
+            }
+        }
+    }
 
-        let push_dispatcher = Arc::new(PushDispatcher::new(None, None));
-        let relay_client = Arc::new(
-            RelayClient::new(Keys::generate(), test_relay_client_config())
+    #[tokio::test]
+    async fn the_inbox_relay_list_is_published_at_startup() {
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await;
+        let keys = Keys::generate();
+        let config = test_relay_config(vec![url.to_string()]);
+        let relay_client = RelayClient::new(keys.clone(), config).await.unwrap();
+        let relay_client = Arc::new(relay_client);
+        let relays = run_relays(relay_client.clone(), keys.public_key());
+        let _relays = AbortOnDropHandle::new(tokio::spawn(relays));
+
+        let observer = Client::default();
+        observer.add_relay(&url).await.unwrap();
+        observer.connect().await;
+        let list = Filter::new()
+            .kind(Kind::Custom(10050))
+            .author(keys.public_key());
+        let published = async {
+            while observer
+                .fetch_events(list.clone())
                 .await
-                .unwrap(),
-        );
-        let health_handle = tokio::spawn(async {});
-        let cleanup_handle = tokio::spawn(async {});
-        let status_refresh_handle = tokio::spawn(async {});
+                .unwrap()
+                .is_empty()
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let published = timeout(Duration::from_secs(5), published).await;
+        published.expect("the list must be published");
 
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            staged_teardown(
-                event_handle,
-                event_tasks.clone(),
-                push_dispatcher,
-                relay_client,
-                health_handle,
-                cleanup_handle,
-                status_refresh_handle,
-            ),
-        )
-        .await
-        .expect("staged teardown must complete");
+        // Now it is current, so another try is the last one.
+        let again = publish_inbox_relays_with_retry(relay_client, Duration::from_secs(3600));
+        let again = timeout(Duration::from_secs(5), again).await;
+        again.expect("a list that a relay has must not be retried");
+    }
 
-        assert!(
-            late_task_finished.load(Ordering::SeqCst),
-            "a task admitted right before the event loop exits must still be drained"
-        );
+    #[tokio::test]
+    async fn pushes_of_events_in_progress_are_still_accepted_at_shutdown() {
+        let mut tasks = JoinSet::new();
+        let event_loop = tasks.spawn(std::future::pending());
+        let push_dispatcher = Arc::new(PushDispatcher::new(Some(mock_apns()), None));
+        let token = TokenPayload {
+            platform: Platform::Apns,
+            device_token: vec![1].into(),
+        };
+        let push = push_dispatcher.prepare(&token).unwrap();
+        let late_push = push_dispatcher.prepare(&token).unwrap();
+        let dispatcher = push_dispatcher.clone();
+        let event_tasks = TaskTracker::new();
+        let event_in_progress = event_tasks.spawn(async move {
+            sleep(Duration::from_millis(50)).await;
+            event_loop.is_finished() && dispatcher.dispatch(vec![push]).is_ok()
+        });
+        let relay_client = RelayClient::new(Keys::generate(), test_relay_config(vec![]));
+        let relay_client = Arc::new(relay_client.await.unwrap());
+
+        tear_down(tasks, event_tasks, push_dispatcher.clone(), relay_client).await;
+
+        assert!(event_in_progress.await.unwrap());
+        // The queues are closed by now.
+        assert!(push_dispatcher.dispatch(vec![late_push]).is_err());
     }
 }

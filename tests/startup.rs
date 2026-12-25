@@ -1,12 +1,14 @@
 //! The server as operators run it.
 
+use std::env;
 use std::net::TcpListener;
-use std::process::{Command, Stdio};
-use std::{env, time::Duration};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use nostr_sdk::local_relay::MockRelay;
 use nostr_sdk::prelude::*;
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Child;
 use tokio::time::{sleep, timeout};
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -79,6 +81,29 @@ async fn wait_until(what: &str, is_so: impl AsyncFn() -> bool) {
     result.unwrap_or_else(|_| panic!("not so after 30 seconds: {what}"));
 }
 
+/// Start the server. What it logs is only shown if the test fails.
+fn start(mut server: Command) -> Child {
+    server.stdout(Stdio::piped());
+    let mut server = tokio::process::Command::from(server);
+    let mut server = server.kill_on_drop(true).spawn().unwrap();
+    let mut log = BufReader::new(server.stdout.take().unwrap()).lines();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = log.next_line().await {
+            println!("{line}");
+        }
+    });
+    server
+}
+
+/// Stop the server as Docker and systemd do.
+async fn stop(mut server: Child) -> ExitStatus {
+    let pid = server.id().unwrap().to_string();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    // It gives up after 10 seconds if something does not end.
+    let stopped = timeout(Duration::from_secs(8), server.wait()).await;
+    stopped.expect("the server should stop").unwrap()
+}
+
 /// The same trigger in a new gift wrap. The server only asks relays for those of
 /// the last two days.
 fn wrap_again(gift_wrap: &Event, server: &Keys) -> Event {
@@ -91,7 +116,8 @@ fn wrap_again(gift_wrap: &Event, server: &Keys) -> Event {
     gift_wrap.finalize(&sender).unwrap()
 }
 
-/// From a trigger on a relay to the request to a provider.
+/// From a trigger on a relay to the answer of a provider, for which the server
+/// waits even if it has to stop.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_server_passes_on_triggers_until_it_is_stopped() {
@@ -100,10 +126,11 @@ async fn the_server_passes_on_triggers_until_it_is_stopped() {
     let server_key = mdk["server_nostr_secret_hex"].as_str().unwrap();
     let relay = MockRelay::run().await.unwrap();
     // This Google does not let the server sign in, so the push never goes out to
-    // the real FCM.
+    // the real FCM. It takes its time to say so.
     let google = MockServer::start().await;
-    let reject = Mock::given(any()).respond_with(ResponseTemplate::new(400));
-    reject.mount(&google).await;
+    let google_takes = Duration::from_secs(1);
+    let reject = ResponseTemplate::new(400).set_delay(google_takes);
+    Mock::given(any()).respond_with(reject).mount(&google).await;
     let account = tempfile::NamedTempFile::new().unwrap();
     let account_json = serde_json::json!({
         "project_id": "test-project",
@@ -115,7 +142,7 @@ async fn the_server_passes_on_triggers_until_it_is_stopped() {
     let health_address = format!("127.0.0.1:{}", free_port());
 
     let mut server = transponder();
-    server.stdout(Stdio::piped()).envs([
+    server.envs([
         ("TRANSPONDER_SERVER_PRIVATE_KEY", server_key),
         (
             "TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS",
@@ -133,15 +160,7 @@ async fn the_server_passes_on_triggers_until_it_is_stopped() {
         ),
         ("TRANSPONDER_HEALTH_BIND_ADDRESS", &health_address),
     ]);
-    let mut server = tokio::process::Command::from(server);
-    let mut server = server.kill_on_drop(true).spawn().unwrap();
-    // What a test prints is only shown if it fails.
-    let mut log = BufReader::new(server.stdout.take().unwrap()).lines();
-    tokio::spawn(async move {
-        while let Ok(Some(line)) = log.next_line().await {
-            println!("{line}");
-        }
-    });
+    let server = start(server);
 
     let ready = format!("http://{health_address}/ready");
     wait_until("the server is ready", async || {
@@ -151,17 +170,44 @@ async fn the_server_passes_on_triggers_until_it_is_stopped() {
     .await;
     let gift_wrap = Event::from_json(mdk["gift_wrap"].to_string()).unwrap();
     let gift_wrap = wrap_again(&gift_wrap, &Keys::parse(server_key).unwrap());
+    let begin = Instant::now();
     assert!(relay.notify_event(gift_wrap));
     wait_until("the server signs in to send a push", async || {
         !google.received_requests().await.unwrap().is_empty()
     })
     .await;
 
-    // Docker and systemd stop it like this as well.
-    let pid = server.id().unwrap().to_string();
-    assert!(Command::new("kill").arg(pid).status().unwrap().success());
-    // It gives up after 10 seconds if something does not end.
-    let stopped = timeout(Duration::from_secs(8), server.wait()).await;
-    let status = stopped.expect("the server should stop").unwrap();
+    let status = stop(server).await;
+    assert!(status.success(), "{status}");
+    let stopped_after = begin.elapsed();
+    assert!(
+        stopped_after >= google_takes,
+        "the push was still in progress after {stopped_after:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signal_stops_the_server_while_it_connects() {
+    // This relay never answers. The server would wait for 30 seconds and fail.
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("ws://{}", relay.local_addr().unwrap());
+    let mut server = transponder();
+    server.envs([
+        ("TRANSPONDER_SERVER_PRIVATE_KEY", "7f".repeat(32).as_str()),
+        ("TRANSPONDER_RELAYS_CLEARNET", &relay_url),
+        (
+            "TRANSPONDER_RELAYS_ALLOW_UNENCRYPTED_CLEARNET_RELAYS",
+            "true",
+        ),
+        ("TRANSPONDER_HEALTH_ENABLED", "false"),
+        ("TRANSPONDER_METRICS_ENABLED", "false"),
+    ]);
+    let server = start(server);
+    let connection = timeout(Duration::from_secs(30), relay.accept()).await;
+    let _connection = connection.expect("the server should connect").unwrap();
+
+    let status = stop(server).await;
+
     assert!(status.success(), "{status}");
 }
