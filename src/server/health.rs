@@ -12,6 +12,7 @@
 //! all routes are unauthenticated, and tower request layers do not cover idle
 //! connections that have not completed their headers.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +21,6 @@ use axum::{Json, Router, extract::State, http::StatusCode, response::IntoRespons
 use prometheus::{Encoder, TextEncoder};
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -28,7 +28,6 @@ use tracing::{error, info, warn};
 
 use crate::config::HealthConfig;
 use crate::crypto::Platform;
-use crate::error::Result;
 use crate::metrics::Metrics;
 use crate::nostr::client::RelayClient;
 use crate::push::PushDispatcher;
@@ -68,13 +67,6 @@ struct ReadyResponse {
     fcm_configured: bool,
     apns_delivering: bool,
     fcm_delivering: bool,
-}
-
-/// Shared state for health check handlers.
-struct HealthState {
-    relay_client: Arc<RelayClient>,
-    push_dispatcher: Arc<PushDispatcher>,
-    metrics: Metrics,
 }
 
 /// Health check HTTP server.
@@ -146,31 +138,12 @@ impl HealthServer {
         Ok(Some(listener))
     }
 
-    /// Serve on a previously bound listener until shutdown is signaled.
-    ///
-    /// A `None` listener means both the health endpoints and metrics are
-    /// disabled; the task then just waits for the shutdown signal so its exit
-    /// is always an expected, supervised event.
+    /// Serve on a listener from [`Self::bind`]. Drop the future to stop: requests
+    /// in progress still get their answer, but no new connection is accepted.
     ///
     /// Routes are mounted by flag: `/health` + `/ready` when `health.enabled`,
     /// `/metrics` whenever a metrics collector exists (see [`Self::bind`]).
-    pub async fn serve(
-        &self,
-        listener: Option<TcpListener>,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
-        let Some(listener) = listener else {
-            // Nothing to serve: wait for shutdown.
-            let _ = shutdown.changed().await;
-            return Ok(());
-        };
-
-        let state = Arc::new(HealthState {
-            relay_client: self.relay_client.clone(),
-            push_dispatcher: self.push_dispatcher.clone(),
-            metrics: self.metrics.clone(),
-        });
-
+    pub async fn serve(self, listener: TcpListener) -> anyhow::Result<Infallible> {
         let mut router = Router::new();
         if self.config.enabled {
             router = router
@@ -196,16 +169,10 @@ impl HealthServer {
                 StatusCode::REQUEST_TIMEOUT,
                 REQUEST_TIMEOUT,
             ))
-            .with_state(state);
+            .with_state(Arc::new(self));
 
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown.changed().await;
-                info!("Health server shutting down");
-            })
-            .await?;
-
-        Ok(())
+        axum::serve(listener, app).await?;
+        anyhow::bail!("Health server ended")
     }
 }
 
@@ -241,13 +208,13 @@ async fn health_handler() -> impl IntoResponse {
 /// Not reflected: per-relay coverage (a single connected relay of many is
 /// still "connected"), push-queue saturation, and delivery latency. With no
 /// push traffic, the delivery-health signal retains its last observed state.
-async fn ready_handler(State(state): State<Arc<HealthState>>) -> impl IntoResponse {
-    let relays_connected = state.relay_client.is_connected().await;
-    let relays_subscribed = state.relay_client.is_receiving().await;
-    let apns_configured = state.push_dispatcher.is_configured(Platform::Apns);
-    let fcm_configured = state.push_dispatcher.is_configured(Platform::Fcm);
-    let apns_delivering = state.push_dispatcher.is_delivering(Platform::Apns);
-    let fcm_delivering = state.push_dispatcher.is_delivering(Platform::Fcm);
+async fn ready_handler(State(server): State<Arc<HealthServer>>) -> impl IntoResponse {
+    let relays_connected = server.relay_client.is_connected().await;
+    let relays_subscribed = server.relay_client.is_receiving().await;
+    let apns_configured = server.push_dispatcher.is_configured(Platform::Apns);
+    let fcm_configured = server.push_dispatcher.is_configured(Platform::Fcm);
+    let apns_delivering = server.push_dispatcher.is_delivering(Platform::Apns);
+    let fcm_delivering = server.push_dispatcher.is_delivering(Platform::Fcm);
 
     let push_configured = apns_configured || fcm_configured;
     let providers_delivering = apns_delivering || fcm_delivering;
@@ -272,17 +239,9 @@ async fn ready_handler(State(state): State<Arc<HealthState>>) -> impl IntoRespon
 }
 
 /// Prometheus metrics handler.
-async fn metrics_handler(State(state): State<Arc<HealthState>>) -> impl IntoResponse {
-    if !state.metrics.is_enabled() {
-        return (
-            StatusCode::NOT_FOUND,
-            [("content-type", "text/plain")],
-            vec![],
-        );
-    }
-
-    state.push_dispatcher.publish_gauges();
-    let metric_families = state.metrics.gather();
+async fn metrics_handler(State(server): State<Arc<HealthServer>>) -> impl IntoResponse {
+    server.push_dispatcher.publish_gauges();
+    let metric_families = server.metrics.gather();
     let encoder = TextEncoder::new();
     let mut buffer = vec![];
 
@@ -348,12 +307,7 @@ mod tests {
     async fn start(server: HealthServer) -> String {
         let listener = server.bind().await.unwrap().unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let (shutdown, receiver) = watch::channel(false);
-        tokio::spawn(async move {
-            // The server stops when this is dropped.
-            let _shutdown = shutdown;
-            server.serve(Some(listener), receiver).await
-        });
+        tokio::spawn(server.serve(listener));
         url
     }
 
@@ -524,22 +478,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_metrics_handler_returns_not_found_without_metrics() {
-        let server = test_server().await;
-        let state = Arc::new(HealthState {
-            relay_client: server.relay_client,
-            push_dispatcher: server.push_dispatcher,
-            metrics: server.metrics,
-        });
-
-        // Defensive guard: the route is only mounted when a collector exists,
-        // but the handler still answers 404 rather than panicking if invoked
-        // without one.
-        let response = metrics_handler(State(state)).await.into_response();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
     async fn bind_returns_none_without_attempting_when_nothing_is_served() {
         // An unbindable address proves no bind is attempted when both the
         // health endpoints and metrics are disabled: bind() would fail if it
@@ -551,25 +489,6 @@ mod tests {
         let listener = server.bind().await.unwrap();
 
         assert!(listener.is_none());
-    }
-
-    #[tokio::test]
-    async fn serve_without_listener_waits_for_shutdown() {
-        let server = test_server().await;
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let serve = server.serve(None, shutdown_rx);
-        tokio::pin!(serve);
-
-        // Still parked while no shutdown has been signaled.
-        let pending = tokio::time::timeout(Duration::from_millis(10), &mut serve).await;
-        assert!(pending.is_err());
-
-        shutdown_tx.send(true).unwrap();
-
-        let result = tokio::time::timeout(Duration::from_secs(1), &mut serve)
-            .await
-            .expect("disabled health task must exit on shutdown");
-        assert!(result.is_ok());
     }
 
     #[tokio::test]

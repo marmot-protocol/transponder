@@ -20,11 +20,11 @@ pub struct ShutdownHandler {
     signal_received: Arc<AtomicBool>,
 }
 
-/// Cloneable handle that lets supervised tasks request a process-wide shutdown.
+/// Cloneable handle that lets background tasks request a process-wide shutdown.
 ///
-/// Handed to long-lived tasks (health server, event loop) so an unexpected
-/// failure tears the whole process down — letting the orchestrator restart it —
-/// instead of leaving a zombie that reports healthy while doing nothing.
+/// Handed to the relay client, so an unexpected failure of its tasks tears the
+/// whole process down — letting the orchestrator restart it — instead of leaving
+/// a zombie that reports healthy while doing nothing.
 #[derive(Clone)]
 pub struct ShutdownTrigger {
     sender: watch::Sender<bool>,
@@ -89,11 +89,8 @@ impl ShutdownHandler {
 
     /// Wait for a shutdown signal (SIGTERM or SIGINT).
     pub async fn wait_for_signal(&self) {
-        self.handle_first_shutdown_signal(
-            wait_for_shutdown_signal(),
-            spawn_force_quit_on_second_signal,
-        )
-        .await;
+        self.handle_first_shutdown_signal(wait_for_shutdown_signal(), force_quit_on_next_signal)
+            .await;
     }
 
     /// Wait until shutdown is requested, by an OS signal (SIGTERM or SIGINT)
@@ -101,7 +98,7 @@ impl ShutdownHandler {
     /// and report which one initiated it.
     ///
     /// Waiting on OS signals alone would park the process forever when a
-    /// critical task (event loop, health server) dies and triggers shutdown
+    /// critical task of the relay client dies and triggers shutdown
     /// internally. `wait_for` also covers a trigger that fired *before* this
     /// call, so an early supervised failure is never missed.
     pub async fn wait_for_signal_or_trigger(&self) -> ShutdownReason {
@@ -111,7 +108,7 @@ impl ShutdownHandler {
         // ready in the same scheduler turn, preserving the non-zero exit code.
         if self.internal_triggered.load(Ordering::SeqCst) {
             info!("Internal shutdown trigger received, initiating shutdown");
-            spawn_force_quit_on_second_signal();
+            force_quit_on_next_signal();
             ShutdownReason::InternalTrigger
         } else {
             debug_assert!(self.signal_received.load(Ordering::SeqCst));
@@ -212,7 +209,8 @@ async fn wait_forever_after_signal_install_error(signal_name: &'static str, erro
     future::pending::<()>().await;
 }
 
-fn spawn_force_quit_on_second_signal() {
+/// From now on, a signal ends the process at once.
+pub(crate) fn force_quit_on_next_signal() {
     // Detached by design: once graceful shutdown starts, a repeated signal must
     // force the process out even if cleanup is still running. Tests inject a
     // capturing closure, but production uses `std::process::exit` directly.
