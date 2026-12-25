@@ -11,6 +11,8 @@
 //! - No relay URLs (could reveal server topology)
 //! - Only aggregate counts and operational statistics
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use prometheus::core::Collector;
 use prometheus::{
     Gauge, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
@@ -20,157 +22,52 @@ use prometheus::{
 /// All metrics for the Transponder server.
 #[derive(Debug, Clone)]
 pub struct Metrics {
-    /// When false, recording methods are no-ops.
-    enabled: bool,
-
-    /// The Prometheus registry containing all metrics.
-    pub registry: Registry,
-
-    // === Event Processing Metrics ===
-    /// Total number of events received from relays.
-    pub events_received_total: IntCounter,
-
-    /// Total number of events successfully processed.
-    pub events_processed_total: IntCounter,
-
-    /// Total number of events skipped due to deduplication.
-    pub events_deduplicated_total: IntCounter,
-
-    /// Total number of events that failed processing.
-    pub events_failed_total: IntCounter,
-
-    /// Total number of per-event processing tasks that panicked.
-    pub event_processing_panicked_total: IntCounter,
-
-    /// Total number of events that sent nothing and had a rate limited token.
-    /// Such an event is processed again if a relay delivers it again.
-    pub events_rate_limited_total: IntCounter,
-
-    /// Current number of events actively being processed.
-    pub events_in_flight: IntGauge,
-
-    /// End-to-end duration of event processing by outcome.
-    pub event_processing_duration_seconds: HistogramVec,
-
-    /// Duration of gift-wrap unwrap operations by outcome.
-    pub gift_wrap_unwrap_duration_seconds: HistogramVec,
-
-    /// Duration of notification parsing operations by outcome.
-    pub notification_parse_duration_seconds: HistogramVec,
-
-    /// Number of encrypted tokens carried by each parsed event.
-    pub tokens_per_event: Histogram,
-
-    /// Size in bytes of the raw base64 token content received in kind 446
-    /// notification requests (as-received size, including encoding overhead).
-    pub notification_content_size_bytes: Histogram,
-
-    /// Current size of the deduplication cache.
-    pub dedup_cache_size: IntGauge,
-
-    /// Total number of entries evicted from dedup cache during cleanup.
-    pub dedup_cache_evictions_total: IntCounter,
-
-    /// Total structurally valid triggers parsed, by Marmot Push version
-    /// (`v1` or `v2`).
-    pub triggers_parsed_total: IntCounterVec,
-
-    // === Token Rate Limiting Metrics ===
-    /// Total number of tokens rate limited (by cache type and reason).
-    pub tokens_rate_limited_total: IntCounterVec,
-
-    /// Current size of rate limit caches (by type).
-    pub rate_limit_cache_size: IntGaugeVec,
-
-    /// Total number of entries evicted from rate limit caches (by type).
-    pub rate_limit_evictions_total: IntCounterVec,
-
-    /// Total number of entries evicted during admission when caches are at capacity.
-    pub rate_limit_admission_evictions_total: IntCounterVec,
-
-    /// Total number of tokens successfully decrypted.
-    pub tokens_decrypted_total: IntCounter,
-
-    /// Total number of token decryption failures.
-    pub tokens_decryption_failed_total: IntCounter,
-
-    /// Duration of individual token decrypt operations by outcome.
-    pub token_decrypt_duration_seconds: HistogramVec,
-
-    /// Number of notifications admitted to the push dispatcher per event.
-    pub notifications_admitted_per_event: Histogram,
-
-    // === Push Dispatcher Metrics ===
-    /// Total number of notifications dispatched to push services.
-    pub push_dispatched_total: IntCounterVec,
-
-    /// Total number of successful push notifications.
-    pub push_success_total: IntCounterVec,
-
-    /// Total number of failed push notifications (by platform and reason).
-    pub push_failed_total: IntCounterVec,
-
-    /// Total number of push send tasks that panicked.
-    pub push_send_task_panicked_total: IntCounter,
-
-    /// Pushes that wait for their turn or for another try, for each provider.
-    pub push_queue_size: IntGaugeVec,
-
-    /// Maximum number of pushes the server holds for each provider.
-    pub push_queue_capacity: IntGaugeVec,
-
-    /// Number of available semaphore permits for concurrent pushes.
-    pub push_semaphore_available: IntGaugeVec,
-
-    /// Maximum number of concurrent outbound push requests.
-    pub push_concurrency_limit: IntGaugeVec,
-
-    /// Total number of notifications rejected because the push queue was full or
-    /// the dispatcher was shutting down.
-    pub push_queue_rejected_total: IntCounter,
-
-    /// Duration of push dispatcher admission by outcome.
-    pub push_dispatch_admission_duration_seconds: HistogramVec,
-
-    /// Total number of push retries attempted.
-    pub push_retries_total: IntCounterVec,
-
-    // === Push Client Metrics ===
-    /// Time from accepting a push to its end, including all waits.
-    pub push_request_duration_seconds: HistogramVec,
-
-    /// Total number of push responses by status code.
-    pub push_response_status_total: IntCounterVec,
-
-    /// Total number of JWT/OAuth token refreshes.
-    pub auth_token_refreshes_total: IntCounterVec,
-
-    // === Relay Connection Metrics ===
-    /// Number of currently connected relays.
-    pub relays_connected: IntGaugeVec,
-
-    /// Number of relays with a live gift-wrap subscription (EOSE received).
-    pub relay_live_subscriptions: IntGauge,
-
-    /// Total number of configured relays.
-    pub relays_configured: IntGaugeVec,
-
-    /// Total stored or stale relay events ignored before live admission.
-    pub relay_backlog_events_ignored_total: IntCounter,
-
-    /// Relay subscription timestamp-filter lookback in seconds.
-    pub relay_subscription_lookback_seconds: IntGauge,
-
-    /// Total number of kind-10050 inbox-relay-list publications that failed to
-    /// reach any relay (best-effort publish; non-fatal at startup).
-    pub inbox_relay_publish_failed_total: IntCounter,
-
-    // === Server Metrics ===
-    /// Timestamp when the server started (Unix seconds).
-    pub server_start_time_seconds: Gauge,
-
-    /// Server version information.
-    pub server_info: IntGaugeVec,
+    registry: Registry,
+    events_received_total: IntCounter,
+    events_processed_total: IntCounter,
+    events_deduplicated_total: IntCounter,
+    events_failed_total: IntCounter,
+    event_processing_panicked_total: IntCounter,
+    events_rate_limited_total: IntCounter,
+    events_in_flight: IntGauge,
+    event_processing_duration_seconds: HistogramVec,
+    gift_wrap_unwrap_duration_seconds: HistogramVec,
+    notification_parse_duration_seconds: HistogramVec,
+    tokens_per_event: Histogram,
+    notification_content_size_bytes: Histogram,
+    dedup_cache_size: IntGauge,
+    dedup_cache_evictions_total: IntCounter,
+    triggers_parsed_total: IntCounterVec,
+    tokens_rate_limited_total: IntCounterVec,
+    rate_limit_cache_size: IntGaugeVec,
+    rate_limit_evictions_total: IntCounterVec,
+    rate_limit_admission_evictions_total: IntCounterVec,
+    tokens_decrypted_total: IntCounter,
+    tokens_decryption_failed_total: IntCounter,
+    token_decrypt_duration_seconds: HistogramVec,
+    notifications_admitted_per_event: Histogram,
+    push_dispatched_total: IntCounterVec,
+    push_success_total: IntCounterVec,
+    push_failed_total: IntCounterVec,
+    push_send_task_panicked_total: IntCounter,
+    push_queue_size: IntGaugeVec,
+    push_queue_capacity: IntGaugeVec,
+    push_semaphore_available: IntGaugeVec,
+    push_concurrency_limit: IntGaugeVec,
+    push_queue_rejected_total: IntCounter,
+    push_dispatch_admission_duration_seconds: HistogramVec,
+    push_retries_total: IntCounterVec,
+    push_request_duration_seconds: HistogramVec,
+    push_response_status_total: IntCounterVec,
+    auth_token_refreshes_total: IntCounterVec,
+    relays_connected: IntGaugeVec,
+    relay_live_subscriptions: IntGauge,
+    relays_configured: IntGaugeVec,
+    relay_backlog_events_ignored_total: IntCounter,
+    relay_subscription_lookback_seconds: IntGauge,
+    inbox_relay_publish_failed_total: IntCounter,
+    server_start_time_seconds: Gauge,
+    server_info: IntGaugeVec,
 }
 
 /// How processing an event ended.
@@ -182,7 +79,7 @@ pub enum EventOutcome {
     Processed,
     /// Its trigger was processed before.
     Duplicate,
-    /// Nothing was queued, and at least one of its tokens was rate limited.
+    /// Its usable tokens were all rate limited.
     RateLimited,
 }
 
@@ -268,20 +165,16 @@ impl Definitions {
     }
 }
 
-impl Default for Metrics {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Metrics {
-    /// Create a new metrics instance with all metrics registered.
+    /// Create the metrics of a server that starts now.
+    #[expect(
+        clippy::new_without_default,
+        reason = "a default does not depend on the time"
+    )]
     #[must_use]
     pub fn new() -> Self {
         let definitions = Definitions(Registry::new());
-        Self {
-            enabled: true,
-
+        let metrics = Self {
             // === Event Processing Metrics ===
             events_received_total: definitions.add(IntCounter::new(
                 "transponder_events_received_total",
@@ -305,7 +198,7 @@ impl Metrics {
             )),
             events_rate_limited_total: definitions.add(IntCounter::new(
                 "transponder_events_rate_limited_total",
-                "Total number of events that sent nothing and had a rate limited token",
+                "Total number of events whose usable tokens were all rate limited",
             )),
             events_in_flight: definitions.add(IntGauge::new(
                 "transponder_events_in_flight",
@@ -572,47 +465,17 @@ impl Metrics {
             )),
 
             registry: definitions.0,
-        }
-    }
-
-    /// Return a copy with recording enabled or disabled.
-    #[must_use]
-    pub fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-
-    /// Whether metric recording is active.
-    #[must_use]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    /// Return a metrics handle that never records (for tests and fallback init).
-    #[must_use]
-    pub fn disabled() -> Self {
-        Self::new().with_enabled(false)
-    }
-
-    /// Initialize server startup metrics.
-    pub fn init_server_info(&self, version: &str) {
-        if !self.enabled {
-            return;
-        }
-        self.server_start_time_seconds.set(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0),
-        );
-        self.server_info.with_label_values(&[version]).set(1);
+        };
+        let version = env!("CARGO_PKG_VERSION");
+        metrics.server_info.with_label_values(&[version]).set(1);
+        let started_at = SystemTime::now().duration_since(UNIX_EPOCH);
+        let started_at = started_at.unwrap_or_default().as_secs_f64();
+        metrics.server_start_time_seconds.set(started_at);
+        metrics
     }
 
     /// Set the configured relay counts.
     pub fn set_relay_counts(&self, clearnet: usize, onion: usize) {
-        if !self.enabled {
-            return;
-        }
         self.relays_configured
             .with_label_values(&["clearnet"])
             .set(clearnet as i64);
@@ -623,17 +486,11 @@ impl Metrics {
 
     /// Record an event received from relays.
     pub fn record_event_received(&self) {
-        if !self.enabled {
-            return;
-        }
         self.events_received_total.inc();
     }
 
     /// Record how processing an event ended, and how long it took.
     pub fn record_event_outcome(&self, outcome: EventOutcome, duration_secs: f64) {
-        if !self.enabled {
-            return;
-        }
         let total = match outcome {
             EventOutcome::Failed => &self.events_failed_total,
             EventOutcome::Processed => &self.events_processed_total,
@@ -650,33 +507,21 @@ impl Metrics {
 
     /// Record a panic in a per-event processing task.
     pub fn record_event_processing_panic(&self) {
-        if !self.enabled {
-            return;
-        }
         self.event_processing_panicked_total.inc();
     }
 
     /// Increment the number of in-flight events.
     pub fn inc_events_in_flight(&self) {
-        if !self.enabled {
-            return;
-        }
         self.events_in_flight.inc();
     }
 
     /// Decrement the number of in-flight events.
     pub fn dec_events_in_flight(&self) {
-        if !self.enabled {
-            return;
-        }
         self.events_in_flight.dec();
     }
 
     /// Observe gift-wrap unwrap duration.
     pub fn observe_gift_wrap_unwrap_duration(&self, outcome: OperationOutcome, duration_secs: f64) {
-        if !self.enabled {
-            return;
-        }
         observe_label_value(
             &self.gift_wrap_unwrap_duration_seconds,
             outcome.as_str(),
@@ -690,9 +535,6 @@ impl Metrics {
         outcome: OperationOutcome,
         duration_secs: f64,
     ) {
-        if !self.enabled {
-            return;
-        }
         observe_label_value(
             &self.notification_parse_duration_seconds,
             outcome.as_str(),
@@ -702,41 +544,26 @@ impl Metrics {
 
     /// Observe encrypted token count per event.
     pub fn observe_tokens_per_event(&self, count: usize) {
-        if !self.enabled {
-            return;
-        }
         self.tokens_per_event.observe(count as f64);
     }
 
     /// Observe the as-received size in bytes of the raw base64 token content.
     pub fn observe_notification_content_size_bytes(&self, size: usize) {
-        if !self.enabled {
-            return;
-        }
         self.notification_content_size_bytes.observe(size as f64);
     }
 
     /// Update dedup cache size.
     pub fn set_dedup_cache_size(&self, size: usize) {
-        if !self.enabled {
-            return;
-        }
         set_usize_gauge(&self.dedup_cache_size, size);
     }
 
     /// Record dedup cache evictions.
     pub fn record_dedup_evictions(&self, count: usize) {
-        if !self.enabled {
-            return;
-        }
         self.dedup_cache_evictions_total.inc_by(count as u64);
     }
 
     /// Record a structurally valid trigger by Marmot Push version label.
     pub fn record_trigger_version(&self, version: &str) {
-        if !self.enabled {
-            return;
-        }
         self.triggers_parsed_total
             .with_label_values(&[version])
             .inc();
@@ -747,9 +574,6 @@ impl Metrics {
     /// `cache_type` should be "encrypted_token" or "device_token".
     /// `reason` should be "minute" or "hour".
     pub fn record_rate_limited(&self, cache_type: &str, reason: &str) {
-        if !self.enabled {
-            return;
-        }
         self.tokens_rate_limited_total
             .with_label_values(&[cache_type, reason])
             .inc();
@@ -759,9 +583,6 @@ impl Metrics {
     ///
     /// `cache_type` should be "encrypted_token" or "device_token".
     pub fn set_rate_limit_cache_size(&self, cache_type: &str, size: usize) {
-        if !self.enabled {
-            return;
-        }
         self.rate_limit_cache_size
             .with_label_values(&[cache_type])
             .set(size as i64);
@@ -771,9 +592,6 @@ impl Metrics {
     ///
     /// `cache_type` should be "encrypted_token" or "device_token".
     pub fn record_rate_limit_evictions(&self, cache_type: &str, count: usize) {
-        if !self.enabled {
-            return;
-        }
         self.rate_limit_evictions_total
             .with_label_values(&[cache_type])
             .inc_by(count as u64);
@@ -783,9 +601,6 @@ impl Metrics {
     ///
     /// `cache_type` should be "encrypted_token" or "device_token".
     pub fn record_rate_limit_admission_eviction(&self, cache_type: &str) {
-        if !self.enabled {
-            return;
-        }
         self.rate_limit_admission_evictions_total
             .with_label_values(&[cache_type])
             .inc();
@@ -793,9 +608,6 @@ impl Metrics {
 
     /// Record how decrypting a token ended, and how long it took.
     pub fn record_token_decryption(&self, outcome: OperationOutcome, duration_secs: f64) {
-        if !self.enabled {
-            return;
-        }
         let total = match outcome {
             OperationOutcome::Success => &self.tokens_decrypted_total,
             OperationOutcome::Failed => &self.tokens_decryption_failed_total,
@@ -810,17 +622,11 @@ impl Metrics {
 
     /// Observe the number of notifications admitted to the push dispatcher per event.
     pub fn observe_notifications_admitted_per_event(&self, count: usize) {
-        if !self.enabled {
-            return;
-        }
         self.notifications_admitted_per_event.observe(count as f64);
     }
 
     /// Record a notification dispatched to push queue.
     pub fn record_push_dispatched(&self, platform: &str) {
-        if !self.enabled {
-            return;
-        }
         self.push_dispatched_total
             .with_label_values(&[platform])
             .inc();
@@ -828,25 +634,16 @@ impl Metrics {
 
     /// Record a panic in a push send task without retaining its payload.
     pub fn record_push_send_task_panic(&self) {
-        if !self.enabled {
-            return;
-        }
         self.push_send_task_panicked_total.inc();
     }
 
     /// Record a successful push notification.
     pub fn record_push_success(&self, platform: &str) {
-        if !self.enabled {
-            return;
-        }
         self.push_success_total.with_label_values(&[platform]).inc();
     }
 
     /// Record a failed push notification.
     pub fn record_push_failed(&self, platform: &str, reason: &str) {
-        if !self.enabled {
-            return;
-        }
         self.push_failed_total
             .with_label_values(&[platform, reason])
             .inc();
@@ -859,9 +656,6 @@ impl Metrics {
 
     /// Update the push queue capacity.
     pub fn set_push_queue_capacity(&self, platform: &str, size: usize) {
-        if !self.enabled {
-            return;
-        }
         set_usize_gauge(
             &self.push_queue_capacity.with_label_values(&[platform]),
             size,
@@ -878,9 +672,6 @@ impl Metrics {
 
     /// Update the push concurrency limit.
     pub fn set_push_concurrency_limit(&self, platform: &str, limit: usize) {
-        if !self.enabled {
-            return;
-        }
         set_usize_gauge(
             &self.push_concurrency_limit.with_label_values(&[platform]),
             limit,
@@ -889,9 +680,6 @@ impl Metrics {
 
     /// Record a push queue rejection.
     pub fn record_push_queue_rejected(&self, count: u64) {
-        if !self.enabled {
-            return;
-        }
         self.push_queue_rejected_total.inc_by(count);
     }
 
@@ -901,9 +689,6 @@ impl Metrics {
         outcome: OperationOutcome,
         duration_secs: f64,
     ) {
-        if !self.enabled {
-            return;
-        }
         observe_label_value(
             &self.push_dispatch_admission_duration_seconds,
             outcome.as_str(),
@@ -913,9 +698,6 @@ impl Metrics {
 
     /// Record a push retry attempt.
     pub fn record_push_retry(&self, platform: &str, kind: &str) {
-        if !self.enabled {
-            return;
-        }
         self.push_retries_total
             .with_label_values(&[platform, kind])
             .inc();
@@ -923,9 +705,6 @@ impl Metrics {
 
     /// Observe the time from accepting a push to its end.
     pub fn observe_push_duration(&self, platform: &str, duration_secs: f64) {
-        if !self.enabled {
-            return;
-        }
         self.push_request_duration_seconds
             .with_label_values(&[platform])
             .observe(duration_secs);
@@ -933,9 +712,6 @@ impl Metrics {
 
     /// Record push response status.
     pub fn record_push_response_status(&self, platform: &str, status: u16) {
-        if !self.enabled {
-            return;
-        }
         self.push_response_status_total
             .with_label_values(&[platform, &status.to_string()])
             .inc();
@@ -943,9 +719,6 @@ impl Metrics {
 
     /// Record an auth token refresh.
     pub fn record_auth_token_refresh(&self, service: &str) {
-        if !self.enabled {
-            return;
-        }
         self.auth_token_refreshes_total
             .with_label_values(&[service])
             .inc();
@@ -953,9 +726,6 @@ impl Metrics {
 
     /// Update connected relay count.
     pub fn set_relays_connected(&self, relay_type: &str, count: usize) {
-        if !self.enabled {
-            return;
-        }
         self.relays_connected
             .with_label_values(&[relay_type])
             .set(count as i64);
@@ -963,27 +733,17 @@ impl Metrics {
 
     /// Update the number of relays with a live gift-wrap subscription.
     pub fn set_relay_live_subscriptions(&self, count: usize) {
-        if !self.enabled {
-            return;
-        }
         self.relay_live_subscriptions.set(count as i64);
     }
 
     /// Record a stored or stale relay event ignored before live admission.
     pub fn record_relay_backlog_event_ignored(&self) {
-        if !self.enabled {
-            return;
-        }
         self.relay_backlog_events_ignored_total.inc();
     }
 
     /// Set the relay subscription timestamp-filter lookback.
     pub fn set_relay_subscription_lookback(&self, seconds: u64) {
-        if !self.enabled {
-            return;
-        }
-        self.relay_subscription_lookback_seconds
-            .set(i64::try_from(seconds).unwrap_or(i64::MAX));
+        self.relay_subscription_lookback_seconds.set(seconds as i64);
     }
 
     /// Record a kind-10050 inbox-relay-list publication that reached no relays.
@@ -991,9 +751,6 @@ impl Metrics {
     /// Publishing the inbox relay list is best-effort and non-fatal at startup;
     /// this counter lets operators alert on the routing breakage it implies.
     pub fn record_inbox_relay_publish_failed(&self) {
-        if !self.enabled {
-            return;
-        }
         self.inbox_relay_publish_failed_total.inc();
     }
 
@@ -1006,426 +763,22 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_metrics::{
-        counter_value, gauge_value, histogram_sample_count, histogram_sample_sum,
-    };
+    use crate::test_metrics::gauge_value;
 
     #[test]
-    fn test_metrics_creation() {
-        let metrics = Metrics::new();
-        assert!(!metrics.registry.gather().is_empty());
-    }
-
-    #[test]
-    fn test_disabled_metrics_observers_are_no_ops() {
-        let metrics = Metrics::new().with_enabled(false);
-        assert!(!metrics.is_enabled());
-        metrics.record_push_send_task_panic();
-        assert_eq!(metrics.push_send_task_panicked_total.get(), 0);
-
-        metrics.observe_notification_parse_duration(OperationOutcome::Success, 0.001);
-        metrics.observe_push_dispatch_admission_duration(OperationOutcome::Success, 0.001);
-
-        assert_eq!(
-            metrics
-                .notification_parse_duration_seconds
-                .with_label_values(&[OperationOutcome::Success.as_str()])
-                .get_sample_count(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .push_dispatch_admission_duration_seconds
-                .with_label_values(&[OperationOutcome::Success.as_str()])
-                .get_sample_count(),
-            0
-        );
-    }
-
-    #[test]
-    fn test_push_metrics() {
+    fn the_metrics_say_which_version_runs_and_since_when() {
         let metrics = Metrics::new();
 
-        metrics.record_push_dispatched("apns");
-        metrics.record_push_dispatched("fcm");
-        metrics.record_push_success("apns");
-        metrics.record_push_failed("fcm", "invalid_token");
-        metrics.set_push_queue_size("apns", 100);
-        metrics.set_push_queue_capacity("apns", 10_000);
-        metrics.set_push_semaphore_available("apns", 95);
-        metrics.set_push_concurrency_limit("apns", 100);
-        metrics.record_push_queue_rejected(2);
-        metrics.observe_push_dispatch_admission_duration(OperationOutcome::Success, 0.001);
-        metrics.observe_notifications_admitted_per_event(2);
-
+        let version = [("version", env!("CARGO_PKG_VERSION"))];
         assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_dispatched_total",
-                &[("platform", "apns")]
-            ),
+            gauge_value(&metrics, "transponder_server_info", &version),
             1.0
         );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_dispatched_total",
-                &[("platform", "fcm")]
-            ),
-            1.0
+        let started_at = gauge_value(&metrics, "transponder_server_start_time_seconds", &[]);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        assert!(
+            (now.as_secs_f64() - started_at).abs() < 60.0,
+            "{started_at}"
         );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_success_total",
-                &[("platform", "apns")]
-            ),
-            1.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_failed_total",
-                &[("platform", "fcm"), ("reason", "invalid_token")],
-            ),
-            1.0
-        );
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_push_queue_size",
-                &[("platform", "apns")]
-            ),
-            100.0
-        );
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_push_queue_capacity",
-                &[("platform", "apns")]
-            ),
-            10_000.0
-        );
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_push_semaphore_available",
-                &[("platform", "apns")]
-            ),
-            95.0
-        );
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_push_concurrency_limit",
-                &[("platform", "apns")]
-            ),
-            100.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_push_queue_rejected_total", &[]),
-            2.0
-        );
-        assert_eq!(
-            histogram_sample_count(
-                &metrics,
-                "transponder_push_dispatch_admission_duration_seconds",
-                &[("outcome", OperationOutcome::Success.as_str())],
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_sample_count(
-                &metrics,
-                "transponder_notifications_admitted_per_event",
-                &[]
-            ),
-            1
-        );
-        assert_eq!(
-            histogram_sample_sum(
-                &metrics,
-                "transponder_notifications_admitted_per_event",
-                &[]
-            ),
-            2.0
-        );
-    }
-
-    #[test]
-    fn test_push_client_metrics() {
-        let metrics = Metrics::new();
-
-        metrics.observe_push_duration("apns", 0.125);
-        metrics.record_push_response_status("apns", 200);
-        metrics.record_push_retry("fcm", "provider");
-        metrics.record_auth_token_refresh("apns_jwt");
-
-        assert_eq!(
-            histogram_sample_count(
-                &metrics,
-                "transponder_push_request_duration_seconds",
-                &[("platform", "apns")],
-            ),
-            1
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_response_status_total",
-                &[("platform", "apns"), ("status", "200")],
-            ),
-            1.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_push_retries_total",
-                &[("platform", "fcm"), ("kind", "provider")]
-            ),
-            1.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_auth_token_refreshes_total",
-                &[("service", "apns_jwt")],
-            ),
-            1.0
-        );
-    }
-
-    #[test]
-    fn test_relay_metrics() {
-        let metrics = Metrics::new();
-
-        metrics.set_relay_counts(3, 2);
-        metrics.set_relays_connected("clearnet", 2);
-        metrics.set_relays_connected("onion", 1);
-        metrics.record_relay_backlog_event_ignored();
-        metrics.set_relay_subscription_lookback(172_800);
-        metrics.record_inbox_relay_publish_failed();
-
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_relays_configured",
-                &[("type", "clearnet")]
-            ),
-            3.0
-        );
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_relays_configured",
-                &[("type", "onion")]
-            ),
-            2.0
-        );
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_relays_connected",
-                &[("type", "clearnet")]
-            ),
-            2.0
-        );
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_relays_connected",
-                &[("type", "onion")]
-            ),
-            1.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_relay_backlog_events_ignored_total",
-                &[]
-            ),
-            1.0
-        );
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_relay_subscription_lookback_seconds",
-                &[]
-            ),
-            172_800.0
-        );
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_inbox_relay_publish_failed_total",
-                &[]
-            ),
-            1.0
-        );
-    }
-
-    #[test]
-    fn test_relay_subscription_lookback_saturates_large_values() {
-        let metrics = Metrics::new();
-
-        metrics.set_relay_subscription_lookback(u64::MAX);
-
-        assert_eq!(
-            gauge_value(
-                &metrics,
-                "transponder_relay_subscription_lookback_seconds",
-                &[]
-            ),
-            i64::MAX as f64
-        );
-    }
-
-    #[test]
-    fn test_server_info() {
-        let metrics = Metrics::new();
-
-        metrics.init_server_info("0.1.0");
-
-        assert!(gauge_value(&metrics, "transponder_server_start_time_seconds", &[]) > 0.0);
-        assert_eq!(
-            gauge_value(&metrics, "transponder_server_info", &[("version", "0.1.0")]),
-            1.0
-        );
-    }
-
-    #[test]
-    fn test_dedup_cache_metrics() {
-        let metrics = Metrics::new();
-
-        metrics.set_dedup_cache_size(50000);
-        metrics.record_dedup_evictions(100);
-
-        assert_eq!(
-            gauge_value(&metrics, "transponder_dedup_cache_size", &[]),
-            50_000.0
-        );
-        assert_eq!(
-            counter_value(&metrics, "transponder_dedup_cache_evictions_total", &[]),
-            100.0
-        );
-    }
-
-    #[test]
-    fn test_rate_limit_metrics_creation() {
-        let metrics = Metrics::new();
-
-        // Verify rate limit metrics exist by exercising them
-        metrics.record_rate_limited("encrypted_token", "minute");
-        metrics.record_rate_limited("device_token", "hour");
-
-        let families = metrics.registry.gather();
-        let rate_limit_metric = families
-            .iter()
-            .find(|f| f.name() == "transponder_tokens_rate_limited_total");
-        assert!(rate_limit_metric.is_some());
-    }
-
-    #[test]
-    fn test_record_rate_limited() {
-        let metrics = Metrics::new();
-
-        metrics.record_rate_limited("encrypted_token", "minute");
-        metrics.record_rate_limited("encrypted_token", "minute");
-        metrics.record_rate_limited("encrypted_token", "hour");
-        metrics.record_rate_limited("device_token", "minute");
-
-        // Verify counters incremented correctly
-        let encrypted_minute = metrics
-            .tokens_rate_limited_total
-            .with_label_values(&["encrypted_token", "minute"])
-            .get();
-        let encrypted_hour = metrics
-            .tokens_rate_limited_total
-            .with_label_values(&["encrypted_token", "hour"])
-            .get();
-        let device_minute = metrics
-            .tokens_rate_limited_total
-            .with_label_values(&["device_token", "minute"])
-            .get();
-
-        assert_eq!(encrypted_minute, 2);
-        assert_eq!(encrypted_hour, 1);
-        assert_eq!(device_minute, 1);
-    }
-
-    #[test]
-    fn test_set_rate_limit_cache_size() {
-        let metrics = Metrics::new();
-
-        metrics.set_rate_limit_cache_size("encrypted_token", 5000);
-        metrics.set_rate_limit_cache_size("device_token", 3000);
-
-        let encrypted_size = metrics
-            .rate_limit_cache_size
-            .with_label_values(&["encrypted_token"])
-            .get();
-        let device_size = metrics
-            .rate_limit_cache_size
-            .with_label_values(&["device_token"])
-            .get();
-
-        assert_eq!(encrypted_size, 5000);
-        assert_eq!(device_size, 3000);
-    }
-
-    #[test]
-    fn test_record_rate_limit_evictions() {
-        let metrics = Metrics::new();
-
-        metrics.record_rate_limit_evictions("encrypted_token", 100);
-        metrics.record_rate_limit_evictions("device_token", 50);
-        metrics.record_rate_limit_evictions("encrypted_token", 25);
-
-        let encrypted_evictions = metrics
-            .rate_limit_evictions_total
-            .with_label_values(&["encrypted_token"])
-            .get();
-        let device_evictions = metrics
-            .rate_limit_evictions_total
-            .with_label_values(&["device_token"])
-            .get();
-
-        assert_eq!(encrypted_evictions, 125);
-        assert_eq!(device_evictions, 50);
-    }
-
-    #[test]
-    fn test_rate_limit_admission_evictions_metric_registered() {
-        let metrics = Metrics::new();
-
-        metrics.record_rate_limit_admission_eviction("encrypted_token");
-        metrics.record_rate_limit_admission_eviction("device_token");
-
-        let families = metrics.registry.gather();
-        let admission_evictions = families
-            .iter()
-            .find(|f| f.name() == "transponder_rate_limit_admission_evictions_total");
-        assert!(admission_evictions.is_some());
-    }
-
-    #[test]
-    fn test_record_rate_limit_admission_evictions() {
-        let metrics = Metrics::new();
-
-        metrics.record_rate_limit_admission_eviction("encrypted_token");
-        metrics.record_rate_limit_admission_eviction("encrypted_token");
-        metrics.record_rate_limit_admission_eviction("device_token");
-
-        let encrypted = metrics
-            .rate_limit_admission_evictions_total
-            .with_label_values(&["encrypted_token"])
-            .get();
-        let device = metrics
-            .rate_limit_admission_evictions_total
-            .with_label_values(&["device_token"])
-            .get();
-
-        assert_eq!(encrypted, 2);
-        assert_eq!(device, 1);
     }
 }

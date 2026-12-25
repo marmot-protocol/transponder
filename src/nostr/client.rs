@@ -732,7 +732,7 @@ impl RelayClient {
     /// [`Self::with_metrics_and_shutdown_trigger`] to process them.
     #[allow(dead_code)]
     pub async fn new(keys: Keys, config: RelayConfig) -> Result<Self> {
-        Self::with_metrics(keys, config, Metrics::disabled()).await
+        Self::with_metrics(keys, config, Metrics::new()).await
     }
 
     /// Like [`Self::new`], with metrics.
@@ -1376,6 +1376,7 @@ fn clearnet_relay_scheme(url: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_metrics::{counter_value, gauge_value};
     use crate::test_support::test_relay_config;
 
     async fn receive_eose(
@@ -1592,8 +1593,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_metrics_show_the_state_of_the_relays() {
+        use nostr_sdk::local_relay::MockRelay;
+
+        let relay = MockRelay::run().await.unwrap();
+        let config = test_relay_config(vec![relay.url().await.to_string()]);
+        let metrics = Metrics::new();
+        let keys = Keys::generate();
+        let client = RelayClient::with_metrics(keys.clone(), config, metrics.clone());
+        let client = client.await.unwrap();
+        let by_type =
+            |name| ["clearnet", "onion"].map(|kind| gauge_value(&metrics, name, &[("type", kind)]));
+        let live = || gauge_value(&metrics, "transponder_relay_live_subscriptions", &[]);
+
+        assert_eq!(by_type("transponder_relays_configured"), [1.0, 0.0]);
+        let lookback = "transponder_relay_subscription_lookback_seconds";
+        let two_days = 2.0 * 24.0 * 60.0 * 60.0;
+        assert_eq!(gauge_value(&metrics, lookback, &[]), two_days);
+
+        client.connect().await.unwrap();
+        assert_eq!(by_type("transponder_relays_connected"), [1.0, 0.0]);
+        assert_eq!(live(), 0.0);
+
+        client.subscribe(keys.public_key()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while live() == 0.0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                client.refresh_status().await;
+            }
+        })
+        .await
+        .expect("the relay confirms the subscription");
+        assert_eq!(live(), 1.0);
+        client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_refresh_status_updates_gauges_on_refresh_not_on_reads() {
-        use crate::test_metrics::gauge_value;
         use nostr_sdk::local_relay::MockRelay;
 
         let mock = MockRelay::run().await.unwrap();
@@ -2153,9 +2189,10 @@ mod tests {
             sender.send_event(&event).await.unwrap();
             assert_eq!(next_event(&mut events).await.id, event.id);
         }
+        let ignored = "transponder_relay_backlog_events_ignored_total";
         assert_eq!(
-            metrics.relay_backlog_events_ignored_total.get(),
-            0,
+            counter_value(&metrics, ignored, &[]),
+            0.0,
             "limit zero must suppress stored gift wraps, and rotation must close the old \
              relay-side subscription"
         );
@@ -2917,7 +2954,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_publish_inbox_relays_records_metric_when_publish_reaches_no_relays() {
-        use crate::test_metrics::counter_value;
         use nostr_sdk::local_relay::MockRelay;
 
         let mock = MockRelay::run().await.unwrap();

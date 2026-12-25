@@ -224,7 +224,7 @@ impl PushDispatcher {
 impl PushDispatcher {
     /// Create a dispatcher whose metrics are not read.
     pub(crate) fn new(apns_client: Option<ApnsClient>, fcm_client: Option<FcmClient>) -> Self {
-        Self::with_metrics(apns_client, fcm_client, Metrics::disabled())
+        Self::with_metrics(apns_client, fcm_client, Metrics::new())
     }
 
     /// Leave no room in `platform`'s queue until the result is dropped, so that
@@ -298,10 +298,9 @@ mod tests {
                 service_account_path: path_if(fcm, &fcm_account),
                 project_id: String::new(),
             };
-            let dispatcher =
-                PushDispatcher::from_config(&apns_config, &fcm_config, Metrics::disabled())
-                    .await
-                    .unwrap();
+            let dispatcher = PushDispatcher::from_config(&apns_config, &fcm_config, Metrics::new())
+                .await
+                .unwrap();
 
             for (platform, configured) in [(Platform::Apns, apns), (Platform::Fcm, fcm)] {
                 assert_eq!(dispatcher.is_configured(platform), configured);
@@ -336,8 +335,7 @@ mod tests {
     async fn each_push_reaches_the_device_it_is_for() {
         let apns_server = provider_server(Duration::ZERO).await;
         let fcm_server = provider_server(Duration::ZERO).await;
-        let dispatcher =
-            dispatcher_sending_to(&apns_server, &fcm_server, Metrics::disabled()).await;
+        let dispatcher = dispatcher_sending_to(&apns_server, &fcm_server, Metrics::new()).await;
 
         let tokens = [
             fcm(b"fcm-1"),

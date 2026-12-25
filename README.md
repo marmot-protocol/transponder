@@ -516,7 +516,7 @@ Transponder exposes Prometheus metrics at `/metrics` on the health server port (
 | `transponder_events_processed_total` | Counter | - | Total events successfully processed |
 | `transponder_events_deduplicated_total` | Counter | - | Total events skipped (already processed) |
 | `transponder_events_failed_total` | Counter | - | Total events that failed processing, such as events that cannot be decrypted |
-| `transponder_events_rate_limited_total` | Counter | - | Total events that sent nothing and had a rate limited token |
+| `transponder_events_rate_limited_total` | Counter | - | Total events whose usable tokens were all rate limited |
 | `transponder_event_processing_panicked_total` | Counter | - | Total events whose processing panicked. Each panic is also reported to GlitchTip, if a DSN is set |
 | `transponder_events_in_flight` | Gauge | - | Current number of events actively being processed |
 | `transponder_event_processing_duration_seconds` | Histogram | `outcome` | End-to-end duration of event processing |
@@ -585,6 +585,7 @@ Label values: `kind` = `transport` (there was no connection) or `provider` (the 
 | `transponder_relays_configured` | Gauge | `type` | Configured relays |
 | `transponder_relay_backlog_events_ignored_total` | Counter | - | Stored, pre-EOSE, or stale-subscription relay events ignored before processing |
 | `transponder_relay_subscription_lookback_seconds` | Gauge | - | Timestamp-filter lookback retained for the NIP-59 timestamp randomization window |
+| `transponder_inbox_relay_publish_failed_total` | Counter | - | Failed tries to publish the inbox relay list (kind 10050), which tells clients where to send triggers |
 
 #### Server Info
 

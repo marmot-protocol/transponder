@@ -202,22 +202,7 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
     let shutdown = ShutdownHandler::new();
     let _signal_handler = shutdown.install_signal_handlers();
 
-    // Note: the `metrics.enabled && !health.enabled` case is no longer a
-    // silent-loss footgun. The health server now binds its listener and serves
-    // `/metrics` whenever a metrics collector exists — independent of
-    // `health.enabled` — and emits its own targeted warning at bind time (see
-    // `server::health::HealthServer::bind`). The #196 rider's structural fix
-    // landed there, so no separate load-time warning is needed here.
-
-    // Initialize metrics (always present; recording gated by `enabled`).
-    let metrics = Metrics::new().with_enabled(config.metrics.enabled);
-    if metrics.is_enabled() {
-        metrics.init_server_info(env!("CARGO_PKG_VERSION"));
-        info!("Metrics initialized");
-    } else {
-        info!("Metrics disabled");
-    }
-
+    let metrics = Metrics::new();
     let keys = load_server_keys(&mut config.server)?;
     if config.relays.clearnet.is_empty() && config.relays.onion.is_empty() {
         anyhow::bail!("At least one relay must be configured");
@@ -275,7 +260,7 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
         config.health.clone(),
         relay_client.clone(),
         push_dispatcher.clone(),
-        metrics.clone(),
+        config.metrics.enabled.then_some(metrics),
     );
     let health_listener = health_server
         .bind()
@@ -477,7 +462,7 @@ mod tests {
             &keys,
             None,
             Arc::new(PushDispatcher::new(None, None)),
-            Metrics::disabled(),
+            Metrics::new(),
         );
         (Arc::new(processor), keys)
     }

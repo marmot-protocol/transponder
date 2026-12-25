@@ -718,7 +718,7 @@ iwIDAQAB
             Client::new(),
             serde_json::from_value(account).unwrap(),
             EncodingKey::from_secret(b""),
-            Metrics::disabled(),
+            Metrics::new(),
         );
         assert_eq!(generator.token_uri, "https://oauth2.googleapis.com/token");
     }
@@ -982,7 +982,7 @@ iwIDAQAB
                 &serde_json::from_value(config).unwrap(),
                 serde_json::from_value(account).unwrap(),
                 EncodingKey::from_secret(b""),
-                Metrics::disabled(),
+                Metrics::new(),
             )
             .map(|client| client.send_url)
         };

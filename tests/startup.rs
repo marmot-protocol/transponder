@@ -176,6 +176,18 @@ async fn the_server_passes_on_triggers_until_it_is_stopped() {
         !google.received_requests().await.unwrap().is_empty()
     })
     .await;
+    let metrics = format!("http://{health_address}/metrics");
+    wait_until("the metrics show what each part does", async || {
+        let answer = reqwest::get(&metrics).await.unwrap();
+        let metrics = answer.text().await.unwrap();
+        let parts = [
+            "transponder_relays_connected{type=\"clearnet\"} 1",
+            "transponder_events_processed_total 1",
+            "transponder_push_dispatched_total{platform=\"fcm\"} 1",
+        ];
+        parts.iter().all(|part| metrics.contains(part))
+    })
+    .await;
 
     let status = stop(server).await;
     assert!(status.success(), "{status}");

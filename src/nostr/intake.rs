@@ -215,6 +215,7 @@ mod tests {
     use tokio_test::{assert_pending, assert_ready, task};
 
     use super::*;
+    use crate::test_metrics::counter_value;
     use crate::test_support::LogCapture;
 
     fn test_intake() -> (RelayIntake, mpsc::Receiver<Event>) {
@@ -328,11 +329,8 @@ mod tests {
             intake.receive(&relay_url, &message).await;
         }
         assert_eq!(queued(&mut events), []);
-        assert_eq!(
-            intake.metrics.relay_backlog_events_ignored_total.get(),
-            3,
-            "every ignored event is counted"
-        );
+        let ignored = "transponder_relay_backlog_events_ignored_total";
+        assert_eq!(counter_value(&intake.metrics, ignored, &[]), 3.0);
     }
 
     #[tokio::test]
