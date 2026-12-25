@@ -1,6 +1,7 @@
 //! Gift-wrapped notification event processing.
 
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,10 +12,7 @@ use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tracing::{debug, trace, warn};
 
-use super::admission::{
-    AdmissionGuard, AdmittedCharges, InFlightEventGuard, ProcessOutcome, StageTimer,
-    platform_metric_label,
-};
+use super::admission::{InFlightEventGuard, ProcessOutcome, StageTimer, platform_metric_label};
 use super::dedup::{DEDUP_WINDOW, Reservation, SeenEventStore, TriggerKey};
 use crate::crypto::nip59::ParsedTrigger;
 use crate::crypto::{
@@ -28,7 +26,7 @@ use crate::defaults::{
 use crate::error::{Error, Result};
 use crate::metrics::{EventOutcome, Metrics, OperationOutcome};
 use crate::push::PushDispatcher;
-use crate::rate_limiter::{RateLimitConfig, RateLimiter};
+use crate::rate_limiter::{Charge, RateLimitConfig, RateLimiter};
 
 /// Event processor for handling incoming gift-wrapped notifications.
 pub struct EventProcessor {
@@ -49,19 +47,21 @@ pub struct EventProcessor {
     /// single fixed key so it acts as a cheap global throttle. The server's
     /// pubkey is public, so anyone can flood it with valid gift wraps; this
     /// budget sheds that traffic before spending asymmetric-crypto cycles.
-    global_unwrap_limiter: RateLimiter<()>,
+    global_unwrap_limiter: RateLimiter,
     /// Encrypted token rate limiter.
-    encrypted_token_limiter: RateLimiter<[u8; 32]>,
+    encrypted_token_limiter: RateLimiter,
     /// Device token rate limiter.
-    device_token_limiter: RateLimiter<[u8; 32]>,
+    device_token_limiter: RateLimiter,
     /// Maximum encrypted tokens accepted in a single event.
     max_tokens_per_event: usize,
     metrics: Metrics,
 }
 
-struct AdmittedToken {
+/// The charges of a decrypted token. They are refunded unless it is queued.
+struct AdmittedToken<'a> {
     platform: Platform,
-    charges: AdmittedCharges,
+    encrypted_charge: Charge<'a>,
+    device_charge: Charge<'a>,
 }
 
 /// Configuration for token rate limiting.
@@ -249,12 +249,8 @@ impl EventProcessor {
         // GLOBAL throttle is the correct first write-free admission control for
         // unique-ID floods. When the budget is exceeded we shed the event
         // without unwrapping and without touching the content-hash cache.
-        let admission = self.global_unwrap_limiter.check_and_increment(&()).await;
-        if !admission.is_allowed() {
-            trace!(
-                reason = admission.limit_reason(),
-                "Shed event before unwrap (global admission control)"
-            );
+        if let Err(limit) = self.global_unwrap_limiter.charge(()).map(Charge::keep) {
+            trace!(reason = limit.reason(), "Shed event before unwrap");
             self.metrics.record_event_shed();
             self.metrics
                 .observe_event_processing_duration(EventOutcome::Shed, started_at.elapsed_secs());
@@ -324,7 +320,10 @@ impl EventProcessor {
             }
         };
 
-        match self.process_inner(trigger).await {
+        let outcome = self.process_inner(trigger).await;
+        // By now every charge is kept or refunded.
+        self.publish_token_limiter_sizes();
+        match outcome {
             Ok(ProcessOutcome::Admitted) => {
                 self.mark_seen(content_hash).await;
 
@@ -505,12 +504,11 @@ impl EventProcessor {
         // Rate limiting happens BEFORE decryption intentionally:
         // Prevents wasting CPU on tokens we'll immediately rate-limit anyway.
         let mut payloads = Vec::with_capacity(chunks.len());
-        let mut admitted_tokens: Vec<AdmittedToken> = Vec::with_capacity(chunks.len());
+        let mut admitted_tokens = Vec::with_capacity(chunks.len());
         let mut unique_tokens = HashSet::with_capacity(chunks.len());
         let mut rate_limited_any = false;
         for bytes in chunks {
-            let encrypted_key = Self::hash_bytes(bytes);
-            if !unique_tokens.insert(encrypted_key) {
+            if !unique_tokens.insert(bytes) {
                 trace!("Skipping repeated encrypted token within trigger");
                 continue;
             }
@@ -528,59 +526,27 @@ impl EventProcessor {
                 continue;
             }
 
-            // Rate limit check 1: encrypted token (replay protection)
-            let encrypted_result = self
-                .encrypted_token_limiter
-                .check_and_increment(&encrypted_key)
-                .await;
-            if encrypted_result.admission_evicted() {
-                self.metrics
-                    .record_rate_limit_admission_eviction("encrypted_token");
-            }
-            self.publish_rate_limit_gauge("encrypted_token", encrypted_result.sampled_cache_len());
-            if !encrypted_result.is_allowed() {
+            // Rate limit check 1: encrypted token (replay protection). Every
+            // early exit below refunds the charge by dropping it, except after
+            // a failed decrypt.
+            let Some(encrypted_charge) =
+                self.charge_token(&self.encrypted_token_limiter, "encrypted_token", bytes)
+            else {
                 rate_limited_any = true;
-                trace!(
-                    reason = encrypted_result.limit_reason(),
-                    "Rate limited encrypted token"
-                );
-                self.metrics
-                    .record_rate_limited("encrypted_token", encrypted_result.limit_reason());
-
                 continue;
-            }
-            let encrypted_reservation = encrypted_result
-                .reservation()
-                .expect("allowed encrypted-token admission must carry a reservation");
-            // The encrypted-token limiter has now been charged. From here every
-            // exit path must resolve this guard: refund on a device reject or an
-            // undispatchable-token drop, keep on decrypt failure, commit on full
-            // admission. This is the fix for the #170 stranded encrypted charge.
-            let mut guard = AdmissionGuard::new(
-                &self.encrypted_token_limiter,
-                &self.device_token_limiter,
-                encrypted_key,
-                encrypted_reservation,
-            );
+            };
 
             // The pre-unwrap global limiter charges once per event before
             // NIP-59 unwrap. Token decrypt also performs asymmetric ECDH, so
             // charge the same global budget once per actual decrypt attempt as
-            // well. If the budget is exhausted, refund the encrypted-token
-            // charge for this token and leave this plus the remaining tokens
-            // retryable; distinct garbage blobs should not amplify one admitted
-            // event into unbounded token-decrypt CPU.
-            let decrypt_admission = self.global_unwrap_limiter.check_and_increment(&()).await;
-            if !decrypt_admission.is_allowed() {
-                guard.refund().await;
+            // well. If the budget is exhausted, leave this plus the remaining
+            // tokens retryable; distinct garbage blobs should not amplify one
+            // admitted event into unbounded token-decrypt CPU.
+            if let Err(limit) = self.global_unwrap_limiter.charge(()).map(Charge::keep) {
                 rate_limited_any = true;
-                trace!(
-                    reason = decrypt_admission.limit_reason(),
-                    "Rate limited token decrypt attempt"
-                );
-                self.metrics
-                    .record_rate_limited("global_decrypt", decrypt_admission.limit_reason());
-
+                let reason = limit.reason();
+                trace!(reason, "Rate limited token decrypt attempt");
+                self.metrics.record_rate_limited("global_decrypt", reason);
                 break;
             }
 
@@ -602,7 +568,7 @@ impl EventProcessor {
                     // encrypted blobs should still spend replay/spam budget.
                     // A decrypt failure is permanent for this token, but not
                     // for transiently-shed siblings in the same event.
-                    guard.keep_charge();
+                    encrypted_charge.keep();
                     trace!(error = %e, "Failed to decrypt token (ignoring)");
                     self.metrics.record_token_decryption_failed();
                     self.metrics.observe_token_decrypt_duration(
@@ -618,11 +584,9 @@ impl EventProcessor {
             // after decrypt, but it is known BEFORE the device-token limiter is
             // charged. If the dispatcher could not send this token — its platform
             // is unconfigured, or (FCM) the token bytes are not UTF-8 — drop it
-            // now, refunding the encrypted charge (no device charge yet) and
-            // recording a real drop metric, instead of letting `dispatch()` drop
-            // it silently after both limiters were charged.
+            // now, recording a real drop metric, instead of letting `dispatch()`
+            // drop it silently after both limiters were charged.
             if !self.push_dispatcher.accepts(payload.platform) {
-                guard.refund().await;
                 let platform = platform_metric_label(payload.platform);
                 trace!(platform, "Dropping token: platform not configured");
                 self.metrics.record_push_failed(platform, "unconfigured");
@@ -630,7 +594,6 @@ impl EventProcessor {
                 continue;
             }
             if !PushDispatcher::token_is_encodable(&payload) {
-                guard.refund().await;
                 let platform = platform_metric_label(payload.platform);
                 trace!(platform, "Dropping token: device token not encodable");
                 self.metrics
@@ -640,43 +603,20 @@ impl EventProcessor {
             }
 
             // Rate limit check 2: Is this device token within rate limits?
-            let device_key = Self::hash_device_token_key(&payload);
-            let device_result = self
-                .device_token_limiter
-                .check_and_increment(&device_key)
-                .await;
-            if device_result.admission_evicted() {
-                self.metrics
-                    .record_rate_limit_admission_eviction("device_token");
-            }
-            self.publish_rate_limit_gauge("device_token", device_result.sampled_cache_len());
-            if !device_result.is_allowed() {
-                // The device limiter rejected this token. Refund the encrypted
-                // charge already spent for it (#170): without this, the encrypted
-                // blob's replay/spam budget was consumed for a token that was
-                // never admitted, so a legitimate transient redelivery could read
-                // as a replay.
-                guard.refund().await;
+            // If not, the encrypted token's charge must be refunded (#170), or a
+            // legitimate transient redelivery could read as a replay.
+            let device_key = (payload.platform.as_byte(), &*payload.device_token);
+            let Some(device_charge) =
+                self.charge_token(&self.device_token_limiter, "device_token", device_key)
+            else {
                 rate_limited_any = true;
-                trace!(
-                    reason = device_result.limit_reason(),
-                    "Rate limited device token"
-                );
-                self.metrics
-                    .record_rate_limited("device_token", device_result.limit_reason());
-
                 continue;
-            }
-            let device_reservation = device_result
-                .reservation()
-                .expect("allowed device-token admission must carry a reservation");
-            guard.add_device_charge(device_key, device_reservation);
+            };
 
-            // Keep this paired with `payloads`: dispatch admission failure
-            // rolls back exactly the rate-limit increments for admitted work.
             admitted_tokens.push(AdmittedToken {
                 platform: payload.platform,
-                charges: guard.commit(),
+                encrypted_charge,
+                device_charge,
             });
             payloads.push(payload);
         }
@@ -697,13 +637,13 @@ impl EventProcessor {
         let dispatch_started_at = StageTimer::start();
         match self.push_dispatcher.dispatch(payloads).await {
             Ok(admission) => {
-                // A provider whose queue was full queued none of its share;
-                // refund those tokens like a whole-batch failure would.
-                for admitted in admitted_tokens
-                    .iter()
-                    .filter(|admitted| admission.rejected.contains(&admitted.platform))
-                {
-                    self.rollback_charges(&admitted.charges).await;
+                // A provider whose queue was full queued none of its share, so
+                // those charges are refunded, as all are when dispatch fails.
+                for token in admitted_tokens {
+                    if !admission.rejected.contains(&token.platform) {
+                        token.encrypted_charge.keep();
+                        token.device_charge.keep();
+                    }
                 }
                 self.metrics.observe_push_dispatch_admission_duration(
                     OperationOutcome::Success,
@@ -719,10 +659,6 @@ impl EventProcessor {
                 Ok(ProcessOutcome::Admitted)
             }
             Err(e) => {
-                for admitted in &admitted_tokens {
-                    self.rollback_charges(&admitted.charges).await;
-                }
-
                 self.metrics.observe_push_dispatch_admission_duration(
                     OperationOutcome::Failed,
                     dispatch_started_at.elapsed_secs(),
@@ -734,42 +670,35 @@ impl EventProcessor {
         }
     }
 
-    /// Roll back the rate-limit increments of a token that was not queued.
-    async fn rollback_charges(&self, charges: &AdmittedCharges) {
-        self.encrypted_token_limiter
-            .rollback_increment(&charges.encrypted_key, charges.encrypted_reservation)
-            .await;
-        self.device_token_limiter
-            .rollback_increment(&charges.device_key, charges.device_reservation)
-            .await;
-    }
-
-    /// Publish a sampled live rate-limit cache size to the gauge (#125).
+    /// Charge a per-token limiter and record the outcome.
     ///
-    /// `check_and_increment` returns `Some(len)` on the sampled fraction of
-    /// admissions and `None` otherwise, so this refreshes the
-    /// `transponder_rate_limit_cache_size` gauge as the cache grows toward
-    /// capacity — making saturation onset visible without waiting for the 60s
-    /// cleanup tick — while keeping the metric's existing per-`cache_type`
-    /// label shape and paying a gauge write only on sampled calls.
-    fn publish_rate_limit_gauge(&self, cache_type: &str, sampled_len: Option<usize>) {
-        if let Some(len) = sampled_len {
-            self.metrics.set_rate_limit_cache_size(cache_type, len);
+    /// Returns `None` when the key is at a limit.
+    fn charge_token<'a>(
+        &self,
+        limiter: &'a RateLimiter,
+        name: &'static str,
+        key: impl Hash,
+    ) -> Option<Charge<'a>> {
+        match limiter.charge(key) {
+            Ok(charge) => {
+                if charge.evicted() {
+                    self.metrics.record_rate_limit_admission_eviction(name);
+                }
+                Some(charge)
+            }
+            Err(limit) => {
+                let reason = limit.reason();
+                trace!(limiter = name, reason, "Rate limited token");
+                self.metrics.record_rate_limited(name, reason);
+                None
+            }
         }
     }
 
-    /// Hash arbitrary bytes to a fixed-size key for rate limiting.
+    /// Hash decoded trigger content for replay protection.
     fn hash_bytes(data: &[u8]) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(data);
-        hasher.finalize().into()
-    }
-
-    /// Hash device token key (platform || device_token) for rate limiting.
-    fn hash_device_token_key(payload: &TokenPayload) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update([payload.platform.as_byte()]);
-        hasher.update(&payload.device_token);
         hasher.finalize().into()
     }
 
@@ -870,41 +799,28 @@ impl EventProcessor {
             );
         }
 
-        // Clean global pre-unwrap admission limiter cache.
-        // It only holds a single fixed key, but cleaning it keeps the limiter
-        // memory bounded and behavior consistent with the other limiters.
-        self.global_unwrap_limiter.cleanup().await;
+        self.global_unwrap_limiter.cleanup();
+        for (name, limiter) in self.token_limiters() {
+            let removed = limiter.cleanup();
+            if removed > 0 {
+                self.metrics.record_rate_limit_evictions(name, removed);
+                debug!(limiter = name, removed, "Cleaned up rate limiter");
+            }
+        }
+        self.publish_token_limiter_sizes();
+    }
 
-        // Clean encrypted token rate limiter cache
-        let encrypted_stats = self.encrypted_token_limiter.cleanup().await;
-        self.metrics
-            .set_rate_limit_cache_size("encrypted_token", encrypted_stats.remaining);
-        if encrypted_stats.evicted > 0 {
-            self.metrics
-                .record_rate_limit_evictions("encrypted_token", encrypted_stats.evicted);
-        }
-        if encrypted_stats.evicted > 0 {
-            debug!(
-                removed = encrypted_stats.evicted,
-                remaining = encrypted_stats.remaining,
-                "Cleaned up encrypted token rate limit cache"
-            );
-        }
+    fn token_limiters(&self) -> [(&'static str, &RateLimiter); 2] {
+        [
+            ("encrypted_token", &self.encrypted_token_limiter),
+            ("device_token", &self.device_token_limiter),
+        ]
+    }
 
-        // Clean device token rate limiter cache
-        let device_stats = self.device_token_limiter.cleanup().await;
-        self.metrics
-            .set_rate_limit_cache_size("device_token", device_stats.remaining);
-        if device_stats.evicted > 0 {
+    fn publish_token_limiter_sizes(&self) {
+        for (name, limiter) in self.token_limiters() {
             self.metrics
-                .record_rate_limit_evictions("device_token", device_stats.evicted);
-        }
-        if device_stats.evicted > 0 {
-            debug!(
-                removed = device_stats.evicted,
-                remaining = device_stats.remaining,
-                "Cleaned up device token rate limit cache"
-            );
+                .set_rate_limit_cache_size(name, limiter.tracked_keys());
         }
     }
 
@@ -1761,32 +1677,18 @@ mod tests {
         assert_eq!(dispatched("fcm"), 0.0);
         // Only the queued APNs token keeps its rate-limit charges; the rejected
         // FCM token's charges are refunded.
-        let hits = |counts: Option<(u32, u32)>| counts.map_or(0, |(_, hour)| hour);
         for (encrypted, platform, token, expected) in [
-            (&apns_encrypted, Platform::Apns, apns_token, 1),
-            (&fcm_encrypted, Platform::Fcm, fcm_token, 0),
+            (&apns_encrypted, Platform::Apns, apns_token, (1, 1)),
+            (&fcm_encrypted, Platform::Fcm, fcm_token, (0, 0)),
         ] {
-            let encrypted_key = EventProcessor::hash_bytes(encrypted);
-            let device_key = EventProcessor::hash_device_token_key(&TokenPayload {
-                platform,
-                device_token: token.device_token.into(),
-            });
             assert_eq!(
-                hits(
-                    processor
-                        .encrypted_token_limiter
-                        .peek_counts(&encrypted_key)
-                        .await
-                ),
+                processor.encrypted_token_limiter.counts(encrypted),
                 expected
             );
             assert_eq!(
-                hits(
-                    processor
-                        .device_token_limiter
-                        .peek_counts(&device_key)
-                        .await
-                ),
+                processor
+                    .device_token_limiter
+                    .counts((platform.as_byte(), &token.device_token)),
                 expected
             );
         }
@@ -1805,7 +1707,6 @@ mod tests {
 
         let encryptor = TokenEncryptor::from_keys(&server_keys);
         let encrypted = encryptor.encrypt(&TestToken::apns(device_token));
-        let encrypted_key = EventProcessor::hash_bytes(&encrypted);
         let content = NotificationContentBuilder::new(&server_keys)
             .with_raw_token(BASE64_STANDARD.encode(&encrypted))
             .build();
@@ -1836,14 +1737,8 @@ mod tests {
         assert!(!processor.process(&event).await.unwrap());
         assert_eq!(processor.cache_len(), 0);
 
-        assert_eq!(
-            processor
-                .encrypted_token_limiter
-                .peek_counts(&encrypted_key)
-                .await,
-            Some((0, 0))
-        );
-        assert!(processor.device_token_limiter.is_empty().await);
+        assert_eq!(processor.encrypted_token_limiter.tracked_keys(), 0);
+        assert_eq!(processor.device_token_limiter.tracked_keys(), 0);
         assert_eq!(
             counter_value(&metrics, "transponder_events_processed_total", &[]),
             0.0
@@ -2398,7 +2293,6 @@ mod tests {
         // limiter is now at its 1/min cap and rejects the token.
         let encryptor = TokenEncryptor::from_keys(&server_keys);
         let encrypted = encryptor.encrypt(&TestToken::apns(device_token));
-        let encrypted_key = EventProcessor::hash_bytes(&encrypted);
         let content = NotificationContentBuilder::new(&server_keys)
             .with_raw_token(BASE64_STANDARD.encode(&encrypted))
             .build();
@@ -2408,15 +2302,9 @@ mod tests {
 
         assert!(!processor.process(&event2).await.unwrap());
 
-        // The encrypted charge for event2's blob was refunded on the device
-        // reject: its key holds no residual hit (the entry is removed once both
-        // counters reach zero).
         assert_eq!(
-            processor
-                .encrypted_token_limiter
-                .peek_counts(&encrypted_key)
-                .await,
-            None,
+            processor.encrypted_token_limiter.counts(&encrypted),
+            (0, 0),
             "device reject must refund the encrypted-token charge (#170)"
         );
     }
@@ -2460,7 +2348,6 @@ mod tests {
         let encrypted = encryptor.encrypt(&TestToken::apns(
             "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344",
         ));
-        let encrypted_key = EventProcessor::hash_bytes(&encrypted);
         let content = NotificationContentBuilder::new(&server_keys)
             .with_raw_token(BASE64_STANDARD.encode(&encrypted))
             .build();
@@ -2474,15 +2361,12 @@ mod tests {
 
         // The encrypted charge was refunded — no stranded budget (#177).
         assert_eq!(
-            processor
-                .encrypted_token_limiter
-                .peek_counts(&encrypted_key)
-                .await,
-            None,
+            processor.encrypted_token_limiter.tracked_keys(),
+            0,
             "unconfigured-platform drop must refund the encrypted charge"
         );
         // The device limiter was never charged (drop happens before it).
-        assert!(processor.device_token_limiter.is_empty().await);
+        assert_eq!(processor.device_token_limiter.tracked_keys(), 0);
         // The drop is recorded by a real metric.
         assert_eq!(
             counter_value(
@@ -2634,7 +2518,6 @@ mod tests {
         };
         let encrypted = encryptor.encrypt(&non_utf8_fcm);
         assert_eq!(encrypted.len(), ENCRYPTED_TOKEN_SIZE);
-        let encrypted_key = EventProcessor::hash_bytes(&encrypted);
         let content = NotificationContentBuilder::new(&server_keys)
             .with_raw_token(BASE64_STANDARD.encode(&encrypted))
             .build();
@@ -2645,14 +2528,11 @@ mod tests {
         assert!(processor.process(&event).await.unwrap());
 
         assert_eq!(
-            processor
-                .encrypted_token_limiter
-                .peek_counts(&encrypted_key)
-                .await,
-            None,
+            processor.encrypted_token_limiter.tracked_keys(),
+            0,
             "non-UTF-8 FCM drop must refund the encrypted charge"
         );
-        assert!(processor.device_token_limiter.is_empty().await);
+        assert_eq!(processor.device_token_limiter.tracked_keys(), 0);
         assert_eq!(
             counter_value(
                 &metrics,
@@ -2677,7 +2557,6 @@ mod tests {
 
         // A correctly-sized but undecryptable blob (random bytes).
         let junk = vec![0x11u8; crate::crypto::token::ENCRYPTED_TOKEN_SIZE];
-        let encrypted_key = EventProcessor::hash_bytes(&junk);
         let content = NotificationContentBuilder::new(&server_keys)
             .with_raw_token(BASE64_STANDARD.encode(&junk))
             .build();
@@ -2703,11 +2582,8 @@ mod tests {
 
         // The encrypted charge is retained: the blob spent its replay budget.
         assert_eq!(
-            processor
-                .encrypted_token_limiter
-                .peek_counts(&encrypted_key)
-                .await,
-            Some((1, 1)),
+            processor.encrypted_token_limiter.counts(&junk),
+            (1, 1),
             "decrypt-failure path must keep the encrypted charge (#170 note)"
         );
     }
@@ -2745,14 +2621,12 @@ mod tests {
         ));
 
         // Build many events, each with a distinct encrypted blob for the same
-        // device token, and track each blob's encrypted-limiter key.
+        // device token.
         let encryptor = TokenEncryptor::from_keys(&server_keys);
         const EVENTS: usize = 40;
         let mut events = Vec::with_capacity(EVENTS);
-        let mut encrypted_keys = Vec::with_capacity(EVENTS);
         for _ in 0..EVENTS {
             let encrypted = encryptor.encrypt(&TestToken::apns(device_token));
-            encrypted_keys.push(EventProcessor::hash_bytes(&encrypted));
             let content = NotificationContentBuilder::new(&server_keys)
                 .with_raw_token(BASE64_STANDARD.encode(&encrypted))
                 .build();
@@ -2772,84 +2646,67 @@ mod tests {
             let _ = handle.await.expect("task panicked");
         }
 
-        // Count encrypted charges that remain across every distinct blob.
-        let mut residual_encrypted = 0usize;
-        for key in &encrypted_keys {
-            if processor
-                .encrypted_token_limiter
-                .peek_counts(key)
-                .await
-                .is_some()
-            {
-                residual_encrypted += 1;
-            }
-        }
-
-        // The device limiter admitted at most DEVICE_LIMIT tokens; every other
-        // blob's encrypted charge was refunded on its device reject. Anything
-        // above DEVICE_LIMIT would be a stranded charge.
-        assert!(
-            residual_encrypted <= DEVICE_LIMIT as usize,
-            "stranded encrypted charges: {residual_encrypted} > device limit {DEVICE_LIMIT}"
-        );
-        // All admitted tokens share one device key (same device token), so the
-        // device limiter holds a single entry whose hit count equals the number
-        // of admitted tokens. Residual encrypted charges must equal exactly that
-        // — one retained encrypted charge per admitted (device-charged) token,
-        // none stranded.
-        let device_payload = TokenPayload {
-            platform: Platform::Apns,
-            device_token: hex::decode(device_token).expect("valid hex").into(),
-        };
-        let device_key = EventProcessor::hash_device_token_key(&device_payload);
-        let device_hits = processor
-            .device_token_limiter
-            .peek_counts(&device_key)
-            .await
-            .map(|(minute, _)| minute as usize)
-            .unwrap_or(0);
+        // The device limiter admitted DEVICE_LIMIT tokens. Each of their blobs
+        // keeps its encrypted charge, and every other blob's was refunded.
+        let device_token = hex::decode(device_token).expect("valid hex");
         assert_eq!(
-            residual_encrypted, device_hits,
-            "residual encrypted charges must match device-admitted hit count exactly"
+            processor
+                .device_token_limiter
+                .counts((Platform::Apns.as_byte(), &device_token))
+                .0,
+            DEVICE_LIMIT
+        );
+        assert_eq!(
+            processor.encrypted_token_limiter.tracked_keys(),
+            DEVICE_LIMIT as usize
         );
     }
 
     #[tokio::test]
-    async fn test_live_rate_limit_cache_size_gauge_updates_before_cleanup() {
-        // #125: the rate-limit cache-size gauge must reflect growth on the
-        // admission path, not only at the 60s cleanup tick. The first admission
-        // is sampled, so the gauge is non-zero after processing without any
-        // cleanup call.
+    async fn the_metrics_follow_what_the_token_limiters_remember() {
         let server_keys = Keys::generate();
         let sender_keys = Keys::generate();
-        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
-
-        let event =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
+        let [event, unsent] = [
+            "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344",
+            "11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd",
+        ]
+        .map(|token| scenarios::single_apns_notification(&server_keys, &sender_keys, token));
         let (processor, metrics) = create_processor_with_metrics(&server_keys);
+        let sizes = || {
+            ["encrypted_token", "device_token"].map(|limiter| {
+                metric_gauge_value(
+                    &metrics,
+                    "transponder_rate_limit_cache_size",
+                    &[("type", limiter)],
+                )
+            })
+        };
 
-        assert!(processor.process(&event).await.unwrap());
+        // The sizes are up to date without waiting for a cleanup (#125).
+        assert!(processor.process(&event.await).await.unwrap());
+        assert_eq!(sizes(), [1.0, 1.0]);
 
-        // No cleanup() has run; the gauge was updated opportunistically on the
-        // sampled admission.
-        assert_eq!(
-            metric_gauge_value(
-                &metrics,
-                "transponder_rate_limit_cache_size",
-                &[("type", "encrypted_token")],
-            ),
-            1.0,
-            "encrypted-token cache-size gauge must update on admission (#125)"
-        );
-        assert_eq!(
-            metric_gauge_value(
-                &metrics,
-                "transponder_rate_limit_cache_size",
-                &[("type", "device_token")],
-            ),
-            1.0,
-            "device-token cache-size gauge must update on admission (#125)"
-        );
+        // A token that could not be queued is not remembered.
+        processor.push_dispatcher.wait_for_completion().await;
+        assert!(!processor.process(&unsent.await).await.unwrap());
+        assert_eq!(sizes(), [1.0, 1.0]);
+
+        // After 70 minutes the uses are out of every window.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(70 * 60)).await;
+        processor.cleanup().await;
+        assert_eq!(sizes(), [0.0, 0.0]);
+        for limiter in ["encrypted_token", "device_token"] {
+            assert_eq!(
+                counter_value(
+                    &metrics,
+                    "transponder_rate_limit_evictions_total",
+                    &[("type", limiter)],
+                ),
+                1.0,
+                "{limiter}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3109,7 +2966,7 @@ mod tests {
 
         // A relay redelivery of the same event ID within the dedup window is not
         // dropped as a duplicate; once the rate window resets it is admitted.
-        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::advance(Duration::from_secs(70)).await;
         assert!(processor.process(&event).await.unwrap());
         assert_eq!(
             counter_value(&metrics, "transponder_events_processed_total", &[]),
@@ -3233,7 +3090,7 @@ mod tests {
             1.0
         );
 
-        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::advance(Duration::from_secs(70)).await;
 
         // With no prior dispatch the whole trigger remains retryable. V2 no
         // longer keeps a second token-terminal cache, so the invalid sibling is
@@ -3309,7 +3166,7 @@ mod tests {
             2.0 // warmup + admitted sibling
         );
 
-        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::advance(Duration::from_secs(70)).await;
 
         assert!(!processor.process(&event).await.unwrap());
         assert_eq!(
@@ -3400,7 +3257,7 @@ mod tests {
             1.0
         );
 
-        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::advance(Duration::from_secs(70)).await;
 
         assert!(
             !processor.process(&event).await.unwrap(),
@@ -3513,7 +3370,7 @@ mod tests {
         );
 
         // After the window resets, the previously shed event is admitted.
-        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::advance(Duration::from_secs(70)).await;
         assert!(processor.process(&flood_event).await.unwrap());
     }
 
@@ -3543,7 +3400,7 @@ mod tests {
         );
 
         // Past the minute window, budget recovers and events flow again.
-        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::advance(Duration::from_secs(70)).await;
 
         let event3 =
             scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
@@ -3603,45 +3460,115 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_capacity_limit_records_metric() {
+    async fn each_refusal_is_counted_with_its_reason() {
         let server_keys = Keys::generate();
         let sender_keys = Keys::generate();
         let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
 
+        for (limiter, reason, config) in [
+            (
+                "device_token",
+                "minute",
+                TokenRateLimitConfig {
+                    device_token_per_minute: 1,
+                    ..TokenRateLimitConfig::default()
+                },
+            ),
+            (
+                "device_token",
+                "hour",
+                TokenRateLimitConfig {
+                    device_token_per_hour: 1,
+                    ..TokenRateLimitConfig::default()
+                },
+            ),
+            (
+                // There is room for one key, which is at its limit.
+                "encrypted_token",
+                "capacity",
+                TokenRateLimitConfig {
+                    max_cache_size: NonZeroUsize::MIN,
+                    encrypted_token_per_minute: 1,
+                    ..TokenRateLimitConfig::default()
+                },
+            ),
+        ] {
+            let (processor, metrics) =
+                create_processor_with_metrics_and_rate_limits(&server_keys, config);
+            for admitted in [true, false] {
+                let event =
+                    scenarios::single_apns_notification(&server_keys, &sender_keys, device_token)
+                        .await;
+                assert_eq!(processor.process(&event).await.unwrap(), admitted);
+            }
+            assert_eq!(
+                counter_value(
+                    &metrics,
+                    "transponder_tokens_rate_limited_total",
+                    &[("type", limiter), ("reason", reason)],
+                ),
+                1.0,
+                "{limiter} {reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn neither_the_logs_nor_the_metrics_identify_a_token() {
+        use crate::test_vectors::{GiftWrapBuilder, TestToken, TokenEncryptor, trigger_content};
+        use base64::prelude::*;
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(Arc::new(log.reopen().unwrap()))
+                .finish(),
+        );
+
+        let server_keys = Keys::generate();
+        let device_token = "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344";
+        let sent = TokenEncryptor::from_keys(&server_keys).encrypt(&TestToken::apns(device_token));
+        let mut broken = sent.clone();
+        broken[ENCRYPTED_TOKEN_SIZE - 1] ^= 1;
         let (processor, metrics) = create_processor_with_metrics_and_rate_limits(
             &server_keys,
             TokenRateLimitConfig {
-                max_cache_size: NonZeroUsize::new(3).unwrap(),
-                max_tokens_per_event: NonZeroUsize::new(DEFAULT_MAX_TOKENS_PER_EVENT).unwrap(),
                 encrypted_token_per_minute: 1,
-                encrypted_token_per_hour: 100,
-                device_token_per_minute: 100,
-                device_token_per_hour: 1000,
-                global_unwrap_per_minute: 1000,
-                global_unwrap_per_hour: 10000,
+                ..TokenRateLimitConfig::default()
             },
         );
 
-        for _ in 0..3 {
-            let event =
-                scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-            assert!(processor.process(&event).await.unwrap());
+        // The second trigger holds a token at its limit and one that is broken.
+        let gift_wraps = GiftWrapBuilder::new(server_keys, Keys::generate());
+        for chunks in [vec![sent.clone()], vec![sent.clone(), broken]] {
+            let event = gift_wraps.build(&trigger_content(&chunks)).await;
+            processor.process(&event).await.unwrap();
         }
+        processor.push_dispatcher.wait_for_completion().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(70 * 60)).await;
+        processor.cleanup().await;
 
-        // The sole token is shed by the capacity limit, so the event is a
-        // retryable rate-limit shed (returns false, not marked seen).
-        let event =
-            scenarios::single_apns_notification(&server_keys, &sender_keys, device_token).await;
-        assert!(!processor.process(&event).await.unwrap());
-
-        assert_eq!(
-            counter_value(
-                &metrics,
-                "transponder_tokens_rate_limited_total",
-                &[("type", "encrypted_token"), ("reason", "capacity")],
-            ),
-            1.0
-        );
+        let log = std::fs::read_to_string(log.path()).unwrap();
+        for logged in [
+            "Processed notification event",
+            "Rate limited token",
+            "Failed to decrypt token",
+            "Cleaned up rate limiter",
+        ] {
+            assert!(log.contains(logged), "{logged} is not in the log:\n{log}");
+        }
+        let output = log + &format!("{:?}", metrics.gather());
+        for secret in [
+            &device_token[..16],
+            "170, 187, 204, 221",
+            &hex::encode(&sent[..8]),
+            &BASE64_STANDARD.encode(&sent[..9]),
+            &format!("{:?}", &sent[..8]).replace(['[', ']'], ""),
+        ] {
+            assert!(!output.contains(secret), "{secret} is in:\n{output}");
+        }
     }
 
     // === marmot-push-v2 ===
@@ -3777,7 +3704,7 @@ mod tests {
             assert_eq!(decrypt_attempts(&metrics), 2);
             // ...and only they are tracked by the per-token limiter, so fresh
             // random padding on every trigger cannot churn its bounded cache.
-            assert_eq!(processor.encrypted_token_limiter.len().await, 2);
+            assert_eq!(processor.encrypted_token_limiter.tracked_keys(), 2);
             assert_eq!(
                 counter_value(
                     &metrics,

@@ -163,13 +163,9 @@ pub struct ServerConfig {
     /// Maximum tracked keys for each rate limit cache (encrypted token and
     /// device token).
     ///
-    /// This caps key cardinality separately from admitted-hit storage. Global
-    /// crypto rates control aggregate traffic; token rates bound each key's
-    /// hit deque. See the README rate-limit memory model for sizing and
-    /// allocation caveats.
-    ///
-    /// Unknown keys are rate limited at capacity until cleanup removes stale
-    /// entries. Default: 100,000 entries per cache.
+    /// A key takes about 150 bytes, however often it is used. When a limiter is
+    /// full, a new key replaces the one unused for longest that is below its
+    /// limits. Default: 100,000 keys per limiter.
     #[serde(default = "default_max_rate_limit_cache_size")]
     pub max_rate_limit_cache_size: usize,
 
@@ -290,8 +286,8 @@ pub struct RelayConfig {
 const MAX_RELAY_DURATION_SECS: u64 = 300;
 const MAX_CACHE_ENTRIES: usize = 1_000_000;
 
-/// Token ceilings bound individual hit deques; global ceilings control
-/// aggregate crypto admission and the shared global hit deque.
+/// Highest rate limits that can be configured, so that a mistyped number cannot
+/// switch a limit off.
 const MAX_TOKEN_RATE_PER_MINUTE: u32 = 1_000;
 const MAX_TOKEN_RATE_PER_HOUR: u32 = 10_000;
 const MAX_GLOBAL_RATE_PER_MINUTE: u32 = 10_000;
