@@ -61,8 +61,20 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Blocking-pool thread ceiling for the server Tokio runtime.
+///
+/// Tokio defaults to 512 blocking threads, which exceeds Compose's
+/// `pids_limit: 256`. Capping the blocking pool at 64 leaves headroom for async
+/// workers, GlitchTip's background worker, optional Arti threads, and
+/// `healthcheck` probes while keeping DNS and file `spawn_blocking` calls
+/// unstarved beside bounded crypto offload (`<= 32` event-processing + `<= 16`
+/// relay-intake permits).
+const MAX_BLOCKING_THREADS: usize = 64;
+
+/// Blocking-pool thread ceiling for the one-shot `healthcheck` CLI probe.
+const HEALTHCHECK_MAX_BLOCKING_THREADS: usize = 4;
+
+fn main() -> Result<()> {
     let args = Args::parse();
 
     if let Some(command) = args.command {
@@ -80,14 +92,20 @@ async fn main() -> Result<()> {
                     .with_context(|| format!("Failed to load config from {}", args.config))?;
                 show_push_v2_public_key(&mut config, json)
             }
-            Command::Healthcheck { url } => run_healthcheck(&url).await,
+            Command::Healthcheck { url } => tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(HEALTHCHECK_MAX_BLOCKING_THREADS)
+                .build()
+                .context("Failed to build healthcheck Tokio runtime")?
+                .block_on(run_healthcheck(&url)),
         };
     }
 
     let config = AppConfig::load(&args.config)
         .with_context(|| format!("Failed to load config from {}", args.config))?;
 
-    // The guard must stay in `main` so it outlives `run` and flushes GlitchTip events.
+    // The guard must stay in `main` and be created before the Tokio runtime so
+    // it outlives `run` and flushes GlitchTip events after the runtime drops.
     let _glitchtip_guard = telemetry::init(&config.glitchtip)?;
 
     telemetry::init_logging(&config.logging)?;
@@ -108,7 +126,13 @@ async fn main() -> Result<()> {
         "Starting Transponder"
     );
 
-    let result = run(config).await;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .build()
+        .context("Failed to build Tokio runtime")?;
+
+    let result = runtime.block_on(run(config));
     if let Err(error) = &result {
         // `{:#}` includes the causes.
         error!(error = %format!("{error:#}"), "Fatal error, shutting down");

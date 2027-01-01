@@ -193,6 +193,13 @@ impl Nip59Handler {
     ///    unsigned, so its `pubkey` field is otherwise attacker-chosen)
     /// 6. Verify the rumor is kind 446 and return its metadata and content
     pub async fn unwrap(&self, event: &Event) -> Result<UnwrappedNotification> {
+        self.unwrap_sync(event)
+    }
+
+    /// Synchronous core of [`Self::unwrap`] so callers running on a Tokio
+    /// runtime can offload the CPU-heavy NIP-44 decrypts, JSON parses, and
+    /// Schnorr verification onto the blocking pool.
+    pub(crate) fn unwrap_sync(&self, event: &Event) -> Result<UnwrappedNotification> {
         // Step 1: verify this is a gift wrap event.
         if event.kind != Kind::GiftWrap {
             return Err(Error::Crypto(format!(

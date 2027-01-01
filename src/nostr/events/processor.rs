@@ -8,30 +8,53 @@ use std::time::Duration;
 
 use nostr_sdk::prelude::*;
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tracing::{debug, trace, warn};
 
-use super::dedup::{Reservation, SeenEventStore, TriggerKey};
+use super::dedup::{CLEANUP_BATCH_SIZE, Reservation, SeenEventStore, TriggerKey};
 use crate::config::ServerConfig;
 use crate::crypto::nip59::ParsedTrigger;
 use crate::crypto::{Nip59Handler, Platform, PushV2Keyring, PushVersion, TokenDecryptor};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::metrics::{EventOutcome, Metrics, OperationOutcome};
 use crate::push::PushDispatcher;
 use crate::rate_limiter::{Charge, RateLimitConfig, RateLimiter};
 
+/// Upper bound on concurrent blocking-pool crypto tasks in [`EventProcessor`].
+///
+/// Paired with relay intake's verification concurrency bound (`<= 16`), this
+/// keeps total crypto blocking threads `<= 48` inside the 64-thread blocking
+/// pool so DNS and file `spawn_blocking` calls stay unstarved and small VMs do
+/// not thrash OS threads.
+const MAX_CRYPTO_CONCURRENCY: usize = 32;
+
+fn crypto_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(2, MAX_CRYPTO_CONCURRENCY)
+}
+
 /// Event processor for handling incoming gift-wrapped notifications.
 pub struct EventProcessor {
-    nip59_handler: Nip59Handler,
+    nip59_handler: Arc<Nip59Handler>,
     /// `marmot-push-v1` token decryptor (the server's Nostr secp256k1 key).
-    token_decryptor: TokenDecryptor,
+    token_decryptor: Arc<TokenDecryptor>,
     /// `marmot-push-v2` KEM keyring. `None` disables v2: v2 triggers are
     /// then rejected as an unsupported version.
-    push_v2_keyring: Option<PushV2Keyring>,
+    push_v2_keyring: Option<Arc<PushV2Keyring>>,
+    /// Bounds concurrent blocking-pool crypto tasks (unwrap/parse and batch
+    /// token decryption) so event floods cannot saturate Tokio's blocking pool.
+    crypto_permits: Arc<Semaphore>,
     push_dispatcher: Arc<PushDispatcher>,
     /// Short-lived SHA-256 deduplication state for decoded trigger content.
-    seen_events: Mutex<SeenEventStore>,
+    seen_events: SeenEventStore,
+    /// Test-only async pause gate so `seen_events()` can hold off dedup
+    /// updates on a single-threaded Tokio test runtime without blocking the
+    /// worker thread on a shard's `std::sync::Mutex`.
+    #[cfg(test)]
+    test_dedup_gate: tokio::sync::RwLock<()>,
     /// How long decoded trigger-content hashes remain in replay state.
     dedup_retention: Duration,
     /// Encrypted token rate limiter.
@@ -41,6 +64,32 @@ pub struct EventProcessor {
     /// Maximum encrypted tokens accepted in a single event.
     max_tokens_per_event: usize,
     metrics: Metrics,
+}
+
+/// Result returned from the blocking NIP-59 unwrap + trigger-parse task.
+enum ParseOutcome {
+    UnwrapFailed {
+        error: Error,
+        unwrap_secs: f64,
+    },
+    ParseFailed {
+        error: Error,
+        unwrap_secs: f64,
+        parse_secs: f64,
+    },
+    Parsed {
+        content_hash: TriggerKey,
+        trigger: ParsedTrigger,
+        content_len: usize,
+        unwrap_secs: f64,
+        parse_secs: f64,
+    },
+}
+
+/// Owned decryptor handle moved into the blocking batch-decrypt task.
+enum BatchDecryptor {
+    V1(Arc<TokenDecryptor>),
+    V2(Arc<PushV2Keyring>),
 }
 
 /// Counts an event as in progress, and counts a panic that ends it.
@@ -93,14 +142,20 @@ impl EventProcessor {
                 max_entries: cache_size(config.max_rate_limit_cache_size),
             })
         };
-        let seen_events = SeenEventStore::bounded(cache_size(config.max_dedup_cache_size));
+        let seen_events = SeenEventStore::bounded(
+            cache_size(config.max_dedup_cache_size),
+            config.max_concurrent_event_processing,
+        );
 
         Self {
-            nip59_handler: Nip59Handler::new(keys.clone()),
-            token_decryptor: TokenDecryptor::new(keys),
-            push_v2_keyring,
+            nip59_handler: Arc::new(Nip59Handler::new(keys.clone())),
+            token_decryptor: Arc::new(TokenDecryptor::new(keys)),
+            push_v2_keyring: push_v2_keyring.map(Arc::new),
+            crypto_permits: Arc::new(Semaphore::new(crypto_concurrency())),
             push_dispatcher,
-            seen_events: Mutex::new(seen_events),
+            seen_events,
+            #[cfg(test)]
+            test_dedup_gate: tokio::sync::RwLock::new(()),
             dedup_retention: Duration::from_secs(config.dedup_retention_secs),
             encrypted_token_limiter: token_limiter(
                 config.encrypted_token_rate_limit_per_minute,
@@ -192,7 +247,7 @@ impl EventProcessor {
             }
         };
 
-        let outcome = self.queue_pushes(trigger);
+        let outcome = self.queue_pushes(trigger).await;
         // By now every charge is kept or refunded.
         self.publish_token_limiter_sizes();
         if outcome == EventOutcome::Processed {
@@ -205,142 +260,246 @@ impl EventProcessor {
         outcome
     }
 
+    /// Run CPU-heavy crypto work on Tokio's blocking pool under the bounded
+    /// crypto semaphore, counting panics and failing closed on task errors.
+    async fn run_blocking_crypto<T, F>(&self, work: F) -> std::result::Result<T, ()>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let permit = Arc::clone(&self.crypto_permits)
+            .acquire_owned()
+            .await
+            .expect("crypto semaphore is never closed");
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|join_err| {
+            if join_err.is_panic() {
+                self.metrics.record_event_processing_panic();
+                warn!("Blocking crypto task panicked");
+            }
+        })
+    }
+
     /// Unwrap, validate, and parse a trigger before it can enter the content-hash cache.
     async fn parse_trigger(&self, event: &Event) -> Result<(TriggerKey, ParsedTrigger)> {
-        let started_at = Instant::now();
-        let notification = self.nip59_handler.unwrap(event).await;
-        self.metrics.observe_gift_wrap_unwrap_duration(
-            OperationOutcome::of(&notification),
-            started_at.elapsed().as_secs_f64(),
-        );
-        let notification = notification?;
-        debug!("Unwrapped notification request");
+        let nip59_handler = Arc::clone(&self.nip59_handler);
+        let event = event.clone();
+        let max_tokens = self.max_tokens_per_event;
+        let enabled = self.enabled_versions();
 
-        let started_at = Instant::now();
-        let trigger =
-            notification.parse_trigger(self.max_tokens_per_event, self.enabled_versions());
-        self.metrics.observe_notification_parse_duration(
-            OperationOutcome::of(&trigger),
-            started_at.elapsed().as_secs_f64(),
-        );
-        let trigger = trigger?;
-        self.metrics
-            .observe_tokens_per_event(trigger.chunks().len());
-        self.metrics
-            .observe_notification_content_size_bytes(notification.content.len());
-        self.metrics
-            .record_trigger_version(trigger.version.metric_label());
+        let outcome = self
+            .run_blocking_crypto(move || {
+                let unwrap_started = Instant::now();
+                let notification = nip59_handler.unwrap_sync(&event);
+                let unwrap_secs = unwrap_started.elapsed().as_secs_f64();
+                let notification = match notification {
+                    Ok(notification) => notification,
+                    Err(error) => return ParseOutcome::UnwrapFailed { error, unwrap_secs },
+                };
 
-        // Dedup key `(v, SHA-256(decoded content))`, padding included.
-        let content_hash = TriggerKey::new(trigger.version, Self::hash_bytes(&trigger.content));
+                let parse_started = Instant::now();
+                let trigger = notification.parse_trigger(max_tokens, enabled);
+                let parse_secs = parse_started.elapsed().as_secs_f64();
+                let trigger = match trigger {
+                    Ok(trigger) => trigger,
+                    Err(error) => {
+                        return ParseOutcome::ParseFailed {
+                            error,
+                            unwrap_secs,
+                            parse_secs,
+                        };
+                    }
+                };
 
-        Ok((content_hash, trigger))
+                let content_len = notification.content.len();
+                drop(notification);
+                // Dedup key `(v, SHA-256(decoded content))`, padding included.
+                let content_hash =
+                    TriggerKey::new(trigger.version, Self::hash_bytes(&trigger.content));
+
+                ParseOutcome::Parsed {
+                    content_hash,
+                    trigger,
+                    content_len,
+                    unwrap_secs,
+                    parse_secs,
+                }
+            })
+            .await
+            .map_err(|()| Error::Crypto("Trigger parsing task failed".to_string()))?;
+
+        match outcome {
+            ParseOutcome::UnwrapFailed { error, unwrap_secs } => {
+                self.metrics
+                    .observe_gift_wrap_unwrap_duration(OperationOutcome::Failed, unwrap_secs);
+                Err(error)
+            }
+            ParseOutcome::ParseFailed {
+                error,
+                unwrap_secs,
+                parse_secs,
+            } => {
+                self.metrics
+                    .observe_gift_wrap_unwrap_duration(OperationOutcome::Success, unwrap_secs);
+                debug!("Unwrapped notification request");
+                self.metrics
+                    .observe_notification_parse_duration(OperationOutcome::Failed, parse_secs);
+                Err(error)
+            }
+            ParseOutcome::Parsed {
+                content_hash,
+                trigger,
+                content_len,
+                unwrap_secs,
+                parse_secs,
+            } => {
+                self.metrics
+                    .observe_gift_wrap_unwrap_duration(OperationOutcome::Success, unwrap_secs);
+                debug!("Unwrapped notification request");
+                self.metrics
+                    .observe_notification_parse_duration(OperationOutcome::Success, parse_secs);
+                self.metrics
+                    .observe_tokens_per_event(trigger.chunks().len());
+                self.metrics
+                    .observe_notification_content_size_bytes(content_len);
+                self.metrics
+                    .record_trigger_version(trigger.version.metric_label());
+                Ok((content_hash, trigger))
+            }
+        }
     }
 
     /// Decrypt the tokens of a trigger, and queue a push for each that can be
     /// sent and is within the rate limits.
-    fn queue_pushes(&self, trigger: ParsedTrigger) -> EventOutcome {
+    async fn queue_pushes(&self, trigger: ParsedTrigger) -> EventOutcome {
         let version = trigger.version;
-        let chunks = trigger.chunks();
-        debug!(token_count = chunks.len(), "Decrypting tokens");
+        let token_count = trigger.chunks().len();
+        debug!(token_count, "Decrypting tokens");
 
         let keyring = match version {
             PushVersion::V1 => None,
-            PushVersion::V2 => Some(
+            PushVersion::V2 => Some(Arc::clone(
                 self.push_v2_keyring
                     .as_ref()
                     .expect("without a keyring, no v2 trigger is parsed"),
-            ),
+            )),
         };
 
-        // Rate limiting happens BEFORE decryption intentionally:
-        // Prevents wasting CPU on tokens we'll immediately rate-limit anyway.
-        let mut pushes = Vec::with_capacity(chunks.len());
-        let mut admitted_tokens = Vec::with_capacity(chunks.len());
-        let mut unique_tokens = HashSet::with_capacity(chunks.len());
+        // Phase 1 (async task): deduplicate chunks within the trigger, run the
+        // cheap v2 header precheck so padding/foreign keys never touch the rate
+        // limiter, and reserve encrypted-token charges BEFORE offloading crypto.
+        // The `Charge` guards stay on this task's stack across `.await` so any
+        // cancellation or blocking-task failure refunds every charge cleanly.
+        let mut pending_chunks = Vec::with_capacity(token_count);
         let mut rate_limited_any = false;
-        for bytes in chunks {
-            if !unique_tokens.insert(bytes) {
-                trace!("Skipping repeated encrypted token within trigger");
-                continue;
-            }
-
-            // For v2, validate the cheap `kem_id || server_key_id` header
-            // before touching the encrypted-token rate limiter so random
-            // padding chunks and foreign keys never hash 2,170 bytes or take
-            // the limiter lock.
-            let selected_v2 = match keyring {
-                Some(keyring) => {
-                    let started_at = Instant::now();
-                    match keyring.select_chunk(bytes) {
-                        Ok(selected) => Some(selected),
-                        Err(error) => {
-                            self.metrics.record_token_decryption(
-                                OperationOutcome::Failed,
-                                started_at.elapsed().as_secs_f64(),
-                            );
-                            trace!(%error, "Failed to decrypt token (ignoring)");
-                            continue;
-                        }
-                    }
-                }
-                None => None,
-            };
-
-            // Rate limit check 1: encrypted token (replay protection). Every
-            // early exit below refunds the charge by dropping it.
-            let Some(encrypted_charge) =
-                self.charge_token(&self.encrypted_token_limiter, "encrypted_token", bytes)
-            else {
-                rate_limited_any = true;
-                continue;
-            };
-
-            // Decrypt the token
-            let started_at = Instant::now();
-            let payload = match selected_v2 {
-                Some(selected) => selected.decrypt(),
-                None => self.token_decryptor.decrypt_bytes(bytes),
-            };
-            self.metrics.record_token_decryption(
-                OperationOutcome::of(&payload),
-                started_at.elapsed().as_secs_f64(),
-            );
-            let payload = match payload {
-                Ok(payload) => payload,
-                Err(error) => {
-                    // Silently ignore invalid tokens as advisory push hygiene.
-                    // Senders pad triggers with random chunks, so counting them
-                    // would make the limiter forget real tokens.
-                    // A decrypt failure is permanent for this token, but not
-                    // for transiently-shed siblings in the same event.
-                    trace!(%error, "Failed to decrypt token (ignoring)");
+        {
+            let mut unique_tokens = HashSet::with_capacity(token_count);
+            for (chunk_idx, bytes) in trigger.chunks().enumerate() {
+                if !unique_tokens.insert(bytes) {
+                    trace!("Skipping repeated encrypted token within trigger");
                     continue;
                 }
-            };
 
-            // A token that cannot be sent must not count against the limits.
-            let Some(push) = self.push_dispatcher.prepare(&payload) else {
-                continue;
-            };
+                if let Some(keyring) = keyring.as_deref() {
+                    let started_at = Instant::now();
+                    if let Err(error) = keyring.select(bytes) {
+                        self.metrics.record_token_decryption(
+                            OperationOutcome::Failed,
+                            started_at.elapsed().as_secs_f64(),
+                        );
+                        trace!(%error, "Failed to decrypt token (ignoring)");
+                        continue;
+                    }
+                }
 
-            // Rate limit check 2: Is this device token within rate limits?
-            // If not, the encrypted token's charge must be refunded (#170), or a
-            // legitimate transient redelivery could read as a replay.
-            let device_key = (payload.platform.as_byte(), &*payload.device_token);
-            let Some(device_charge) =
-                self.charge_token(&self.device_token_limiter, "device_token", device_key)
+                let Some(encrypted_charge) =
+                    self.charge_token(&self.encrypted_token_limiter, "encrypted_token", bytes)
+                else {
+                    rate_limited_any = true;
+                    continue;
+                };
+
+                pending_chunks.push((chunk_idx, encrypted_charge));
+            }
+        }
+
+        // Phase 2 & 3: offload decryption of all surviving chunks in a single
+        // blocking task, then apply device-token limits and atomic dispatch.
+        let mut pushes = Vec::with_capacity(pending_chunks.len());
+        let mut admitted_tokens = Vec::with_capacity(pending_chunks.len());
+        if !pending_chunks.is_empty() {
+            let indices: Vec<usize> = pending_chunks.iter().map(|(idx, _)| *idx).collect();
+            let decryptor = match keyring {
+                Some(keyring) => BatchDecryptor::V2(keyring),
+                None => BatchDecryptor::V1(Arc::clone(&self.token_decryptor)),
+            };
+            let Ok(decrypted) = self
+                .run_blocking_crypto(move || {
+                    let chunk_size = trigger.version.chunk_size();
+                    indices
+                        .into_iter()
+                        .map(|chunk_idx| {
+                            let start = chunk_idx * chunk_size;
+                            let bytes = &trigger.content[start..start + chunk_size];
+                            let started_at = Instant::now();
+                            let payload = match &decryptor {
+                                BatchDecryptor::V1(decryptor) => decryptor.decrypt_bytes(bytes),
+                                BatchDecryptor::V2(keyring) => keyring.decrypt_bytes(bytes),
+                            };
+                            (payload, started_at.elapsed().as_secs_f64())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
             else {
-                rate_limited_any = true;
-                continue;
+                return EventOutcome::Failed;
             };
 
-            admitted_tokens.push(AdmittedToken {
-                platform: payload.platform,
-                encrypted_charge,
-                device_charge,
-            });
-            pushes.push(push);
+            for ((_, encrypted_charge), (payload, elapsed_secs)) in
+                pending_chunks.into_iter().zip(decrypted)
+            {
+                self.metrics
+                    .record_token_decryption(OperationOutcome::of(&payload), elapsed_secs);
+                let payload = match payload {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        // Silently ignore invalid tokens as advisory push hygiene.
+                        // Senders pad triggers with random chunks, so counting them
+                        // would make the limiter forget real tokens.
+                        // A decrypt failure is permanent for this token, but not
+                        // for transiently-shed siblings in the same event.
+                        trace!(%error, "Failed to decrypt token (ignoring)");
+                        continue;
+                    }
+                };
+
+                // A token that cannot be sent must not count against the limits.
+                let Some(push) = self.push_dispatcher.prepare(&payload) else {
+                    continue;
+                };
+
+                // Rate limit check 2: Is this device token within rate limits?
+                // If not, the encrypted token's charge must be refunded (#170), or a
+                // legitimate transient redelivery could read as a replay.
+                let device_key = (payload.platform.as_byte(), &*payload.device_token);
+                let Some(device_charge) =
+                    self.charge_token(&self.device_token_limiter, "device_token", device_key)
+                else {
+                    rate_limited_any = true;
+                    continue;
+                };
+
+                admitted_tokens.push(AdmittedToken {
+                    platform: payload.platform,
+                    encrypted_charge,
+                    device_charge,
+                });
+                pushes.push(push);
+            }
         }
 
         if pushes.is_empty() {
@@ -411,11 +570,11 @@ impl EventProcessor {
 
     /// Atomically reserve a decoded trigger-content hash for processing.
     async fn try_reserve(&self, content_hash: TriggerKey) -> Reservation {
-        let mut seen = self.seen_events.lock().await;
-        let previous_len = seen.len();
-        let reservation = seen.reserve(content_hash, Instant::now());
-        if seen.len() != previous_len {
-            self.metrics.set_dedup_cache_size(seen.len());
+        #[cfg(test)]
+        let _gate = self.test_dedup_gate.read().await;
+        let (reservation, new_len) = self.seen_events.reserve(content_hash, self.dedup_retention);
+        if let Some(len) = new_len {
+            self.metrics.set_dedup_cache_size(len);
         }
         reservation
     }
@@ -430,17 +589,19 @@ impl EventProcessor {
     /// guard dropping, so an owner that never reaches this call still releases
     /// them.
     async fn release_reservation(&self, content_hash: &TriggerKey) {
-        let mut seen = self.seen_events.lock().await;
-        seen.release(content_hash);
+        #[cfg(test)]
+        let _gate = self.test_dedup_gate.read().await;
+        let remaining = self.seen_events.release(content_hash);
 
         // Update cache size metric
-        self.metrics.set_dedup_cache_size(seen.len());
+        self.metrics.set_dedup_cache_size(remaining);
     }
 
     /// Remember a reserved trigger as processed, from now on.
     async fn mark_seen(&self, content_hash: &TriggerKey) {
-        let mut seen = self.seen_events.lock().await;
-        seen.mark_terminal(content_hash, Instant::now());
+        #[cfg(test)]
+        let _gate = self.test_dedup_gate.read().await;
+        self.seen_events.mark_terminal(content_hash);
     }
 
     /// Clean up all caches by removing expired entries.
@@ -449,12 +610,16 @@ impl EventProcessor {
         let mut evicted = 0;
         let remaining = loop {
             // In batches, so that triggers do not wait for a long cleanup.
-            let mut seen = self.seen_events.lock().await;
-            let removed = seen.remove_expired(now, self.dedup_retention);
-            if removed == 0 {
-                break seen.len();
-            }
+            let removed = {
+                #[cfg(test)]
+                let _gate = self.test_dedup_gate.read().await;
+                self.seen_events.remove_expired(now, self.dedup_retention)
+            };
             evicted += removed;
+            if removed < CLEANUP_BATCH_SIZE {
+                break self.seen_events.len();
+            }
+            tokio::task::yield_now().await;
         };
 
         self.metrics.set_dedup_cache_size(remaining);
@@ -493,8 +658,32 @@ impl EventProcessor {
 
     /// The remembered triggers. While a test has them, no event can be finished.
     #[cfg(test)]
-    pub(crate) async fn seen_events(&self) -> tokio::sync::MutexGuard<'_, SeenEventStore> {
-        self.seen_events.lock().await
+    pub(crate) async fn seen_events(&self) -> SeenEventsTestGuard<'_> {
+        let _gate = self.test_dedup_gate.write().await;
+        SeenEventsTestGuard {
+            _gate,
+            store: &self.seen_events,
+            retention: self.dedup_retention,
+        }
+    }
+}
+
+/// Exclusive test guard returned by [`EventProcessor::seen_events`].
+#[cfg(test)]
+pub(crate) struct SeenEventsTestGuard<'a> {
+    _gate: tokio::sync::RwLockWriteGuard<'a, ()>,
+    store: &'a SeenEventStore,
+    retention: Duration,
+}
+
+#[cfg(test)]
+impl SeenEventsTestGuard<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.store.len()
+    }
+
+    pub(crate) fn reserve(&self, content_hash: TriggerKey) -> Reservation {
+        self.store.reserve(content_hash, self.retention).0
     }
 }
 
@@ -503,7 +692,7 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use tokio::task::JoinSet;
-    use tokio_test::{assert_pending, assert_ready, assert_ready_eq};
+    use tokio_test::{assert_pending, assert_ready};
 
     use super::*;
     use crate::crypto::token::{ENCRYPTED_TOKEN_SIZE, PLATFORM_FCM};
@@ -690,6 +879,23 @@ mod tests {
         assert_eq!(queued(&metrics, "apns"), 1.0);
     }
 
+    /// Waker backed by a `Notify` so manual-poll tests can wait deterministically
+    /// for a `spawn_blocking` wakeup without sleeping or spinning.
+    struct NotifyWaker(tokio::sync::Notify);
+
+    impl std::task::Wake for NotifyWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    fn poll_once<F: Future + Unpin>(fut: &mut F) -> (std::task::Poll<F::Output>, Arc<NotifyWaker>) {
+        let waker = Arc::new(NotifyWaker(tokio::sync::Notify::new()));
+        let std_waker = std::task::Waker::from(Arc::clone(&waker));
+        let mut cx = std::task::Context::from_waker(&std_waker);
+        (std::pin::Pin::new(fut).poll(&mut cx), waker)
+    }
+
     /// A copy that comes in between must wait, or its pushes would be sent too.
     #[tokio::test]
     async fn a_trigger_stays_reserved_until_it_is_recorded() {
@@ -698,18 +904,35 @@ mod tests {
         let (processor, metrics) = processor(&server_keys);
         let (content_hash, _) = processor.parse_trigger(&event).await.unwrap();
 
-        // Get the lock right after the delivery has used it for its reservation.
+        // Hold the dedup pause gate so `delivery` stops right after
+        // `parse_trigger`, before acquiring its reservation.
         let lock = processor.seen_events().await;
-        let mut delivery = tokio_test::task::spawn(processor.process(&event));
-        assert_pending!(delivery.poll());
+        let mut delivery = Box::pin(processor.process(&event));
+        // Poll 1: starts blocking `parse_trigger`.
+        let (poll, wake) = poll_once(&mut delivery);
+        assert_pending!(poll);
+        wake.0.notified().await;
+        // Poll 2: `parse_trigger` finishes and `try_reserve` parks on `lock`.
+        assert_pending!(poll_once(&mut delivery).0);
+
+        // Queue a second write lock behind `delivery`'s `try_reserve` read.
         let mut next_lock = tokio_test::task::spawn(processor.seen_events());
         assert!(next_lock.poll().is_pending());
         drop(lock);
-        assert_pending!(delivery.poll());
-        let mut seen_events = assert_ready!(next_lock.poll());
+
+        // Poll 3: `try_reserve` completes and releases its read guard (waking
+        // `next_lock`), then `queue_pushes` spawns its blocking decrypt task.
+        let (poll, wake) = poll_once(&mut delivery);
+        assert_pending!(poll);
+        let seen_events = assert_ready!(next_lock.poll());
+
+        // Poll 4: blocking token decryption completes, pushes are dispatched,
+        // and `mark_seen` parks on `seen_events`.
+        wake.0.notified().await;
+        assert_pending!(poll_once(&mut delivery).0);
 
         assert_eq!(queued(&metrics, "apns"), 1.0);
-        let copy = seen_events.reserve(content_hash, Instant::now());
+        let copy = seen_events.reserve(content_hash);
         assert!(matches!(copy, Reservation::Wait(_)));
     }
 
@@ -784,6 +1007,163 @@ mod tests {
         assert_eq!(processor.seen_events().await.len(), 1);
     }
 
+    /// Expired terminal entries must not continue rejecting redeliveries while
+    /// waiting up to 60 seconds for the next periodic cleanup tick.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_trigger_is_reprocessed_without_waiting_for_cleanup() {
+        let server_keys = Keys::generate();
+        let event = apns_trigger(&server_keys, DEVICE).await;
+        let (processor, metrics) =
+            processor_with(&server_keys, |server| server.dedup_retention_secs = 60);
+
+        assert_eq!(processor.process(&event).await, Processed);
+
+        tokio::time::advance(Duration::from_secs(60) - Duration::from_millis(1)).await;
+        assert_eq!(processor.process(&event).await, Duplicate);
+
+        // Crossing the retention boundary makes the trigger eligible again
+        // immediately, without calling `processor.cleanup()`.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(processor.process(&event).await, Processed);
+        assert_eq!(queued(&metrics, "apns"), 2.0);
+    }
+
+    /// Heavy event crypto (`parse_trigger` and token decryption) must run on
+    /// Tokio's blocking pool so async I/O worker threads stay responsive.
+    #[test]
+    fn parse_trigger_and_token_decryption_run_on_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let server_keys = Keys::generate();
+            let event = apns_trigger(&server_keys, DEVICE).await;
+            let (processor, metrics) = processor(&server_keys);
+            let processor = Arc::new(processor);
+
+            // Occupy the runtime's only blocking thread so any work offloaded to
+            // `spawn_blocking` must wait until we release it, while the single
+            // async worker thread remains free to run other async tasks.
+            let started = Arc::new(tokio::sync::Notify::new());
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let started_clone = Arc::clone(&started);
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_clone.notify_one();
+                let _ = release_rx.blocking_recv();
+            });
+            started.notified().await;
+
+            let parse_processor = Arc::clone(&processor);
+            let parse_event = event.clone();
+            let parse_task =
+                tokio::spawn(async move { parse_processor.parse_trigger(&parse_event).await });
+
+            // Yield to let `parse_task` start and hit `spawn_blocking`; a sibling
+            // async task still makes progress on the single worker thread.
+            let sibling_done = tokio::spawn(async { 42usize }).await.unwrap();
+            assert_eq!(sibling_done, 42);
+            assert!(
+                !parse_task.is_finished(),
+                "parse_trigger must offload crypto to the blocking pool"
+            );
+
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            let (_, parsed_trigger) = parse_task.await.unwrap().unwrap();
+
+            // Verify token decryption in `queue_pushes` also offloads to the
+            // blocking pool rather than running synchronously on the worker.
+            let started = Arc::new(tokio::sync::Notify::new());
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let started_clone = Arc::clone(&started);
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_clone.notify_one();
+                let _ = release_rx.blocking_recv();
+            });
+            started.notified().await;
+
+            let decrypt_processor = Arc::clone(&processor);
+            let decrypt_task =
+                tokio::spawn(async move { decrypt_processor.queue_pushes(parsed_trigger).await });
+
+            let sibling_done = tokio::spawn(async { 7usize }).await.unwrap();
+            assert_eq!(sibling_done, 7);
+            assert!(
+                !decrypt_task.is_finished(),
+                "queue_pushes must offload token decryption to the blocking pool"
+            );
+
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            assert_eq!(decrypt_task.await.unwrap(), Processed);
+            assert_eq!(queued(&metrics, "apns"), 1.0);
+        });
+    }
+
+    #[test]
+    fn cancelling_queue_pushes_during_blocking_decrypt_refunds_encrypted_charges() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let server_keys = Keys::generate();
+            let token = encrypt(&server_keys, &TestToken::apns(DEVICE));
+            let event = trigger(&server_keys, std::slice::from_ref(&token)).await;
+            let (processor, metrics) = processor_with(&server_keys, |server| {
+                server.encrypted_token_rate_limit_per_minute = 1;
+            });
+            let (_, parsed_trigger) = processor.parse_trigger(&event).await.unwrap();
+
+            // Occupy the single blocking thread so `queue_pushes` charges the
+            // encrypted-token limiter and then waits on `spawn_blocking`.
+            let started = Arc::new(tokio::sync::Notify::new());
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let started_clone = Arc::clone(&started);
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_clone.notify_one();
+                let _ = release_rx.blocking_recv();
+            });
+            started.notified().await;
+
+            {
+                let mut pending = Box::pin(processor.queue_pushes(parsed_trigger));
+                assert_pending!(poll_once(&mut pending).0);
+                // Charge is held while awaiting the blocking decrypt task.
+                assert!(processor.encrypted_token_limiter.charge(&token).is_err());
+                // Dropping the future simulates cancellation mid-await.
+            }
+
+            // Cancellation must refund the charge immediately.
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            assert_eq!(processor.process(&event).await, Processed);
+            assert_eq!(queued(&metrics, "apns"), 1.0);
+        });
+    }
+
+    #[tokio::test]
+    async fn blocking_crypto_panic_is_counted_without_leaking_payload() {
+        let server_keys = Keys::generate();
+        let (processor, metrics) = processor(&server_keys);
+        let log = LogCapture::start(tracing::Level::WARN);
+        let secret = "sensitive-panic-payload-do-not-log";
+
+        let result: std::result::Result<(), ()> = processor
+            .run_blocking_crypto(move || panic!("{secret}"))
+            .await;
+
+        assert!(result.is_err());
+        let panics = "transponder_event_processing_panicked_total";
+        assert_eq!(counter_value(&metrics, panics, &[]), 1.0);
+        assert!(!log.text().contains(secret), "{}", log.text());
+    }
+
     /// The server could not recognize a copy of this trigger, so it sends
     /// nothing rather than the same push twice.
     #[tokio::test]
@@ -847,6 +1227,22 @@ mod tests {
             });
             let earlier = apns_trigger(&server_keys, OTHER_DEVICE).await;
             assert_eq!(processor.process(&earlier).await, Processed);
+            // Let `earlier`'s background push task finish and return its queue
+            // slot before `fill_queue_for_test` snapshots `available_permits()`,
+            // otherwise it would release that slot while `process(&event)`
+            // yields on `spawn_blocking`.
+            loop {
+                processor.push_dispatcher.publish_gauges();
+                if gauge_value(
+                    &metrics,
+                    "transponder_push_queue_size",
+                    &[("platform", "apns")],
+                ) == 0.0
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
 
             let event = trigger(&server_keys, &chunks).await;
             let full = processor
@@ -876,16 +1272,40 @@ mod tests {
         let event = runtime.block_on(apns_trigger(&server_keys, DEVICE));
         let (processor, metrics) = processor(&server_keys);
 
-        // Pushes run on the runtime, so without one it panics.
-        let mut without_runtime = tokio_test::task::spawn(processor.process(&event));
-        let panic = catch_unwind(AssertUnwindSafe(|| without_runtime.poll()));
-        assert!(panic.is_err());
+        // Advance past `parse_trigger` inside the runtime so the delivery
+        // pauses right before `try_reserve`.
+        let lock = runtime.block_on(processor.seen_events());
+        let mut delivery = Box::pin(processor.process(&event));
+        runtime.block_on(async {
+            let (poll, wake) = poll_once(&mut delivery);
+            assert_pending!(poll);
+            wake.0.notified().await;
+            assert_pending!(poll_once(&mut delivery).0);
+        });
+        drop(lock);
 
-        assert_eq!(runtime.block_on(processor.process(&event)), Processed);
+        // Now poll OUTSIDE the runtime: `try_reserve` acquires the reservation,
+        // `queue_pushes` charges the encrypted-token limiter, and then
+        // `spawn_blocking` panics without a runtime. Unwinding must drop the
+        // reservation guard (abandoning it so a retry reclaims it), refund the
+        // limiter charge, decrement in-flight, and count the panic.
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = poll_once(&mut delivery);
+        }));
+        assert!(panic.is_err());
+        assert_eq!(
+            runtime.block_on(processor.seen_events()).len(),
+            1,
+            "the reservation must have been acquired before the panic"
+        );
+        assert_eq!(processor.encrypted_token_limiter.tracked_keys(), 0);
         let panics = "transponder_event_processing_panicked_total";
         assert_eq!(counter_value(&metrics, panics, &[]), 1.0);
         let in_flight = gauge_value(&metrics, "transponder_events_in_flight", &[]);
         assert_eq!(in_flight, 0.0);
+
+        // A redelivery reclaims the abandoned reservation and succeeds.
+        assert_eq!(runtime.block_on(processor.process(&event)), Processed);
     }
 
     /// Otherwise it would wait forever, and take up one of the places for events
@@ -898,14 +1318,20 @@ mod tests {
         let (content_hash, _) = processor.parse_trigger(&event).await.unwrap();
         let first_delivery = processor.try_reserve(content_hash).await.acquired();
 
-        let mut duplicate = tokio_test::task::spawn(processor.process(&event));
-        assert_pending!(duplicate.poll());
+        let mut duplicate = Box::pin(processor.process(&event));
+        // Poll 1: starts blocking `parse_trigger`.
+        let (poll, wake) = poll_once(&mut duplicate);
+        assert_pending!(poll);
+        wake.0.notified().await;
+        // Poll 2: `parse_trigger` finishes and `try_reserve` gets `Wait(_)`.
+        let (poll, wake) = poll_once(&mut duplicate);
+        assert_pending!(poll);
         let in_flight = gauge_value(&metrics, "transponder_events_in_flight", &[]);
         assert_eq!(in_flight, 1.0);
 
         drop(first_delivery);
-        assert!(duplicate.is_woken());
-        assert_ready_eq!(duplicate.poll(), Processed);
+        wake.0.notified().await;
+        assert_eq!(duplicate.await, Processed);
     }
 
     // === Limits ===
@@ -1251,7 +1677,7 @@ mod tests {
         fn processor(server_keys: &Keys, keys: Vec<ServerKemKeypair>) -> (EventProcessor, Metrics) {
             let (mut processor, metrics) = super::processor(server_keys);
             let keyring = PushV2Keyring::new(server_keys.public_key().to_bytes(), keys);
-            processor.push_v2_keyring = Some(keyring.unwrap());
+            processor.push_v2_keyring = Some(Arc::new(keyring.unwrap()));
             (processor, metrics)
         }
 
@@ -1534,9 +1960,9 @@ mod tests {
             let (mut processor, metrics) = processor_with(&server_keys, |server| {
                 server.encrypted_token_rate_limit_per_minute = 1;
             });
-            processor.push_v2_keyring = Some(
+            processor.push_v2_keyring = Some(Arc::new(
                 PushV2Keyring::new(server_keys.public_key().to_bytes(), vec![active]).unwrap(),
-            );
+            ));
 
             // Exhaust the encrypted-token limit for every rejected chunk and
             // for the valid chunk. Rejected v2 headers must never consult the
@@ -1584,6 +2010,49 @@ mod tests {
                 counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
                 3.0
             );
+        }
+
+        #[test]
+        fn v2_padding_only_trigger_skips_blocking_pool() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+
+            runtime.block_on(async {
+                let server_keys = Keys::generate();
+                let active = ServerKemKeypair::generate();
+                let (processor, metrics) = processor(&server_keys, vec![active]);
+                let event = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
+                    .build_v2(&trigger_content(&[
+                        random_v2_padding_chunk(),
+                        random_v2_padding_chunk(),
+                    ]))
+                    .await;
+                let (_, parsed_trigger) = processor.parse_trigger(&event).await.unwrap();
+
+                // Occupy the only blocking thread. A padding-only v2 trigger
+                // fails header prechecks synchronously and must not touch the
+                // blocking pool.
+                let started = Arc::new(tokio::sync::Notify::new());
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+                let started_clone = Arc::clone(&started);
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started_clone.notify_one();
+                    let _ = release_rx.blocking_recv();
+                });
+                started.notified().await;
+
+                assert_eq!(processor.queue_pushes(parsed_trigger).await, Processed);
+                assert_eq!(
+                    counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
+                    2.0
+                );
+
+                release_tx.send(()).unwrap();
+                blocker.await.unwrap();
+            });
         }
     }
 }
