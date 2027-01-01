@@ -12,15 +12,41 @@ use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, warn};
 
-/// Wait before asking a relay again that closed the subscription. After
-/// `auth-required`, this lets the answer to the relay's NIP-42 challenge land
-/// first. After `rate-limited` and the like, it spares the relay. The delay
-/// doubles while the relay keeps closing, up to [`MAX_RESUBSCRIBE_DELAY`].
+/// Wait before asking a relay again after it closes the subscription or times
+/// out waiting for `EOSE`. After `auth-required`, this lets the answer to the
+/// relay's NIP-42 challenge land first. After `rate-limited` and the like, it
+/// spares the relay. The delay doubles while consecutive failures continue, up
+/// to [`MAX_RESUBSCRIBE_DELAY`].
 const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(2);
 const MAX_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(60);
 
 /// Wait before trying again if a request could not be sent.
 const RESEND_DELAY: Duration = Duration::from_secs(5);
+
+/// Maximum time to wait for `EOSE` after sending a gift-wrap `REQ`.
+///
+/// Generous enough for slow Tor `.onion` relays, short enough to detect a
+/// connected relay that silently drops or ignores `REQ`.
+const EOSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Minimum time a subscription must stay `Live` before a subsequent `CLOSED`
+/// resets the consecutive-failure backoff counter.
+const STABLE_SUBSCRIPTION_DURATION: Duration = Duration::from_secs(60);
+
+/// The next subscription message to send to a relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SubscriptionAction {
+    /// Send a new `REQ` with this ID.
+    Subscribe {
+        relay_url: RelayUrl,
+        id: SubscriptionId,
+    },
+    /// Best-effort `CLOSE` for a previous `REQ` that timed out waiting for `EOSE`.
+    Close {
+        relay_url: RelayUrl,
+        id: SubscriptionId,
+    },
+}
 
 /// The state of each configured relay.
 #[derive(Debug, Clone)]
@@ -35,7 +61,8 @@ enum RelayState {
     Disconnected { attempts: u32 },
     Connected {
         subscription: Subscription,
-        /// How often in a row the relay closed the subscription.
+        /// How often in a row the subscription failed (closed by relay or timed
+        /// out waiting for `EOSE`).
         closes: u32,
     },
 }
@@ -48,10 +75,15 @@ enum RelayState {
 enum Subscription {
     /// To be requested at this time.
     Due(Instant),
-    /// Requested. Until its EOSE, the relay may send stored events.
-    Requested(SubscriptionId),
-    /// All events the relay sends now are new.
-    Live(SubscriptionId),
+    /// Requested. Until its EOSE, the relay may send stored events. If no EOSE
+    /// arrives by `deadline`, the request times out and retries with backoff.
+    Requested {
+        id: SubscriptionId,
+        deadline: Instant,
+    },
+    /// All events the relay sends now are new. `since` records when EOSE
+    /// arrived so immediate `CLOSED` churn cannot reset the retry backoff.
+    Live { id: SubscriptionId, since: Instant },
 }
 
 impl Subscription {
@@ -59,7 +91,7 @@ impl Subscription {
     fn id(&self) -> Option<&SubscriptionId> {
         match self {
             Self::Due(_) => None,
-            Self::Requested(id) | Self::Live(id) => Some(id),
+            Self::Requested { id, .. } | Self::Live { id, .. } => Some(id),
         }
     }
 }
@@ -91,7 +123,7 @@ impl RelayCounts {
             } else {
                 counts.clearnet += 1;
             }
-            if matches!(subscription, Subscription::Live(_)) {
+            if matches!(subscription, Subscription::Live { .. }) {
                 counts.live += 1;
             }
         }
@@ -129,6 +161,22 @@ impl Relays {
         let _ = enough.await;
     }
 
+    /// Whether `relay_url` is currently connected.
+    pub(super) fn is_connected(&self, relay_url: &RelayUrl) -> bool {
+        matches!(
+            self.states.borrow().get(relay_url),
+            Some(RelayState::Connected { .. })
+        )
+    }
+
+    /// Wait until `relay_url` is connected.
+    pub(super) async fn wait_for_connected(&self, relay_url: &RelayUrl) {
+        let mut states = self.states.subscribe();
+        let _ = states
+            .wait_for(|states| matches!(states.get(relay_url), Some(RelayState::Connected { .. })))
+            .await;
+    }
+
     /// Note that another attempt to connect to a relay starts. They never end, but
     /// the log says once that the relay has been unavailable for long.
     pub(super) fn connecting(&self, relay_url: &RelayUrl) {
@@ -164,13 +212,13 @@ impl Relays {
         }
     }
 
-    /// Wait until a relay has to be asked for new gift wraps. From then on, it
-    /// counts as asked, with the ID that is returned.
-    pub(super) async fn next_request(&self) -> (RelayUrl, SubscriptionId) {
+    /// Wait until a relay needs a subscription request or a timed-out request
+    /// must be closed.
+    pub(super) async fn next_action(&self) -> SubscriptionAction {
         let mut states = self.states.subscribe();
         loop {
-            match self.take_due_request() {
-                Ok(request) => return request,
+            match self.take_due_action() {
+                Ok(action) => return action,
                 Err(Some(due)) => {
                     let _ = timeout_at(due, states.changed()).await;
                 }
@@ -181,39 +229,107 @@ impl Relays {
         }
     }
 
-    /// Mark the relay that is due first as asked. If it is not due yet, the error
-    /// says when it will be.
-    fn take_due_request(&self) -> Result<(RelayUrl, SubscriptionId), Option<Instant>> {
-        let mut request = Err(None);
+    /// Wait until a relay has to be asked for new gift wraps, skipping any
+    /// intermediate `Close` actions.
+    #[cfg(test)]
+    pub(super) async fn next_request(&self) -> (RelayUrl, SubscriptionId) {
+        loop {
+            if let SubscriptionAction::Subscribe { relay_url, id } = self.next_action().await {
+                return (relay_url, id);
+            }
+        }
+    }
+
+    /// Take the earliest due subscription action: either send a `REQ` for a
+    /// `Due` relay or emit a `CLOSE` for a `Requested` relay whose EOSE
+    /// deadline expired. If nothing is due yet, the error says when the next
+    /// deadline will arrive.
+    fn take_due_action(&self) -> Result<SubscriptionAction, Option<Instant>> {
+        let mut action = Err(None);
+        let mut timed_out = None;
         self.states.send_if_modified(|states| {
-            let due = states.iter_mut().filter_map(|(relay_url, state)| {
-                let RelayState::Connected { subscription, .. } = state else {
+            let now = Instant::now();
+            let next = states.iter_mut().filter_map(|(relay_url, state)| {
+                let RelayState::Connected {
+                    subscription,
+                    closes,
+                } = state
+                else {
                     return None;
                 };
-                let Subscription::Due(due) = *subscription else {
-                    return None;
+                let at = match *subscription {
+                    Subscription::Due(at) => at,
+                    Subscription::Requested { deadline, .. } => deadline,
+                    Subscription::Live { .. } => return None,
                 };
-                Some((due, relay_url, subscription))
+                Some((at, relay_url, subscription, closes))
             });
-            if let Some((due, relay_url, subscription)) = due.min_by_key(|(due, ..)| *due) {
-                request = Err(Some(due));
-                if due <= Instant::now() {
-                    let id = SubscriptionId::generate();
-                    *subscription = Subscription::Requested(id.clone());
-                    request = Ok((relay_url.clone(), id));
+            if let Some((at, relay_url, subscription, closes)) = next.min_by_key(|(at, ..)| *at) {
+                action = Err(Some(at));
+                if at <= now {
+                    match subscription {
+                        Subscription::Due(_) => {
+                            let id = SubscriptionId::generate();
+                            *subscription = Subscription::Requested {
+                                id: id.clone(),
+                                deadline: now + EOSE_TIMEOUT,
+                            };
+                            action = Ok(SubscriptionAction::Subscribe {
+                                relay_url: relay_url.clone(),
+                                id,
+                            });
+                        }
+                        Subscription::Requested { id, .. } => {
+                            let stale_id = id.clone();
+                            *closes = closes.saturating_add(1);
+                            let attempt = *closes;
+                            *subscription = Subscription::Due(now + resubscribe_delay(attempt));
+                            timed_out = Some((relay_url.clone(), attempt));
+                            action = Ok(SubscriptionAction::Close {
+                                relay_url: relay_url.clone(),
+                                id: stale_id,
+                            });
+                        }
+                        Subscription::Live { .. } => {}
+                    }
                 }
             }
             // Nobody waits for this change.
             false
         });
-        request
+        if let Some((relay, attempt)) = timed_out {
+            match attempt {
+                1 => warn!(
+                    %relay,
+                    timeout_secs = EOSE_TIMEOUT.as_secs(),
+                    "Timed out waiting for EOSE on gift-wrap subscription; re-subscribing"
+                ),
+                _ => debug!(
+                    %relay,
+                    attempt,
+                    timeout_secs = EOSE_TIMEOUT.as_secs(),
+                    "Timed out waiting for EOSE on gift-wrap subscription again; retrying"
+                ),
+            }
+        }
+        action
     }
 
     /// Try again later, because the request with this ID could not be sent.
     pub(super) fn request_failed(&self, relay_url: &RelayUrl, id: &SubscriptionId) {
-        self.update(relay_url, id, |subscription, _| {
-            *subscription = Subscription::Due(Instant::now() + RESEND_DELAY);
-        });
+        self.states
+            .send_if_modified(|states| match states.get_mut(relay_url) {
+                Some(RelayState::Connected { subscription, .. })
+                    if matches!(
+                        &*subscription,
+                        Subscription::Requested { id: current, .. } if current == id
+                    ) =>
+                {
+                    *subscription = Subscription::Due(Instant::now() + RESEND_DELAY);
+                    true
+                }
+                _ => false,
+            });
     }
 
     /// Change the subscription of a relay, and how often in a row it was closed. If
@@ -255,16 +371,28 @@ impl Connection {
         let states = self.relays.states.borrow();
         matches!(
             states.get(&self.relay_url),
-            Some(RelayState::Connected { subscription: Subscription::Live(live), .. }) if live == id
+            Some(RelayState::Connected { subscription: Subscription::Live { id: live, .. }, .. }) if live == id
         )
     }
 
     /// The relay has sent all stored events of this subscription.
     pub(super) fn eose(&self, id: &SubscriptionId) {
         self.relays
-            .update(&self.relay_url, id, |subscription, closes| {
-                *subscription = Subscription::Live(id.clone());
-                *closes = 0;
+            .states
+            .send_if_modified(|states| match states.get_mut(&self.relay_url) {
+                Some(RelayState::Connected { subscription, .. })
+                    if matches!(
+                        &*subscription,
+                        Subscription::Requested { id: current, .. } if current == id
+                    ) =>
+                {
+                    *subscription = Subscription::Live {
+                        id: id.clone(),
+                        since: Instant::now(),
+                    };
+                    true
+                }
+                _ => false,
             });
     }
 
@@ -274,12 +402,18 @@ impl Connection {
         let mut attempt = 0;
         self.relays
             .update(&self.relay_url, id, |subscription, closes| {
+                if matches!(
+                    subscription,
+                    Subscription::Live { since, .. } if since.elapsed() >= STABLE_SUBSCRIPTION_DURATION
+                ) {
+                    *closes = 0;
+                }
                 *closes = closes.saturating_add(1);
                 attempt = *closes;
                 *subscription = Subscription::Due(Instant::now() + resubscribe_delay(attempt));
             });
 
-        let (relay, reason) = (&self.relay_url, closed_reason_prefix(message));
+        let (relay, reason) = (&self.relay_url, relay_reason_prefix(message));
         match attempt {
             // It was replaced before, or the relay says so twice.
             0 => {}
@@ -309,9 +443,10 @@ fn resubscribe_delay(closes: u32) -> Duration {
         .min(MAX_RESUBSCRIBE_DELAY)
 }
 
-/// The machine-readable prefix of a relay's CLOSED message (NIP-01), such as
-/// `rate-limited`. The rest is not logged, because a relay can write anything there.
-fn closed_reason_prefix(message: &str) -> &str {
+/// The machine-readable prefix of a relay's NIP-01 `CLOSED` or `OK` message,
+/// such as `rate-limited`. The rest is not logged, because a relay can write
+/// anything there.
+pub(super) fn relay_reason_prefix(message: &str) -> &str {
     let prefix = message.split(':').next().unwrap_or_default().trim();
     if !prefix.is_empty()
         && prefix.len() <= 32
@@ -448,9 +583,127 @@ mod tests {
         assert_eq!(warnings.matches("closed").count(), 1, "{warnings}");
 
         connection.eose(&id);
+        advance(Duration::from_secs(60)).await;
         connection.closed(&id, "auth-required: the session has expired");
         let (delay, ..) = next_request(&relays).await;
-        assert_eq!(delay.as_secs(), 2, "the relay accepted a request before");
+        assert_eq!(
+            delay.as_secs(),
+            2,
+            "the relay stayed live long enough to reset backoff"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_closes_right_after_eose_does_not_reset_backoff() {
+        let relays = Relays::new([url("relay")], 0);
+        let connection = relays.connected(url("relay"));
+        let (_, _, mut id) = next_request(&relays).await;
+        let warn_log = LogCapture::start(tracing::Level::WARN);
+
+        let mut delays = vec![];
+        for _ in 0..7 {
+            connection.eose(&id);
+            // Closed well before the stability window elapses.
+            advance(Duration::from_secs(5)).await;
+            connection.closed(&id, "rate-limited: churn");
+            let (delay, _, next) = next_request(&relays).await;
+            delays.push(delay.as_secs());
+            id = next;
+        }
+        assert_eq!(delays, [2, 4, 8, 16, 32, 60, 60]);
+        let warnings = warn_log.text();
+        assert_eq!(warnings.matches("closed").count(), 1, "{warnings}");
+
+        // Staying live for the full stability window resets backoff and warns again.
+        connection.eose(&id);
+        advance(Duration::from_secs(59)).await;
+        // A duplicate EOSE on an already-live subscription must not reset the stability clock.
+        connection.eose(&id);
+        advance(Duration::from_secs(1)).await;
+        connection.closed(&id, "error: restarting");
+        let (delay, ..) = next_request(&relays).await;
+        assert_eq!(delay.as_secs(), 2);
+        assert_eq!(warn_log.text().matches("closed").count(), 2);
+
+        // Fresh TCP reconnect also starts with zero accumulated failure backoff.
+        drop(connection);
+        let connection = relays.connected(url("relay"));
+        let (_, _, fresh) = next_request(&relays).await;
+        connection.closed(&fresh, "error: fresh");
+        let (delay, ..) = next_request(&relays).await;
+        assert_eq!(delay.as_secs(), 2);
+        assert_eq!(warn_log.text().matches("closed").count(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_never_sends_eose_times_out_and_retries_with_backoff() {
+        let relays = Relays::new([url("relay")], 0);
+        let connection = relays.connected(url("relay"));
+        let SubscriptionAction::Subscribe { relay_url, mut id } = relays.next_action().await else {
+            panic!("first action on a new connection must be Subscribe");
+        };
+        assert_eq!(relay_url, url("relay"));
+
+        let warn_log = LogCapture::start(tracing::Level::WARN);
+        let mut retry_delays = vec![];
+
+        for _ in 0..7 {
+            let begin = Instant::now();
+            let close = relays.next_action().await;
+            assert_eq!(begin.elapsed(), EOSE_TIMEOUT);
+            assert_eq!(
+                close,
+                SubscriptionAction::Close {
+                    relay_url: url("relay"),
+                    id: id.clone(),
+                }
+            );
+
+            // Late EOSE or CLOSED for the timed-out subscription must be ignored.
+            connection.eose(&id);
+            assert!(!connection.is_live(&id));
+            connection.closed(&id, "error: late");
+
+            let retry_begin = Instant::now();
+            let SubscriptionAction::Subscribe {
+                relay_url,
+                id: next,
+            } = relays.next_action().await
+            else {
+                panic!("after EOSE timeout and backoff, next action must be Subscribe");
+            };
+            assert_eq!(relay_url, url("relay"));
+            assert_ne!(next, id);
+            retry_delays.push(retry_begin.elapsed().as_secs());
+            id = next;
+        }
+
+        assert_eq!(retry_delays, [2, 4, 8, 16, 32, 60, 60]);
+        let warnings = warn_log.text();
+        assert_eq!(
+            warnings.matches("Timed out waiting for EOSE").count(),
+            1,
+            "{warnings}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_eose_timeouts_log_at_debug_after_the_first_warning() {
+        let relays = Relays::new([url("relay")], 0);
+        let _connection = relays.connected(url("relay"));
+        let _ = relays.next_action().await;
+        let debug_log = LogCapture::start(tracing::Level::DEBUG);
+
+        for _ in 0..3 {
+            let close = relays.next_action().await;
+            assert!(matches!(close, SubscriptionAction::Close { .. }));
+            let resub = relays.next_action().await;
+            assert!(matches!(resub, SubscriptionAction::Subscribe { .. }));
+        }
+
+        let logs = debug_log.text();
+        assert_eq!(logs.matches("re-subscribing").count(), 1, "{logs}");
+        assert_eq!(logs.matches("again; retrying").count(), 2, "{logs}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -554,7 +807,7 @@ mod tests {
             ("", "unknown"),
             (&"a".repeat(33), "unknown"),
         ] {
-            assert_eq!(closed_reason_prefix(message), reason);
+            assert_eq!(relay_reason_prefix(message), reason);
         }
     }
 }

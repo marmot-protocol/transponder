@@ -11,10 +11,10 @@ use nostr_sdk::prelude::*;
 use nostr_sdk::transport::websocket::WebSocketTransport;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::intake::RelayIntake;
-use super::relays::Relays;
+use super::relays::{Relays, SubscriptionAction, relay_reason_prefix};
 use super::transport::{ClearnetTransport, OnionHost, classify_onion_host};
 use crate::config::RelayConfig;
 use crate::defaults::NIP59_TIMESTAMP_TWEAK_WINDOW_SECS;
@@ -189,19 +189,36 @@ impl RelayClient {
     }
 
     /// Subscribe to new gift wraps on each relay that connects, and again whenever
-    /// a relay closes the subscription.
+    /// a relay closes the subscription or times out before `EOSE`.
     pub async fn stay_subscribed(&self) -> ! {
         loop {
-            let (relay_url, id) = self.relays.next_request().await;
-            let filter = new_gift_wraps(self.keys.public_key(), Timestamp::now().as_secs());
-            let request = ClientMessage::req(id.clone(), filter);
-            let error = match self.client.send_msg(request).to([&relay_url]).await {
-                Ok(mut output) => output.failed.remove(&relay_url),
-                Err(error) => Some(error.to_string()),
-            };
-            if let Some(error) = error {
-                warn!(relay = %relay_url, error, "Failed to subscribe; trying again");
-                self.relays.request_failed(&relay_url, &id);
+            match self.relays.next_action().await {
+                SubscriptionAction::Subscribe { relay_url, id } => {
+                    let filter = new_gift_wraps(self.keys.public_key(), Timestamp::now().as_secs());
+                    let request = ClientMessage::req(id.clone(), filter);
+                    let error = match self.client.send_msg(request).to([&relay_url]).await {
+                        Ok(mut output) => output.failed.remove(&relay_url),
+                        Err(error) => Some(error.to_string()),
+                    };
+                    if let Some(error) = error {
+                        warn!(relay = %relay_url, error, "Failed to subscribe; trying again");
+                        self.relays.request_failed(&relay_url, &id);
+                    }
+                }
+                SubscriptionAction::Close { relay_url, id } => {
+                    let close = ClientMessage::close(id);
+                    let error = match self.client.send_msg(close).to([&relay_url]).await {
+                        Ok(mut output) => output.failed.remove(&relay_url),
+                        Err(error) => Some(error.to_string()),
+                    };
+                    if let Some(error) = error {
+                        debug!(
+                            relay = %relay_url,
+                            error,
+                            "Failed to close timed-out gift-wrap subscription"
+                        );
+                    }
+                }
             }
         }
     }
@@ -238,55 +255,140 @@ impl RelayClient {
         self.client.disconnect().await;
     }
 
-    /// Publish the relays of this server as its inbox relays (kind 10050). Clients
-    /// send their triggers there. If the newest list on the relays already names
-    /// them, there is nothing to do.
+    /// The configured relay URLs for this client.
+    pub(crate) fn configured_relays(&self) -> BTreeSet<RelayUrl> {
+        self.relay_urls.clone()
+    }
+
+    /// Wait until `relay_url` is connected.
+    pub(crate) async fn wait_for_relay_connected(&self, relay_url: &RelayUrl) {
+        self.relays.wait_for_connected(relay_url).await;
+    }
+
+    /// Publish the relays of this server as its inbox relays (kind 10050) to
+    /// every configured relay. Clients send their triggers there.
     ///
-    /// One relay that accepts the list is enough. A failure is counted but not
-    /// logged, so that the caller decides how to log and retry.
+    /// Each configured relay is checked individually and skipped if its newest
+    /// kind 10050 event already names `self.relay_urls`. Any relay that fails
+    /// increments the publish-failure metric and causes this method to return
+    /// an error once every configured relay has been attempted.
     pub async fn publish_inbox_relays(&self) -> Result<()> {
-        if self.published_inbox_relays().await == self.relay_urls {
-            info!("Skipping kind 10050 publish; inbox relay list unchanged");
+        let results = futures::future::join_all(
+            self.relay_urls
+                .iter()
+                .map(|relay_url| self.publish_inbox_relays_to(relay_url)),
+        )
+        .await;
+        let failed = results.iter().filter(|result| result.is_err()).count();
+        if failed > 0 {
+            let total = self.relay_urls.len();
+            return Err(Error::Nostr(format!(
+                "kind 10050 event failed on {failed} of {total} configured relays"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Ensure `relay_url` holds this server's current kind 10050 inbox relay
+    /// list, skipping publication if its newest kind 10050 event already
+    /// matches `self.relay_urls`.
+    ///
+    /// A failure is counted in metrics but not logged so the caller decides how
+    /// to log and retry. The returned error never includes relay URLs or
+    /// unbounded relay-controlled text.
+    pub(crate) async fn publish_inbox_relays_to(&self, relay_url: &RelayUrl) -> Result<()> {
+        if let Err(error) = self.try_publish_inbox_relays_to(relay_url).await {
+            self.metrics.record_inbox_relay_publish_failed();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn try_publish_inbox_relays_to(&self, relay_url: &RelayUrl) -> Result<()> {
+        if !self.relays.is_connected(relay_url) {
+            return Err(Error::Nostr(
+                "kind 10050 publish failed: relay not connected".into(),
+            ));
+        }
+
+        let relay = self
+            .client
+            .relay(relay_url)
+            .await
+            .map_err(|error| format_inbox_relay_error("lookup", &error))?
+            .ok_or_else(|| {
+                Error::Nostr("kind 10050 publish failed: relay not configured".into())
+            })?;
+
+        let existing = self
+            .published_inbox_relays_on(&relay)
+            .await
+            .map_err(|error| format_inbox_relay_error("fetch", &error))?;
+        if existing == self.relay_urls {
+            info!(
+                relay = %relay_url,
+                "Skipping kind 10050 publish; inbox relay list unchanged"
+            );
             return Ok(());
+        }
+
+        if !self.relays.is_connected(relay_url) {
+            return Err(Error::Nostr(
+                "kind 10050 publish failed: relay not connected".into(),
+            ));
         }
 
         let list = InboxRelayList::new(self.relay_urls.iter().cloned());
         let event = list
             .finalize(&self.keys)
             .map_err(|_| Error::Nostr("Failed to sign inbox relay list".into()))?;
-        let error = match self.client.send_event(&event).await {
-            Ok(output) if !output.success.is_empty() => {
-                info!("Published kind 10050 inbox relay list");
-                return Ok(());
-            }
-            Ok(output) => {
-                let failed = output.failed.len();
-                format!("kind 10050 event reached no relay ({failed} failed)")
-            }
-            Err(error) => format!("Failed to publish kind 10050 event: {error}"),
-        };
-        self.metrics.record_inbox_relay_publish_failed();
-        Err(Error::Nostr(error))
+        // Tor relays can take long to answer, so leave the limit to the operator.
+        let timeout = Duration::from_secs(self.config.connection_timeout_secs);
+        relay
+            .send_event(&event)
+            .ok_timeout(timeout)
+            .authentication_timeout(timeout)
+            .await
+            .map_err(|error| format_inbox_relay_error("publish", &error))?;
+
+        info!(relay = %relay_url, "Published kind 10050 inbox relay list");
+        Ok(())
     }
 
-    /// The relays on the newest inbox relay list that the relays have of this server.
-    /// Empty if there is none, or if no relay answers.
-    async fn published_inbox_relays(&self) -> BTreeSet<RelayUrl> {
+    /// The relays on the newest inbox relay list stored on `relay`.
+    /// Empty if `relay` has no kind 10050 event for this server.
+    async fn published_inbox_relays_on(
+        &self,
+        relay: &Relay,
+    ) -> std::result::Result<BTreeSet<RelayUrl>, nostr_sdk::error::Error> {
         let filter = Filter::new()
             .kind(Kind::InboxRelays)
             .author(self.keys.public_key())
             .limit(1);
         // Tor relays can take long to answer, so leave the limit to the operator.
         let timeout = Duration::from_secs(self.config.connection_timeout_secs);
-        let lists = self.client.fetch_events(filter).timeout(timeout).await;
+        let lists = relay.fetch_events(filter).timeout(timeout).await?;
 
-        // Each relay answers with the newest list it has, which can be an old one.
-        let lists = lists.unwrap_or_default();
         let newest = lists.iter().max_by_key(|list| list.created_at);
-        newest
+        Ok(newest
             .into_iter()
             .flat_map(nip17::extract_relay_list)
-            .collect()
+            .collect())
+    }
+}
+
+/// Format a `nostr_sdk::error::Error` from a kind 10050 operation without
+/// including relay URLs or unbounded relay-controlled text (safe for `error!`
+/// / GlitchTip).
+fn format_inbox_relay_error(operation: &str, error: &nostr_sdk::error::Error) -> Error {
+    if error.kind() == nostr_sdk::error::ErrorKind::Rejected {
+        let message = error.to_string();
+        let reason = relay_reason_prefix(&message);
+        Error::Nostr(format!(
+            "kind 10050 {operation} rejected by relay ({reason})"
+        ))
+    } else {
+        Error::Nostr(format!("kind 10050 {operation} failed ({})", error.kind()))
     }
 }
 
@@ -887,21 +989,26 @@ mod tests {
         );
     }
 
-    /// The newest inbox relay list that the relays have of the server.
-    async fn newest_inbox_relay_list(client: &RelayClient) -> Event {
+    /// The newest inbox relay list stored on a single configured relay.
+    async fn newest_inbox_relay_list_on(client: &RelayClient, relay_url: &RelayUrl) -> Event {
+        let relay = client.client.relay(relay_url).await.unwrap().unwrap();
         let lists = Filter::new()
             .kind(Kind::Custom(10050))
             .author(client.keys.public_key());
-        let lists = client.client.fetch_events(lists);
-        let lists = lists.timeout(Duration::from_secs(20)).await.unwrap();
+        let lists = relay
+            .fetch_events(lists)
+            .timeout(Duration::from_secs(20))
+            .await
+            .unwrap();
         let newest = lists.into_iter().max_by_key(|list| list.created_at);
-        newest.expect("a relay should have a list")
+        newest.expect("relay should have a kind 10050 list")
     }
 
     #[tokio::test]
     async fn the_inbox_relay_list_is_an_event_as_in_nip_17() {
         let relay = MockRelay::run().await.unwrap();
-        let url = relay.url().await.to_string();
+        let relay_url = relay.url().await;
+        let url = relay_url.to_string();
         // One relay in two spellings.
         let config = test_relay_config(vec![url.to_uppercase(), url.clone()]);
         let (client, _events) = test_client(config).await;
@@ -909,22 +1016,21 @@ mod tests {
 
         client.publish_inbox_relays().await.unwrap();
 
-        let list = newest_inbox_relay_list(&client).await;
+        let list = newest_inbox_relay_list_on(&client, &relay_url).await;
         // Not `r` as in NIP-65.
         assert_eq!(list.tags.as_slice(), [Tag::custom("relay", [url])]);
         assert_eq!(list.content, "");
     }
 
     #[tokio::test]
-    async fn the_inbox_relay_list_is_only_published_if_the_newest_one_differs() {
-        let relay = LocalRelay::builder().build();
-        // Takes no events from clients. It is enough if the other one does.
-        let refusing_relay = LocalRelay::builder().max_event_size(0).build();
-        let mut urls = vec![];
-        for relay in [&relay, &refusing_relay] {
-            relay.run().await.unwrap();
-            urls.push(relay.url().await.to_string());
-        }
+    async fn the_inbox_relay_list_is_only_published_to_relays_whose_list_differs() {
+        let relay_a = LocalRelay::builder().build();
+        let relay_b = LocalRelay::builder().build();
+        relay_a.run().await.unwrap();
+        relay_b.run().await.unwrap();
+        let url_a = relay_a.url().await;
+        let url_b = relay_b.url().await;
+        let urls = vec![url_a.to_string(), url_b.to_string()];
         let config = test_relay_config(urls.clone());
         let same = [
             urls[1].to_uppercase() + "/",
@@ -934,26 +1040,33 @@ mod tests {
         let shorter = [urls[0].clone()];
         let longer = [&urls[..], &["wss://old.example.com".into()]].concat();
 
-        for (older, newer, is_published) in [
-            (None, None, true),
-            (Some(&same[..]), None, false),
-            (Some(&shorter[..]), None, true),
-            (Some(&longer[..]), None, true),
-            (Some(&same[..]), Some(&shorter[..]), true),
-            (Some(&shorter[..]), Some(&same[..]), false),
+        for (on_a, on_b, publish_a, publish_b) in [
+            (None, None, true, true),
+            (Some(&same[..]), None, false, true),
+            (Some(&shorter[..]), Some(&same[..]), true, false),
+            (Some(&same[..]), Some(&same[..]), false, false),
+            (Some(&longer[..]), Some(&shorter[..]), true, true),
         ] {
-            // Each time another server, whose relays have these lists already, and
-            // something else that it published later.
             let (client, _events) = test_client(config.clone()).await;
-            for (relay, urls, time) in [(&relay, older, 1), (&refusing_relay, newer, 2)] {
-                let list = urls.map(|urls| {
+            let mut seeded_ids = [None, None];
+            for (slot, (relay, stored, time)) in [(&relay_a, on_a, 1), (&relay_b, on_b, 2)]
+                .into_iter()
+                .enumerate()
+            {
+                let list = stored.map(|urls| {
                     let tags = urls.iter().map(|url| Tag::custom("relay", [url]));
                     let list = EventBuilder::new(Kind::Custom(10050), "").tags(tags);
                     list.custom_created_at(Timestamp::from_secs(time))
+                        .finalize(&client.keys)
+                        .unwrap()
                 });
-                let note = EventBuilder::new(Kind::TextNote, "");
+                let note = EventBuilder::new(Kind::TextNote, "")
+                    .finalize(&client.keys)
+                    .unwrap();
+                if let Some(ref event) = list {
+                    seeded_ids[slot] = Some(event.id);
+                }
                 for event in list.into_iter().chain([note]) {
-                    let event = event.finalize(&client.keys).unwrap();
                     relay.add_event(event).await.unwrap();
                 }
             }
@@ -962,11 +1075,213 @@ mod tests {
 
             client.publish_inbox_relays().await.unwrap();
 
-            let newest = newest_inbox_relay_list(&client).await;
-            let lists = format!("{older:?}, then {newer:?}");
-            assert_eq!(newest.created_at.as_secs() > 2, is_published, "{lists}");
-            let named = BTreeSet::from_iter(nip17::extract_relay_list(&newest));
-            assert_eq!(named, client.relay_urls, "{lists}");
+            let case = format!("a={on_a:?}, b={on_b:?}");
+            for (relay_url, should_publish, seeded_id) in [
+                (&url_a, publish_a, seeded_ids[0]),
+                (&url_b, publish_b, seeded_ids[1]),
+            ] {
+                let newest = newest_inbox_relay_list_on(&client, relay_url).await;
+                assert_eq!(
+                    newest.created_at.as_secs() > 2,
+                    should_publish,
+                    "{case} ({relay_url})"
+                );
+                if !should_publish {
+                    assert_eq!(
+                        Some(newest.id),
+                        seeded_id,
+                        "unchanged relay must keep its existing kind 10050 event: {case}"
+                    );
+                }
+                let named = BTreeSet::from_iter(nip17::extract_relay_list(&newest));
+                assert_eq!(named, client.relay_urls, "{case} ({relay_url})");
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn publish_inbox_relays_reports_partial_relay_failure_and_sanitizes_errors() {
+        let healthy = LocalRelay::builder().build();
+        let refusing = LocalRelay::builder().max_event_size(0).build();
+        healthy.run().await.unwrap();
+        refusing.run().await.unwrap();
+        let healthy_url = healthy.url().await;
+        let refusing_url = refusing.url().await;
+
+        let config = test_relay_config(vec![healthy_url.to_string(), refusing_url.to_string()]);
+        let (client, _events) = test_client(config).await;
+        client.connect().await.unwrap();
+        client.wait_for_slow_relays().await;
+
+        let err = client
+            .publish_inbox_relays()
+            .await
+            .expect_err("a refusing relay must fail publish_inbox_relays");
+        assert!(
+            err.to_string()
+                .contains("failed on 1 of 2 configured relays"),
+            "{err}"
+        );
+        assert_eq!(
+            counter_value(
+                &client.metrics,
+                "transponder_inbox_relay_publish_failed_total",
+                &[]
+            ),
+            1.0
+        );
+        // Healthy relay still received kind 10050 despite sibling failure.
+        let on_healthy = newest_inbox_relay_list_on(&client, &healthy_url).await;
+        assert_eq!(
+            BTreeSet::from_iter(nip17::extract_relay_list(&on_healthy)),
+            client.relay_urls
+        );
+
+        // Per-relay rejection errors expose only the bounded NIP-01 prefix.
+        let per_relay_err = client
+            .publish_inbox_relays_to(&refusing_url)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            per_relay_err.contains("kind 10050 publish rejected by relay ("),
+            "{per_relay_err}"
+        );
+        assert!(
+            !per_relay_err.contains(&refusing_url.to_string()),
+            "error must not include relay URL: {per_relay_err}"
+        );
+
+        let hostile = nostr_sdk::error::Error::new(
+            nostr_sdk::error::ErrorKind::Rejected,
+            "blocked: secret-relay-host wss://private.example.com/key",
+        );
+        assert_eq!(
+            format_inbox_relay_error("publish", &hostile).to_string(),
+            "Nostr error: kind 10050 publish rejected by relay (blocked)"
+        );
+        let timed_out = nostr_sdk::error::Error::simple(nostr_sdk::error::ErrorKind::Timeout);
+        assert_eq!(
+            format_inbox_relay_error("fetch", &timed_out).to_string(),
+            "Nostr error: kind 10050 fetch failed (timeout)"
+        );
+
+        // A disconnected relay fails fast without hanging for `connection_timeout_secs`.
+        let disconnected_url = RelayUrl::parse("wss://disconnected.example.com").unwrap();
+        let (disconnected_client, _events) =
+            test_client(test_relay_config(vec![disconnected_url.to_string()])).await;
+        let disconnected_err = disconnected_client
+            .publish_inbox_relays_to(&disconnected_url)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            disconnected_err.contains("relay not connected"),
+            "{disconnected_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stay_subscribed_closes_timed_out_subscription_and_resubscribes() {
+        use futures::{SinkExt, StreamExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut config = test_relay_config(vec![url]);
+        config.reconnect_interval_secs = 60;
+        let (client, _events) = test_client(config).await;
+
+        let req1_seen = Arc::new(tokio::sync::Notify::new());
+        let req1_wait = req1_seen.clone();
+        let close1_seen = Arc::new(tokio::sync::Notify::new());
+        let close1_wait = close1_seen.clone();
+
+        let server = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.unwrap();
+            let mut socket = async_wsocket::native::accept_async(io).await.unwrap();
+
+            let next_text = async |socket: &mut async_wsocket::native::WebSocketStream<
+                tokio::net::TcpStream,
+            >| loop {
+                match socket.next().await.unwrap().unwrap() {
+                    async_wsocket::native::Message::Text(text) => return text,
+                    async_wsocket::native::Message::Ping(payload) => {
+                        socket
+                            .send(async_wsocket::native::Message::Pong(payload))
+                            .await
+                            .unwrap();
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            };
+
+            // Receive REQ #1 and intentionally withhold EOSE.
+            let req1: Vec<serde_json::Value> =
+                serde_json::from_str(&next_text(&mut socket).await).unwrap();
+            assert_eq!(req1[0], "REQ");
+            let id1 = req1[1].as_str().unwrap().to_owned();
+            req1_seen.notify_one();
+
+            // Client must send CLOSE for the timed-out subscription ID.
+            let close: Vec<serde_json::Value> =
+                serde_json::from_str(&next_text(&mut socket).await).unwrap();
+            assert_eq!(close[0], "CLOSE");
+            assert_eq!(close[1].as_str().unwrap(), id1);
+            close1_seen.notify_one();
+
+            // Client must then send a replacement REQ with a new subscription ID.
+            let req2: Vec<serde_json::Value> =
+                serde_json::from_str(&next_text(&mut socket).await).unwrap();
+            assert_eq!(req2[0], "REQ");
+            let id2 = req2[1].as_str().unwrap().to_owned();
+            assert_ne!(id2, id1);
+
+            // Answering the replacement REQ with EOSE makes the relay live.
+            socket
+                .send(async_wsocket::native::Message::Text(
+                    format!(r#"["EOSE","{id2}"]"#).into(),
+                ))
+                .await
+                .unwrap();
+
+            let _ = timeout(Duration::from_secs(5), socket.next()).await;
+        });
+
+        let subscribed = async {
+            client.connect().await.unwrap();
+            client.stay_subscribed().await
+        };
+        tokio::select! {
+            never = subscribed => match never {},
+            () = async {
+                timeout(Duration::from_secs(5), req1_wait.notified())
+                    .await
+                    .expect("client must send initial REQ");
+                assert!(!client.is_receiving());
+
+                // Advance past EOSE_TIMEOUT on a paused clock, then resume for TCP I/O.
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(30)).await;
+                tokio::time::resume();
+                timeout(Duration::from_secs(5), close1_wait.notified())
+                    .await
+                    .expect("client must close timed-out subscription");
+
+                // Advance past RESUBSCRIBE_DELAY so the replacement REQ is sent.
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(2)).await;
+                tokio::time::resume();
+                timeout(
+                    Duration::from_secs(5),
+                    client.relays.wait_for(|counts| counts.live == 1),
+                )
+                .await
+                .expect("replacement REQ must become live after EOSE");
+                assert!(client.is_receiving());
+            } => {}
+        }
+
+        client.disconnect().await;
+        server.await.unwrap();
     }
 }
