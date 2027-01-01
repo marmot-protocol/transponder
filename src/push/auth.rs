@@ -17,6 +17,7 @@
 //!   error code first: an APNs 403 (issue #145) and an FCM 401 can have other
 //!   causes.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::{Mutex, RwLock};
@@ -30,7 +31,8 @@ use crate::push::retry::{SendAttemptResult, TemporaryFailure};
 /// A freshly minted provider credential and the time it should be evicted
 /// from the cache.
 pub(crate) struct MintedToken {
-    /// The credential material.
+    /// The ready-to-send credential material (e.g. a formatted `Authorization`
+    /// header value).
     pub(crate) token: Zeroizing<String>,
     /// Cache eviction deadline after the provider-specific lifetime policy.
     /// Any expiry safety margin is applied by the generator; the cache also
@@ -79,7 +81,7 @@ pub(crate) trait AuthTokenGenerator {
 
 /// Cached provider credential.
 struct CachedToken {
-    token: Zeroizing<String>,
+    token: Arc<Zeroizing<String>>,
     minted_at: Instant,
     expires_at: SystemTime,
     refresh_at: SystemTime,
@@ -92,7 +94,7 @@ impl CachedToken {
         // available for reuse. Long-lived credentials retain the 60s window.
         let window = PROACTIVE_REFRESH_WINDOW.min(lifetime / 2);
         Self {
-            token: minted.token,
+            token: Arc::new(minted.token),
             minted_at: Instant::now(),
             expires_at: minted.expires_at,
             refresh_at: minted.expires_at.checked_sub(window).unwrap_or(now),
@@ -201,22 +203,22 @@ impl<G> TokenCache<G> {
         }
     }
 
-    /// Return a clone of the cached credential if it is still valid.
-    async fn read_valid(&self) -> Option<Zeroizing<String>> {
+    /// Return a shared handle to the cached credential if it is still valid.
+    async fn read_valid(&self) -> Option<Arc<Zeroizing<String>>> {
         let cached = self.cached.read().await;
         cached
             .as_ref()
             .filter(|token| token.expires_at > SystemTime::now())
-            .map(|token| token.token.clone())
+            .map(|token| Arc::clone(&token.token))
     }
 
-    async fn read_fresh(&self) -> Option<Zeroizing<String>> {
+    async fn read_fresh(&self) -> Option<Arc<Zeroizing<String>>> {
         let now = SystemTime::now();
         let cached = self.cached.read().await;
         cached
             .as_ref()
             .filter(|token| token.expires_at > now && token.refresh_at > now)
-            .map(|token| token.token.clone())
+            .map(|token| Arc::clone(&token.token))
     }
 
     async fn recent_failure(&self) -> Option<TokenAcquisitionError> {
@@ -231,7 +233,7 @@ impl<G> TokenCache<G> {
         Some(current.failure.to_acquisition_error(remaining))
     }
 
-    async fn mint_and_store(&self) -> Result<Zeroizing<String>, TokenAcquisitionError>
+    async fn mint_and_store(&self) -> Result<Arc<Zeroizing<String>>, TokenAcquisitionError>
     where
         G: AuthTokenGenerator,
     {
@@ -248,9 +250,10 @@ impl<G> TokenCache<G> {
             }
         };
         *self.recent_failure.lock().await = None;
-        let outbound = minted.token.clone();
+        let entry = CachedToken::new(minted, SystemTime::now());
+        let outbound = Arc::clone(&entry.token);
         let mut cached = self.cached.write().await;
-        *cached = Some(CachedToken::new(minted, SystemTime::now()));
+        *cached = Some(entry);
         Ok(outbound)
     }
 
@@ -282,8 +285,8 @@ impl<G> TokenCache<G> {
 impl<G: AuthTokenGenerator> TokenCache<G> {
     fn resolve_proactive_failure(
         error: TokenAcquisitionError,
-        still_valid: Zeroizing<String>,
-    ) -> Result<Zeroizing<String>, TokenAcquisitionError> {
+        still_valid: Arc<Zeroizing<String>>,
+    ) -> Result<Arc<Zeroizing<String>>, TokenAcquisitionError> {
         match error {
             TokenAcquisitionError::Retriable(_) => Ok(still_valid),
             TokenAcquisitionError::Permanent(_) => Err(error),
@@ -298,9 +301,11 @@ impl<G: AuthTokenGenerator> TokenCache<G> {
     /// The refresh window is at most 60 seconds and at most half the remaining
     /// lifetime when a credential is cached, allowing short lifetimes to be reused.
     ///
-    /// The caller receives a short-lived zeroizing clone for request
-    /// construction while the cache owns the reusable copy.
-    pub(crate) async fn get(&self) -> Result<Zeroizing<String>, TokenAcquisitionError> {
+    /// The caller receives a shared `Arc<Zeroizing<String>>` handle without
+    /// duplicating the credential buffer on the hot path; the underlying
+    /// `Zeroizing<String>` wipes on drop once the cache and all in-flight
+    /// callers release it.
+    pub(crate) async fn get(&self) -> Result<Arc<Zeroizing<String>>, TokenAcquisitionError> {
         // Fast path: serve credentials outside the proactive refresh window.
         if let Some(token) = self.read_fresh().await {
             return Ok(token);
@@ -357,7 +362,7 @@ impl<G> TokenCache<G> {
     pub(crate) async fn seed(&self, token: &str, expires_at: SystemTime) {
         let mut cached = self.cached.write().await;
         *cached = Some(CachedToken {
-            token: Zeroizing::new(token.to_owned()),
+            token: Arc::new(Zeroizing::new(token.to_owned())),
             minted_at: Instant::now(),
             expires_at,
             refresh_at: expires_at
@@ -404,6 +409,7 @@ mod tests {
         TemporaryFailure {
             status: Some(StatusCode::SERVICE_UNAVAILABLE),
             retry_after: Some(Duration::from_secs(5)),
+            throttled: false,
             error: "unavailable".to_string(),
         }
     }
@@ -451,21 +457,23 @@ mod tests {
 
     #[test]
     fn test_minted_and_cached_tokens_store_credentials_in_zeroizing_strings() {
-        // Compile-time guard: cached credentials must stay zeroizing.
+        // Compile-time guard: cached credentials must stay zeroizing and shared via Arc.
         fn assert_zeroizing_string(_: &Zeroizing<String>) {}
+        fn assert_shared_zeroizing_string(_: &Arc<Zeroizing<String>>) {}
 
         let minted = MintedToken {
             token: Zeroizing::new("minted-credential".to_string()),
             expires_at: SystemTime::now(),
         };
         let cached = CachedToken {
-            token: Zeroizing::new("cached-credential".to_string()),
+            token: Arc::new(Zeroizing::new("cached-credential".to_string())),
             minted_at: Instant::now(),
             expires_at: SystemTime::now(),
             refresh_at: SystemTime::now(),
         };
 
         assert_zeroizing_string(&minted.token);
+        assert_shared_zeroizing_string(&cached.token);
         assert_zeroizing_string(&cached.token);
     }
 
@@ -480,6 +488,10 @@ mod tests {
 
         assert_eq!(first.as_str(), "token-1");
         assert_eq!(second.as_str(), "token-1");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "cache hits must share the same Arc without cloning the credential buffer"
+        );
         assert_eq!(mints.load(Ordering::SeqCst), 1);
     }
 
@@ -778,6 +790,7 @@ mod tests {
             let origin_failure = TemporaryFailure {
                 status: Some(StatusCode::SERVICE_UNAVAILABLE),
                 retry_after,
+                throttled: false,
                 error: "unavailable".to_string(),
             };
             let mut generator = StubGenerator::new();
@@ -828,6 +841,7 @@ mod tests {
         generator.retriable_failure = Some(TemporaryFailure {
             status: Some(StatusCode::SERVICE_UNAVAILABLE),
             retry_after: Some(Duration::from_secs(300)),
+            throttled: false,
             error: "unavailable".to_string(),
         });
         let cache = TokenCache::new(generator);

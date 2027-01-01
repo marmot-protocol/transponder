@@ -1226,6 +1226,22 @@ impl ApnsConfig {
         serde_json::json!({ "aps": aps })
     }
 
+    /// Parse a configured APNs HTTP header value, rejecting control characters
+    /// and bytes that cannot appear in an HTTP header.
+    pub(crate) fn parse_header_value(
+        field: &str,
+        value: &str,
+    ) -> std::result::Result<reqwest::header::HeaderValue, String> {
+        if !value.chars().any(char::is_control)
+            && let Ok(header) = reqwest::header::HeaderValue::try_from(value)
+        {
+            return Ok(header);
+        }
+        Err(format!(
+            "{field} must be a valid HTTP header value without control characters"
+        ))
+    }
+
     /// Rejects enabled APNs configuration that cannot produce valid requests.
     fn validate(&self) -> std::result::Result<(), config::ConfigError> {
         if !self.enabled {
@@ -1246,6 +1262,9 @@ impl ApnsConfig {
                 )));
             }
         }
+
+        Self::parse_header_value("apns.bundle_id", &self.bundle_id)
+            .map_err(config::ConfigError::Message)?;
 
         if self.payload_mode.is_alert()
             && self.alert_title.trim().is_empty()
@@ -1271,14 +1290,9 @@ impl ApnsConfig {
             )));
         }
 
-        if !self.collapse_id.is_empty()
-            && (self.collapse_id.chars().any(char::is_control)
-                || reqwest::header::HeaderValue::try_from(self.collapse_id.as_str()).is_err())
-        {
-            return Err(config::ConfigError::Message(
-                "apns.collapse_id must be a valid HTTP header value without control characters"
-                    .to_string(),
-            ));
+        if !self.collapse_id.is_empty() {
+            Self::parse_header_value("apns.collapse_id", &self.collapse_id)
+                .map_err(config::ConfigError::Message)?;
         }
 
         Ok(())
@@ -2217,8 +2231,32 @@ mod tests {
     }
 
     #[test]
+    fn test_enabled_apns_rejects_invalid_bundle_id_header_value() {
+        for bundle_id in [
+            "com.example\r\napp",
+            "com.example\napp",
+            "com.example\tapp",
+            "com.example\0app",
+            "com.example.\u{00e9}",
+        ] {
+            let mut config = enabled_apns_config();
+            config.bundle_id = bundle_id.to_string();
+
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("apns.bundle_id"), "{error}");
+            assert!(error.to_string().contains("HTTP header"), "{error}");
+        }
+    }
+
+    #[test]
     fn test_enabled_apns_rejects_invalid_collapse_id_header_value() {
-        for collapse_id in ["line\nbreak", "tab\tvalue", "nul\0value"] {
+        for collapse_id in [
+            "line\nbreak",
+            "cr\rvalue",
+            "tab\tvalue",
+            "nul\0value",
+            "non-ascii-\u{00e9}",
+        ] {
             let mut config = enabled_apns_config();
             config.collapse_id = collapse_id.to_string();
 

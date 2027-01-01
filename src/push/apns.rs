@@ -5,8 +5,10 @@
 use std::sync::Once;
 use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::Client;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tracing::{debug, trace, warn};
@@ -32,6 +34,21 @@ const TOKEN_EXPIRATION_SECS: u64 = 3600;
 /// A younger one is not stale: the key, key ID or team ID is wrong, and APNs
 /// would reject a new JWT too.
 const MIN_REPLACEABLE_JWT_AGE: Duration = Duration::from_secs(20 * 60);
+
+/// Maximum byte length accepted for an APNs error `reason` identifier.
+///
+/// Apple's documented APNs reason codes are short ASCII CamelCase identifiers
+/// (such as `BadTopic`, `ExpiredProviderToken`, `TooManyProviderTokenUpdates`).
+/// Anything longer or containing unexpected characters is replaced with
+/// `"Unknown"` before it can reach logs or error reports.
+const MAX_APNS_REASON_BYTES: usize = 64;
+
+const APNS_PUSH_TYPE: HeaderName = HeaderName::from_static("apns-push-type");
+const APNS_PRIORITY: HeaderName = HeaderName::from_static("apns-priority");
+const APNS_TOPIC: HeaderName = HeaderName::from_static("apns-topic");
+const APNS_EXPIRATION: HeaderName = HeaderName::from_static("apns-expiration");
+const APNS_COLLAPSE_ID: HeaderName = HeaderName::from_static("apns-collapse-id");
+const CONTENT_TYPE_JSON: HeaderValue = HeaderValue::from_static("application/json");
 
 /// JWT claims for APNs authentication.
 #[derive(Debug, Serialize)]
@@ -66,6 +83,29 @@ fn is_apns_jwt_reason(reason: &str) -> bool {
     matches!(reason, "ExpiredProviderToken" | "InvalidProviderToken")
 }
 
+/// Sanitize an APNs error `reason` before logging or formatting it.
+///
+/// Accepts non-empty ASCII alphanumeric identifiers (allowing `_` and `-`) up to
+/// [`MAX_APNS_REASON_BYTES`] bytes; any other value is replaced with
+/// `"Unknown"`.
+#[must_use]
+fn sanitize_apns_reason(reason: String) -> String {
+    let valid = !reason.is_empty()
+        && reason.len() <= MAX_APNS_REASON_BYTES
+        && reason
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    if valid { reason } else { "Unknown".to_string() }
+}
+
+/// Parse and sanitize the `reason` field from a bounded APNs error response.
+async fn parse_apns_error_reason(response: reqwest::Response) -> String {
+    crate::push::parse_bounded_error_body::<ApnsErrorResponse>(response)
+        .await
+        .map(|error| sanitize_apns_reason(error.reason))
+        .unwrap_or_else(|| "Unknown".to_string())
+}
+
 /// APNs credential generator: local ES256 signing of a short-lived JWT.
 pub(crate) struct ApnsTokenGenerator {
     encoding_key: EncodingKey,
@@ -92,10 +132,14 @@ impl AuthTokenGenerator for ApnsTokenGenerator {
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some(self.key_id.clone());
 
-        let token = Zeroizing::new(
+        let jwt = Zeroizing::new(
             encode(&header, &claims, &self.encoding_key)
                 .map_err(|e| TokenAcquisitionError::permanent(Error::from(e)))?,
         );
+        // Pre-format the Authorization header value once at mint time so the
+        // per-push hot path never allocates a bearer string. `jwt` is wiped
+        // on drop when this function returns.
+        let token = Zeroizing::new(format!("bearer {}", jwt.as_str()));
 
         self.metrics.record_auth_token_refresh("apns_jwt");
 
@@ -113,8 +157,13 @@ pub struct ApnsClient {
     /// Where APNs is, which tests change.
     pub(crate) base_url: String,
     config: ApnsConfig,
-    /// The same for every push (see [`ApnsConfig::payload`]).
-    payload: serde_json::Value,
+    /// Pre-parsed static headers cloned cheaply on every push.
+    apns_push_type: HeaderValue,
+    apns_priority: HeaderValue,
+    apns_topic: HeaderValue,
+    apns_collapse_id: Option<HeaderValue>,
+    /// Pre-serialized JSON payload shared across every push (see [`ApnsConfig::payload`]).
+    payload: Bytes,
     pub(crate) token_cache: TokenCache<ApnsTokenGenerator>,
     pub(crate) metrics: Metrics,
     /// For a warning that senders can cause with a device token of another app.
@@ -157,6 +206,15 @@ impl ApnsClient {
         encoding_key: EncodingKey,
         metrics: Metrics,
     ) -> Result<Self> {
+        let apns_topic = ApnsConfig::parse_header_value("apns.bundle_id", &config.bundle_id)
+            .map_err(Error::Apns)?;
+        let apns_collapse_id = (!config.collapse_id.is_empty())
+            .then(|| ApnsConfig::parse_header_value("apns.collapse_id", &config.collapse_id))
+            .transpose()
+            .map_err(Error::Apns)?;
+        let apns_push_type = HeaderValue::from_static(config.payload_mode.push_type());
+        let apns_priority = HeaderValue::from_static(config.payload_mode.priority());
+        let payload = Bytes::from(config.payload().to_string());
         let token_cache = TokenCache::new(ApnsTokenGenerator {
             encoding_key,
             team_id: config.team_id.clone(),
@@ -169,8 +227,12 @@ impl ApnsClient {
                 .http2_prior_knowledge()
                 .build()?,
             base_url: config.base_url().to_string(),
-            payload: config.payload(),
             config,
+            apns_push_type,
+            apns_priority,
+            apns_topic,
+            apns_collapse_id,
+            payload,
             token_cache,
             metrics,
             other_app_warning: Once::new(),
@@ -179,37 +241,38 @@ impl ApnsClient {
 
     /// Build the request for a push.
     ///
-    /// reqwest owns the serialized header/body buffers, so the `bearer` token
-    /// and JSON payload are materialized into non-zeroized memory it controls.
-    /// This is the accepted defense-in-depth posture for issue #126: the
-    /// upstream `Zeroizing` wrapping bounds the token's own copies, but the
-    /// serialized HTTP request cannot be zeroized without reimplementing the
-    /// client.
+    /// `authorization` is the pre-formatted `Authorization` header value
+    /// (`bearer <jwt>`) cached by [`TokenCache`]. reqwest owns the serialized
+    /// header/body buffers, so the bearer token and JSON payload are
+    /// materialized into non-zeroized memory it controls. This is the accepted
+    /// defense-in-depth posture for issue #126: the upstream `Zeroizing`
+    /// wrapping bounds the token's own copies, but the serialized HTTP request
+    /// cannot be zeroized without reimplementing the client.
     fn build_request(
         &self,
         url: &str,
-        auth_token: &str,
+        authorization: &str,
         expires_at: SystemTime,
     ) -> reqwest::RequestBuilder {
-        let authorization = Zeroizing::new(format!("bearer {auth_token}"));
         let mut request = self
             .http_client
             .post(url)
-            .header("apns-push-type", self.config.payload_mode.push_type())
-            .header("apns-priority", self.config.payload_mode.priority())
-            .header("apns-topic", &self.config.bundle_id)
-            .header("apns-expiration", crate::push::unix_seconds(expires_at))
-            .header("authorization", authorization.as_str());
-        if !self.config.collapse_id.is_empty() {
-            request = request.header("apns-collapse-id", &self.config.collapse_id);
+            .header(APNS_PUSH_TYPE, self.apns_push_type.clone())
+            .header(APNS_PRIORITY, self.apns_priority.clone())
+            .header(APNS_TOPIC, self.apns_topic.clone())
+            .header(APNS_EXPIRATION, crate::push::unix_seconds(expires_at))
+            .header(AUTHORIZATION, authorization)
+            .header(CONTENT_TYPE, CONTENT_TYPE_JSON);
+        if let Some(collapse_id) = &self.apns_collapse_id {
+            request = request.header(APNS_COLLAPSE_ID, collapse_id.clone());
         }
-        request.json(&self.payload)
+        request.body(self.payload.clone())
     }
 
     async fn handle_response(
         &self,
         response: reqwest::Response,
-        auth_token: &str,
+        authorization: &str,
     ) -> SendAttemptResult {
         let status = response.status();
 
@@ -229,12 +292,8 @@ impl ApnsClient {
                 SendAttemptResult::Sent
             }
             400 => {
-                let error = crate::push::parse_bounded_error_body::<ApnsErrorResponse>(response)
-                    .await
-                    .unwrap_or(ApnsErrorResponse {
-                        reason: "Unknown".to_string(),
-                    });
-                match error.reason.as_str() {
+                let reason = parse_apns_error_reason(response).await;
+                match reason.as_str() {
                     // A sender picks the device token, so an error about it says
                     // nothing about this server and must not count against
                     // readiness.
@@ -264,23 +323,29 @@ impl ApnsClient {
                 }
             }
             403 => {
+                let retry_after = crate::push::retry::retry_after_from_headers(response.headers());
                 // Parse the reason BEFORE deciding whether to evict. Only a
                 // genuine provider-token reason (ExpiredProviderToken /
-                // InvalidProviderToken) means the JWT is the problem; every
+                // InvalidProviderToken) means the JWT is the problem;
+                // TooManyProviderTokenUpdates means APNs is throttling token
+                // refreshes, so retry with backoff without re-minting; every
                 // other 403 (BadCertificateEnvironment, Forbidden, ...) is a
                 // static misconfiguration, and evicting the freshly-minted JWT
                 // on those would cause a per-notification re-sign stampede
                 // (issue #145).
-                let error = crate::push::parse_bounded_error_body::<ApnsErrorResponse>(response)
-                    .await
-                    .unwrap_or(ApnsErrorResponse {
-                        reason: "Unknown".to_string(),
-                    });
-                let apns_error = Error::Apns(format!("Authentication error: {}", error.reason));
-                if is_apns_jwt_reason(&error.reason)
+                let reason = parse_apns_error_reason(response).await;
+                if reason == "TooManyProviderTokenUpdates" {
+                    return SendAttemptResult::Retriable(TemporaryFailure::throttled(
+                        status,
+                        retry_after,
+                        format!("{status}: {reason}"),
+                    ));
+                }
+                let apns_error = Error::Apns(format!("Authentication error: {reason}"));
+                if is_apns_jwt_reason(&reason)
                     && self
                         .token_cache
-                        .invalidate_if_matches(auth_token, MIN_REPLACEABLE_JWT_AGE)
+                        .invalidate_if_matches(authorization, MIN_REPLACEABLE_JWT_AGE)
                         .await
                 {
                     // The JWT may be stale: ask for one more try with a freshly
@@ -336,14 +401,14 @@ impl Provider for ApnsClient {
             "Sending APNs notification"
         );
 
-        let token = match self.token_cache.get().await {
+        let authorization = match self.token_cache.get().await {
             Ok(token) => token,
             Err(error) => return error.into_send_attempt(),
         };
         let expires_at = SystemTime::now() + expires_at.saturating_duration_since(Instant::now());
-        let request = self.build_request(&url, &token, expires_at);
+        let request = self.build_request(&url, authorization.as_str(), expires_at);
         match request.send().await {
-            Ok(response) => self.handle_response(response, &token).await,
+            Ok(response) => self.handle_response(response, authorization.as_str()).await,
             Err(error) => SendAttemptResult::without_answer(error),
         }
     }
@@ -384,7 +449,7 @@ q9UU8I5mEovUf86QZ7kOBIjJwqnzD1omageEHWwHdBO6B+dFabmdT9POxg==
         let url = "https://api.push.apple.com/3/device/aabbccdd11223344";
         let expires_at = UNIX_EPOCH + Duration::from_millis(1_800_000_000_999);
         client
-            .build_request(url, "test-token", expires_at)
+            .build_request(url, "bearer test-token", expires_at)
             .build()
             .unwrap()
     }
@@ -409,6 +474,8 @@ q9UU8I5mEovUf86QZ7kOBIjJwqnzD1omageEHWwHdBO6B+dFabmdT9POxg==
         assert_eq!(header_value(&request, "apns-priority"), "5");
         assert_eq!(header_value(&request, "apns-topic"), "com.example.app");
         assert_eq!(header_value(&request, "apns-expiration"), "1800000000");
+        assert_eq!(header_value(&request, "authorization"), "bearer test-token");
+        assert_eq!(header_value(&request, "content-type"), "application/json");
         assert!(request.headers().get("apns-collapse-id").is_none());
         assert_eq!(
             request_json(&request),
@@ -522,8 +589,19 @@ q9UU8I5mEovUf86QZ7kOBIjJwqnzD1omageEHWwHdBO6B+dFabmdT9POxg==
     #[tokio::test]
     async fn pushes_are_signed_with_the_key_from_the_file() {
         let apple = MockServer::builder().start().await;
-        let accept = Mock::given(method("POST")).respond_with(ResponseTemplate::new(200));
-        accept.mount(&apple).await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/3/device/aabbcc"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&apple)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/3/device/expired"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(serde_json::json!({ "reason": "ExpiredProviderToken" })),
+            )
+            .mount(&apple)
+            .await;
         let key_file = file_with(APNS_KEY);
         let mut client = client_with_key_file(key_file.path()).await.unwrap();
         assert_eq!(client.base_url, "https://api.sandbox.push.apple.com");
@@ -539,7 +617,18 @@ q9UU8I5mEovUf86QZ7kOBIjJwqnzD1omageEHWwHdBO6B+dFabmdT9POxg==
         let signed = counter_value(&client.metrics, name, &[("service", "apns_jwt")]);
         assert_eq!(signed, 1.0);
         let requests = apple.received_requests().await.unwrap();
+        for request in &requests {
+            assert_eq!(request.headers["content-type"], "application/json");
+            assert_eq!(
+                request.body_json::<serde_json::Value>().unwrap(),
+                serde_json::json!({ "aps": { "content-available": 1 } })
+            );
+        }
         let authorization = requests[1].headers["authorization"].to_str().unwrap();
+        assert_eq!(
+            client.token_cache.cached_token_value().await.as_deref(),
+            Some(authorization)
+        );
         let jwt = authorization.strip_prefix("bearer ").unwrap();
         let key = DecodingKey::from_ec_pem(APNS_PUBLIC_KEY.as_bytes()).unwrap();
         let jwt: jsonwebtoken::TokenData<serde_json::Value> =
@@ -552,6 +641,18 @@ q9UU8I5mEovUf86QZ7kOBIjJwqnzD1omageEHWwHdBO6B+dFabmdT9POxg==
         );
         let age = crate::push::unix_seconds(SystemTime::now()) - iat;
         assert!((30..90).contains(&age), "{age}");
+
+        // A 403 ExpiredProviderToken on a real send matches the pre-formatted
+        // cached Authorization value and evicts it once old enough.
+        tokio::time::pause();
+        tokio::time::advance(MIN_REPLACEABLE_JWT_AGE).await;
+        tokio::time::resume();
+        let result = client.send("expired", Instant::now()).await;
+        assert!(
+            matches!(result, SendAttemptResult::AuthRejected(_)),
+            "{result:?}"
+        );
+        assert_eq!(client.token_cache.cached_token_value().await, None);
     }
 
     #[tokio::test]
@@ -708,5 +809,136 @@ h/+6xmqgmXA4782f8DyTf9SnUN3JtsEEwVPm9gT1Ym5TEJ9PzvglhX4=
         );
         let jwt = client.token_cache.cached_token_value().await;
         assert_eq!(jwt.as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn with_key_rejects_invalid_header_values() {
+        for invalid in [
+            "com.example\r\napp",
+            "com.example\napp",
+            "com.example\tapp",
+            "com.example\0app",
+            "com.example.\u{00e9}",
+        ] {
+            let mut bad_bundle = apns_config();
+            bad_bundle.bundle_id = invalid.to_string();
+            let err = ApnsClient::with_key(
+                bad_bundle,
+                EncodingKey::from_secret(b"test"),
+                Metrics::new(),
+            )
+            .err()
+            .expect("invalid bundle_id must fail");
+            assert!(
+                matches!(&err, Error::Apns(msg) if msg.contains("apns.bundle_id") && msg.contains("HTTP header")),
+                "{invalid:?}: {err}"
+            );
+
+            let mut bad_collapse = apns_config();
+            bad_collapse.collapse_id = invalid.to_string();
+            let err = ApnsClient::with_key(
+                bad_collapse,
+                EncodingKey::from_secret(b"test"),
+                Metrics::new(),
+            )
+            .err()
+            .expect("invalid collapse_id must fail");
+            assert!(
+                matches!(&err, Error::Apns(msg) if msg.contains("apns.collapse_id") && msg.contains("HTTP header")),
+                "{invalid:?}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn apns_403_too_many_provider_token_updates_is_throttled_and_preserves_jwt() {
+        let client = mock_apns();
+        let expires_at = SystemTime::now() + TOKEN_LIFETIME;
+        client.token_cache.seed("bearer jwt", expires_at).await;
+        tokio::time::advance(MIN_REPLACEABLE_JWT_AGE).await;
+
+        let result = client
+            .handle_response(rejection(403, "TooManyProviderTokenUpdates"), "bearer jwt")
+            .await;
+        assert!(
+            matches!(
+                &result,
+                SendAttemptResult::Retriable(failure)
+                    if failure.status == Some(reqwest::StatusCode::FORBIDDEN)
+                        && failure.is_throttled()
+                        && failure.retry_after.is_none()
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            client.token_cache.cached_token_value().await.as_deref(),
+            Some("bearer jwt"),
+            "TooManyProviderTokenUpdates must not evict the cached JWT"
+        );
+
+        // Retry-After header on 403 TooManyProviderTokenUpdates is preserved.
+        let body = serde_json::json!({ "reason": "TooManyProviderTokenUpdates" }).to_string();
+        let response: reqwest::Response = axum::http::Response::builder()
+            .status(403)
+            .header("retry-after", "90")
+            .body(body)
+            .unwrap()
+            .into();
+        let result = client.handle_response(response, "bearer jwt").await;
+        assert!(
+            matches!(
+                &result,
+                SendAttemptResult::Retriable(failure)
+                    if failure.status == Some(reqwest::StatusCode::FORBIDDEN)
+                        && failure.is_throttled()
+                        && failure.retry_after == Some(Duration::from_secs(90))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn apns_sanitizes_malformed_or_oversized_reason_strings() {
+        let client = mock_apns();
+        let exact_max = "A".repeat(64);
+        let over_max = "A".repeat(65);
+        // Fits inside MAX_ERROR_BODY_BYTES (8 KiB) so JSON parsing succeeds,
+        // proving sanitization — not the body-size cap — strips oversized reasons.
+        let within_body_cap_oversized = "B".repeat(7 * 1024);
+
+        for (status, prefix) in [(400, "Bad request"), (403, "Authentication error")] {
+            for valid in [exact_max.as_str(), "Custom_Reason-1"] {
+                let result = client
+                    .handle_response(rejection(status, valid), "jwt")
+                    .await;
+                let expected = format!("APNs error: {prefix}: {valid}");
+                assert!(
+                    matches!(&result, SendAttemptResult::Permanent(err) if err.to_string() == expected),
+                    "{status} {valid:?}: {result:?}"
+                );
+            }
+
+            for invalid in [
+                "",
+                "Bad\nTopic",
+                "Bad\rTopic",
+                "Bad\0Topic",
+                "Bad\tTopic",
+                "Bad Topic",
+                "Bad:Topic",
+                "Bad\u{00e9}",
+                over_max.as_str(),
+                within_body_cap_oversized.as_str(),
+            ] {
+                let result = client
+                    .handle_response(rejection(status, invalid), "jwt")
+                    .await;
+                let expected = format!("APNs error: {prefix}: Unknown");
+                assert!(
+                    matches!(&result, SendAttemptResult::Permanent(err) if err.to_string() == expected),
+                    "{status} {invalid:?}: {result:?}"
+                );
+            }
+        }
     }
 }
