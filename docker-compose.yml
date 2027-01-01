@@ -3,12 +3,16 @@ services:
     build: .
     container_name: transponder
     restart: unless-stopped
+    # Must exceed server.shutdown_timeout_secs (default 10s; 20s in production
+    # examples) so graceful shutdown completes before Docker sends SIGKILL.
+    stop_grace_period: 30s
     init: true
     read_only: true
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
     ports:

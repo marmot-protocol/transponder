@@ -11,18 +11,40 @@ WorkingDirectory=/var/lib/transponder
 ExecStart=/usr/local/bin/transponder --config /etc/transponder/config.toml
 Restart=on-failure
 RestartSec=5
+LimitCORE=0
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# glibc pthread_getattr_np / getrlimit uses prlimit64 during Rust thread startup;
+# with LimitCORE=0, NoNewPrivileges=yes, and empty capabilities, hard limits cannot be raised.
+SystemCallFilter=prlimit64
+SystemCallErrorNumber=EPERM
 ReadOnlyPaths=/etc/transponder/config.toml /etc/transponder/secrets /etc/transponder/credentials
+# Required only when onion/Tor relays are enabled (`--features tor`):
+# ProtectSystem=strict keeps /var/lib/transponder read-only by default.
+# Uncomment both lines and set `relays.tor_data_dir = "/var/lib/transponder/tor"`
+# in /etc/transponder/config.toml so Arti can write its cache and state.
+# StateDirectory=transponder
+# StateDirectoryMode=0700
 Environment=TRANSPONDER_SERVER_PRIVATE_KEY_FILE=/etc/transponder/secrets/server_private_key
 # Enable marmot-push-v2 (see docs/deployment.md):
 # Environment=TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE=/etc/transponder/secrets/push_v2_kem_keys

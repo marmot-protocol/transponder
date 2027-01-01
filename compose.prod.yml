@@ -3,6 +3,10 @@ services:
     image: ${TRANSPONDER_IMAGE:-transponder:local}
     container_name: transponder
     restart: unless-stopped
+    # Must exceed server.shutdown_timeout_secs (20s in config/production.toml.example)
+    # so Transponder can finish draining, disconnect relays, and flush GlitchTip
+    # before Docker sends SIGKILL.
+    stop_grace_period: 30s
     init: true
     read_only: true
     cap_drop:

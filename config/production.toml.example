@@ -16,6 +16,9 @@ private_key = ""
 # Generate with: transponder generate-push-v2-key --output /run/secrets/transponder_push_v2_kem_keys
 # push_v2_kem_keys_file = "/run/secrets/transponder_push_v2_kem_keys"
 
+# Container/service stop grace periods (such as `stop_grace_period` in
+# compose.prod.yml or systemd `TimeoutStopSec`) must exceed this value so the
+# runtime can exit cleanly and flush GlitchTip instead of receiving SIGKILL.
 shutdown_timeout_secs = 20
 
 # These defaults are reasonable for small to medium deployments.

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use nostr_sdk::prelude::*;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, error, info, warn};
 
@@ -28,6 +28,20 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 const INBOX_RELAY_PUBLISH_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Upper bound on the kind 10050 publication retry delay.
 const INBOX_RELAY_PUBLISH_RETRY_MAX_DELAY: Duration = Duration::from_secs(30 * 60);
+
+/// Target time reserved at the end of graceful shutdown for disconnecting
+/// relays and shutting down embedded Tor.
+const RELAY_DISCONNECT_RESERVE: Duration = Duration::from_secs(2);
+
+/// Maximum time the pre-disconnect drain phase may spend out of `total`.
+///
+/// Reserves up to [`RELAY_DISCONNECT_RESERVE`] (capped at half of `total` for
+/// short timeouts) for [`RelayClient::disconnect`]. Unused drain time remains
+/// available to disconnect within the shared `total` deadline.
+fn shutdown_drain_budget(total: Duration) -> Duration {
+    let disconnect_reserve = RELAY_DISCONNECT_RESERVE.min(total / 2);
+    total.saturating_sub(disconnect_reserve)
+}
 
 /// Process the events in the queue, at most `max_concurrent` at a time.
 ///
@@ -146,21 +160,46 @@ async fn wait_for_stop(
 ///    is quiesced.
 /// 4. Disconnect relays. Nothing has read their events since step 1.
 ///
-/// The caller limits the time for the whole sequence.
+/// Stages 1–3 share [`shutdown_drain_budget`], reserving a final slice of
+/// `shutdown_timeout` so stage 4 still sends WebSocket close frames and shuts
+/// down embedded Tor when push draining stalls. Total wall time remains
+/// bounded by `shutdown_timeout`, and unused drain time rolls over to stage 4.
 async fn tear_down(
     mut tasks: JoinSet<Result<Infallible>>,
     event_tasks: TaskTracker,
     push_dispatcher: Arc<PushDispatcher>,
     relay_client: Arc<RelayClient>,
+    shutdown_timeout: Duration,
 ) {
-    tasks.shutdown().await;
+    let started = Instant::now();
+    let drain_budget = shutdown_drain_budget(shutdown_timeout);
 
-    event_tasks.close();
-    event_tasks.wait().await;
+    let drain = async {
+        tasks.shutdown().await;
 
-    push_dispatcher.wait_for_completion().await;
+        event_tasks.close();
+        event_tasks.wait().await;
 
-    relay_client.disconnect().await;
+        push_dispatcher.wait_for_completion().await;
+    };
+
+    if timeout(drain_budget, drain).await.is_err() {
+        warn!(
+            timeout_secs = shutdown_timeout.as_secs(),
+            "Graceful shutdown timed out while draining in-flight work; disconnecting relays"
+        );
+    }
+
+    let disconnect_budget = shutdown_timeout.saturating_sub(started.elapsed());
+    if timeout(disconnect_budget, relay_client.disconnect())
+        .await
+        .is_err()
+    {
+        warn!(
+            timeout_secs = shutdown_timeout.as_secs(),
+            "Graceful shutdown timed out while disconnecting relays"
+        );
+    }
 }
 
 /// Bring the server up and run until shutdown.
@@ -253,15 +292,15 @@ pub async fn run(mut config: AppConfig) -> Result<()> {
     force_quit_on_next_signal();
     info!("Initiating graceful shutdown");
 
-    // One deadline for all steps. After it, those that are left are skipped.
-    let timeout_secs = config.server.shutdown_timeout_secs;
-    let steps = tear_down(tasks, event_tasks, push_dispatcher, relay_client);
-    if timeout(Duration::from_secs(timeout_secs), steps)
-        .await
-        .is_err()
-    {
-        warn!(timeout_secs, "Graceful shutdown timed out");
-    }
+    let shutdown_timeout = Duration::from_secs(config.server.shutdown_timeout_secs);
+    tear_down(
+        tasks,
+        event_tasks,
+        push_dispatcher,
+        relay_client,
+        shutdown_timeout,
+    )
+    .await;
 
     info!("Transponder stopped");
     result
@@ -273,7 +312,10 @@ mod tests {
     use crate::crypto::{Platform, TokenPayload};
     use crate::defaults::DEFAULT_DEDUP_RETENTION_SECS;
     use crate::test_metrics::counter_value;
-    use crate::test_support::{default_server_config, mock_apns, test_relay_config};
+    use crate::test_support::{
+        LogCapture, default_server_config, dispatcher_sending_to, mock_apns, provider_server,
+        test_relay_config,
+    };
     use crate::test_vectors::apns_trigger;
     use nostr_sdk::local_relay::{LocalRelay, MockRelay};
     use std::io::Write;
@@ -629,10 +671,104 @@ mod tests {
         let (relay_client, _events) = relay_client.await.unwrap();
         let relay_client = Arc::new(relay_client);
 
-        tear_down(tasks, event_tasks, push_dispatcher.clone(), relay_client).await;
+        tear_down(
+            tasks,
+            event_tasks,
+            push_dispatcher.clone(),
+            relay_client,
+            Duration::from_secs(5),
+        )
+        .await;
 
         assert!(event_in_progress.await.unwrap());
         // The queues are closed by now.
         assert_eq!(push_dispatcher.dispatch(vec![late_push]).admitted, 0);
+    }
+
+    #[test]
+    fn shutdown_drain_budget_reserves_disconnect_slice() {
+        for (total_secs, expected_drain_ms, expected_reserve_ms) in [
+            (0, 0, 0),
+            (1, 500, 500),
+            (2, 1_000, 1_000),
+            (3, 1_500, 1_500),
+            (4, 2_000, 2_000),
+            (10, 8_000, 2_000),
+            (20, 18_000, 2_000),
+        ] {
+            let total = Duration::from_secs(total_secs);
+            let drain = shutdown_drain_budget(total);
+            let reserve = total
+                .checked_sub(drain)
+                .expect("drain budget must never exceed total shutdown timeout");
+            assert_eq!(
+                drain,
+                Duration::from_millis(expected_drain_ms),
+                "{total_secs}s"
+            );
+            assert_eq!(
+                reserve,
+                Duration::from_millis(expected_reserve_ms),
+                "{total_secs}s"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn relays_still_disconnect_when_push_drain_times_out() {
+        let relay = MockRelay::run().await.unwrap();
+        let config = test_relay_config(vec![relay.url().await.to_string()]);
+        let (relay_client, _events) = RelayClient::new(Keys::generate(), config, Metrics::new())
+            .await
+            .unwrap();
+        let relay_client = Arc::new(relay_client);
+        relay_client.connect().await.unwrap();
+        assert!(relay_client.is_connected());
+
+        let slow_provider = provider_server(Duration::from_secs(60)).await;
+        let push_dispatcher =
+            Arc::new(dispatcher_sending_to(&slow_provider, &slow_provider, Metrics::new()).await);
+        let token = TokenPayload {
+            platform: Platform::Apns,
+            device_token: vec![1].into(),
+        };
+        let push = push_dispatcher.prepare(&token).unwrap();
+        let late_push = push_dispatcher.prepare(&token).unwrap();
+        assert_eq!(push_dispatcher.dispatch(vec![push]).admitted, 1);
+
+        let mut tasks = JoinSet::new();
+        tasks.spawn(std::future::pending());
+        let event_tasks = TaskTracker::new();
+        let log = LogCapture::start(tracing::Level::WARN);
+
+        let started = Instant::now();
+        tear_down(
+            tasks,
+            event_tasks,
+            push_dispatcher.clone(),
+            relay_client.clone(),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "shutdown must remain bounded when push draining stalls"
+        );
+        // Push draining started and closed the queues before timing out.
+        assert_eq!(push_dispatcher.dispatch(vec![late_push]).admitted, 0);
+
+        let disconnected = async {
+            while relay_client.is_connected() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(Duration::from_secs(2), disconnected)
+            .await
+            .expect("relay_client.disconnect() must run even when push draining times out");
+        assert!(
+            log.text().contains("Graceful shutdown timed out"),
+            "{}",
+            log.text()
+        );
     }
 }

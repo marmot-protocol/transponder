@@ -39,7 +39,7 @@ If you need to run on a smaller VM, lower the cache sizes in `config/production.
   concurrent-connection limits plus header-read and idle timeouts; the
   application's request-level limits begin only after headers are parsed.
 - Keep Transponder bound to localhost unless an external health endpoint is genuinely required
-- Put APNs and FCM credential files in a directory readable only by your deploy user
+- Put APNs and FCM credential files in a directory readable only by the Transponder runtime user (UID `65532` in Docker, or the `transponder` service user under `systemd`)
 
 ## Firewall Guidance
 
@@ -100,6 +100,8 @@ chmod 700 credentials secrets
 - APNs: `credentials/AuthKey_XXXXXXXXXX.p8`
 - FCM: `credentials/service-account.json`
 
+   `generate-keys` and `generate-push-v2-key` create mode `0600` files owned by the invoking user, and Transponder refuses to start if a key file allows group or other access (`mode & 0o077 != 0`). Before starting the service, set ownership of `secrets/` and `credentials/` to the runtime user while keeping directories `0700` and secret/credential files `0600`: UID/GID `65532:65532` for Docker Compose (see [Docker Compose Deployment](#docker-compose-deployment)) or `transponder:transponder` for native `systemd` (see [Native systemd Deployment](#native-systemd-deployment)).
+
 4. Edit `config/production.toml`:
 
 - set relay URLs
@@ -137,13 +139,50 @@ The Dockerfile pins the DHI base images by digest, and `compose.prod.yml` runs o
 
 To enable `marmot-push-v2`, uncomment `TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE` and the two `transponder_push_v2_kem_keys` secret entries in `compose.prod.yml`. They are commented out so existing deployments keep starting without a KEM key file. Set `TRANSPONDER_PUSH_V2_KEM_KEYS_SECRET_FILE` in `deploy/production.env` if the file is not at `./secrets/push_v2_kem_keys`.
 
-Start the service:
+### File Ownership and Preflight Check
+
+The container image runs as `USER 65532:65532`, and Docker Compose bind mounts and file-backed secrets preserve host UID/GID and mode. Host-owned `0700` directories and `0600` secret files therefore fail with `EACCES` at startup, while widening permissions (`0640`/`0644`) triggers Transponder's refusal to load group- or world-readable key files (`mode & 0o077 != 0`).
+
+On standard Linux Docker Engine, assign ownership to `65532:65532` while keeping `0700` directories and `0600` secret/credential files (and ensure `config/production.toml` is readable by `65532:65532`):
+
+```bash
+sudo chown -R 65532:65532 secrets credentials
+sudo chmod 700 secrets credentials
+sudo chmod 600 secrets/server_private_key
+# If marmot-push-v2 is enabled:
+# sudo chmod 600 secrets/push_v2_kem_keys
+# Restrict push credential files too (APNs .p8 / FCM service-account.json):
+sudo chmod 600 credentials/*
+```
+
+If you run rootless Docker or Docker Engine with user-namespace remapping (`userns-remap`), container UID/GID `65532:65532` maps to a subordinate host ID from `/etc/subuid` and `/etc/subgid` (`subuid_start + 65531` under rootless Docker, where container UID `0` maps to the invoking user and UID `1` starts at `subuid_start`; `subuid_start + 65532` under daemon `userns-remap`). Run `chown` with that mapped host UID/GID instead of literal `65532:65532`.
+
+Before starting the stack, verify that the runtime container UID `65532:65532` can read the config, secret, and credential files (the distroless `dhi.io/static` image has no shell):
+
+```bash
+docker run --rm --user 65532:65532 \
+  -v "$PWD/config/production.toml:/etc/transponder/config.toml:ro" \
+  -v "$PWD/secrets/server_private_key:/run/secrets/transponder_private_key:ro" \
+  -v "$PWD/credentials:/credentials:ro" \
+  alpine:3 sh -ec '
+    test -r /etc/transponder/config.toml
+    test -r /run/secrets/transponder_private_key
+    for f in /credentials/*; do if [ -e "$f" ]; then test -r "$f"; fi; done
+    ls -ln /run/secrets/transponder_private_key /credentials
+  '
+```
+
+If `marmot-push-v2` is enabled, also mount and check `secrets/push_v2_kem_keys` (or run `docker compose -f compose.prod.yml --env-file deploy/production.env run --rm transponder push-v2-public-key --config /etc/transponder/config.toml` to verify both key files through the Transponder binary).
+
+### Start the Service
 
 ```bash
 docker compose -f compose.prod.yml --env-file deploy/production.env up -d
 ```
 
 If you built a Tor-enabled image, set `TRANSPONDER_IMAGE=transponder:tor` in `deploy/production.env` before starting the stack.
+
+`compose.prod.yml` and `docker-compose.yml` set `stop_grace_period: 30s`, which must exceed `server.shutdown_timeout_secs` (`20` in `config/production.toml.example`, `10` in `config/default.toml`) so Transponder can finish draining in-flight pushes, disconnect relays, and flush GlitchTip before Docker sends `SIGKILL` (Docker's default grace period is `10s`). If you increase `server.shutdown_timeout_secs`, raise `stop_grace_period` to keep margin above it.
 
 The Compose stack publishes Transponder on `127.0.0.1:${TRANSPONDER_PUBLISHED_PORT}` by default and sets `TRANSPONDER_HEALTH_BIND_ADDRESS=0.0.0.0:8080` inside the container so Docker port publishing can reach it. If you need remote access to `/health`, `/ready`, or `/metrics`, put it behind your existing proxy, VPN, or SSH tunnel rather than publishing it broadly.
 
@@ -168,7 +207,7 @@ install -m 0755 target/release/transponder /usr/local/bin/transponder
 getent group transponder >/dev/null || groupadd --system transponder
 id -u transponder >/dev/null 2>&1 || useradd --system --gid transponder --home-dir /var/lib/transponder --shell /usr/sbin/nologin transponder
 install -d -m 0750 -o root -g transponder /etc/transponder /etc/transponder/secrets /etc/transponder/credentials
-install -d -m 0750 -o transponder -g transponder /var/lib/transponder
+install -d -m 0700 -o transponder -g transponder /var/lib/transponder
 install -m 0640 -o root -g transponder config/production.toml /etc/transponder/config.toml
 # The server refuses key files that are group- or world-readable, so each
 # must be 0600 and owned by the service user.
@@ -185,6 +224,8 @@ If you need onion relay support, build with:
 cargo build --release --features tor
 ```
 
+The example unit sets `ProtectSystem=strict`, which keeps `/var/lib/transponder` read-only for clearnet-only deployments. When running with onion relays (`--features tor`), uncomment `StateDirectory=transponder` and `StateDirectoryMode=0700` in `/etc/systemd/system/transponder.service` and set `relays.tor_data_dir = "/var/lib/transponder/tor"` in `/etc/transponder/config.toml` so Arti can write its cache and state there.
+
 Copy `deploy/transponder.service.example` to `/etc/systemd/system/transponder.service`, adjust paths if needed, then enable it:
 
 ```bash
@@ -193,6 +234,8 @@ systemctl enable --now transponder
 systemctl status transponder
 journalctl -u transponder -f
 ```
+
+`systemd` defaults to `TimeoutStopSec=90s`, which already exceeds `server.shutdown_timeout_secs = 20`. If you configure a custom `TimeoutStopSec=` or raise `server.shutdown_timeout_secs`, keep `TimeoutStopSec=` above `server.shutdown_timeout_secs`.
 
 If you need OpenRC or BSD jails, the same binary/config/credentials layout applies, but this repository currently provides a first-class example only for `systemd`.
 
