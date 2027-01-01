@@ -86,12 +86,14 @@ fn is_apns_jwt_reason(reason: &str) -> bool {
 /// Sanitize an APNs error `reason` before logging or formatting it.
 ///
 /// Accepts non-empty ASCII alphanumeric identifiers (allowing `_` and `-`) up to
-/// [`MAX_APNS_REASON_BYTES`] bytes; any other value is replaced with
-/// `"Unknown"`.
+/// [`MAX_APNS_REASON_BYTES`] bytes, rejecting all-hex strings so a hex-encoded
+/// APNs device token echoed in `reason` can never reach logs; any other value
+/// is replaced with `"Unknown"`.
 #[must_use]
 fn sanitize_apns_reason(reason: String) -> String {
     let valid = !reason.is_empty()
         && reason.len() <= MAX_APNS_REASON_BYTES
+        && !reason.bytes().all(|byte| byte.is_ascii_hexdigit())
         && reason
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
@@ -900,11 +902,13 @@ h/+6xmqgmXA4782f8DyTf9SnUN3JtsEEwVPm9gT1Ym5TEJ9PzvglhX4=
     #[tokio::test]
     async fn apns_sanitizes_malformed_or_oversized_reason_strings() {
         let client = mock_apns();
-        let exact_max = "A".repeat(64);
-        let over_max = "A".repeat(65);
+        let exact_max = "Z".repeat(64);
+        let over_max = "Z".repeat(65);
+        let hex_token_lower = "deadbeef".repeat(8);
+        let hex_token_upper = "A".repeat(64);
         // Fits inside MAX_ERROR_BODY_BYTES (8 KiB) so JSON parsing succeeds,
         // proving sanitization — not the body-size cap — strips oversized reasons.
-        let within_body_cap_oversized = "B".repeat(7 * 1024);
+        let within_body_cap_oversized = "Z".repeat(7 * 1024);
 
         for (status, prefix) in [(400, "Bad request"), (403, "Authentication error")] {
             for valid in [exact_max.as_str(), "Custom_Reason-1"] {
@@ -927,6 +931,9 @@ h/+6xmqgmXA4782f8DyTf9SnUN3JtsEEwVPm9gT1Ym5TEJ9PzvglhX4=
                 "Bad Topic",
                 "Bad:Topic",
                 "Bad\u{00e9}",
+                hex_token_lower.as_str(),
+                hex_token_upper.as_str(),
+                "aabbccddeeff0011",
                 over_max.as_str(),
                 within_body_cap_oversized.as_str(),
             ] {

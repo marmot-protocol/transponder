@@ -1051,12 +1051,22 @@ iwIDAQAB
                 too_long.clone(),
                 "FCM permission denied: PERMISSION_DENIED (check",
             ),
+            (
+                403,
+                json!({ "status": "INVALID_ARGUMENT" }),
+                "FCM permission denied: INVALID_ARGUMENT (check",
+            ),
             // Such as a wrong project ID. Only FCM's own code says that the
             // device token is not in use any more.
             (
                 404,
                 json!({ "status": "NOT_FOUND" }),
                 "Bad request: NOT_FOUND",
+            ),
+            (
+                404,
+                json!({ "status": "INVALID_ARGUMENT" }),
+                "Bad request: INVALID_ARGUMENT",
             ),
             (
                 404,
@@ -1128,13 +1138,17 @@ iwIDAQAB
         let client = mock_fcm();
         let expires_at = SystemTime::now() + TOKEN_LIFETIME;
         client.token_cache.seed("newer", expires_at).await;
-        for (rejected, cached) in [("older", Some("newer")), ("newer", None)] {
-            let rejection = rejection(401, &json!({ "status": "UNAUTHENTICATED" }));
+        for (status_str, rejected, cached) in [
+            ("UNAUTHENTICATED", "older", Some("newer")),
+            ("INVALID_ARGUMENT", "older", Some("newer")),
+            ("UNAUTHENTICATED", "newer", None),
+        ] {
+            let rejection = rejection(401, &json!({ "status": status_str }));
             let result = client.handle_response(rejection, rejected).await;
 
             assert!(
                 matches!(result, SendAttemptResult::AuthRejected(_)),
-                "{result:?}"
+                "{status_str}: {result:?}"
             );
             let access_token = client.token_cache.cached_token_value().await;
             assert_eq!(access_token.as_deref(), cached);
