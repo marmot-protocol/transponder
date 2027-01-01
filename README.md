@@ -485,7 +485,7 @@ When enabled, Transponder exposes HTTP endpoints for monitoring:
 | `GET /ready` | Readiness check - can the server currently deliver notifications? | 200 if at least one relay is connected with a live gift-wrap subscription, and at least one push service is configured and below the delivery-failure score threshold |
 | `GET /metrics` | Prometheus metrics (when metrics enabled - served even if the health endpoints are disabled) | 200 with metrics in Prometheus text format |
 
-The default bind address is `127.0.0.1:8080` so these unauthenticated endpoints stay local. If external health checks are required, bind to a specific internal interface or put the endpoints behind a reverse proxy, VPN, or load balancer with access controls. The listener additionally enforces a per-request timeout, a small request-body limit, and a global concurrency cap.
+The default bind address is `127.0.0.1:8080` so these unauthenticated endpoints stay local. If external health checks are required, bind to a specific internal interface or put the endpoints behind a reverse proxy, VPN, or load balancer with access controls. The listener additionally enforces a connection cap, header-read/idle/write timeouts, a per-request timeout, a small request-body limit, and separate concurrency caps for health probes and metrics scrapes.
 
 ### Readiness Response
 
