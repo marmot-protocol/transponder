@@ -127,6 +127,7 @@ fn hpke_suite() -> Result<Hpke<HpkeRustCrypto>> {
 /// One server `MLKEM768-X25519` keypair.
 pub struct ServerKemKeypair {
     seed: Zeroizing<[u8; SERVER_KEM_PRIVATE_KEY_SIZE]>,
+    hpke_private_key: HpkePrivateKey,
     public_key: Box<[u8; SERVER_KEM_PUBLIC_KEY_SIZE]>,
     key_id: ServerKeyId,
 }
@@ -151,9 +152,9 @@ impl ServerKemKeypair {
         let (public_key, private_key) =
             HpkeRustCrypto::kem_key_gen_derand(KemAlgorithm::XWingDraft06, seed.as_ref())
                 .expect("any 32 bytes are an X-Wing private key");
-        // The provider echoes the seed back as the private key; drop that copy
-        // through a zeroizing wrapper rather than leaving it on the heap.
-        drop(Zeroizing::new(private_key));
+        // Keep the provider's private-key buffer inside `HpkePrivateKey` (which
+        // zeroizes on drop) so decrypts do not reallocate it on every chunk.
+        let hpke_private_key = HpkePrivateKey::new(private_key);
         let public_key: Box<[u8; SERVER_KEM_PUBLIC_KEY_SIZE]> = public_key
             .into_boxed_slice()
             .try_into()
@@ -162,6 +163,7 @@ impl ServerKemKeypair {
 
         Self {
             seed,
+            hpke_private_key,
             public_key,
             key_id,
         }
@@ -212,6 +214,10 @@ pub struct PushV2Keyring {
     server_pubkey: [u8; 32],
     /// `keys[0]` is active; the rest are grace-retained. Never empty.
     keys: Vec<ServerKemKeypair>,
+    /// Precomputed 62-byte HPKE `info` per entry, parallel to `keys`.
+    hpke_infos: Vec<[u8; HPKE_INFO_SIZE]>,
+    /// Cached HPKE suite (`open` takes `&self` and does not touch the PRNG).
+    hpke: Hpke<HpkeRustCrypto>,
 }
 
 /// Redacting `Debug`: prints only public identifiers.
@@ -220,7 +226,7 @@ impl fmt::Debug for PushV2Keyring {
         f.debug_struct("PushV2Keyring")
             .field("server_pubkey", &hex::encode(self.server_pubkey))
             .field("keys", &self.keys)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -244,9 +250,16 @@ impl PushV2Keyring {
                 )));
             }
         }
+        let hpke = hpke_suite()?;
+        let hpke_infos = keys
+            .iter()
+            .map(|key| hpke_info(&server_pubkey, &key.key_id))
+            .collect();
         Ok(Self {
             server_pubkey,
             keys,
+            hpke_infos,
+            hpke,
         })
     }
 
@@ -286,12 +299,7 @@ impl PushV2Keyring {
         &self.keys[1..]
     }
 
-    /// Return the keypair a chunk names, after the cheap structural checks.
-    ///
-    /// Rejects a chunk of the wrong length, an unsupported `kem_id`, or an
-    /// unknown `server_key_id` without any HPKE work. Random padding chunks
-    /// almost always stop here.
-    pub fn select(&self, chunk: &[u8]) -> Result<&ServerKemKeypair> {
+    fn select_index(&self, chunk: &[u8]) -> Result<usize> {
         if chunk.len() != ENCRYPTED_TOKEN_V2_SIZE {
             return Err(Error::InvalidToken(format!(
                 "Invalid v2 token size: expected {ENCRYPTED_TOKEN_V2_SIZE}, got {}",
@@ -307,20 +315,73 @@ impl PushV2Keyring {
         let key_id = &chunk[2..HEADER_SIZE];
         self.keys
             .iter()
-            .find(|key| key.key_id == key_id)
+            .position(|key| key.key_id == key_id)
             .ok_or_else(|| Error::InvalidToken("Unknown v2 token server_key_id".to_string()))
+    }
+
+    /// Return the keypair a chunk names, after the cheap structural checks.
+    ///
+    /// Rejects a chunk of the wrong length, an unsupported `kem_id`, or an
+    /// unknown `server_key_id` without any HPKE work. Random padding chunks
+    /// almost always stop here.
+    pub fn select(&self, chunk: &[u8]) -> Result<&ServerKemKeypair> {
+        let index = self.select_index(chunk)?;
+        Ok(&self.keys[index])
+    }
+
+    /// Validate a v2 chunk's header and bind it to its matched keyring entry.
+    ///
+    /// Callers can run this before per-token rate limiting and then call
+    /// [`SelectedV2Chunk::decrypt`] without repeating key selection.
+    pub(crate) fn select_chunk<'a>(&'a self, chunk: &'a [u8]) -> Result<SelectedV2Chunk<'a>> {
+        let index = self.select_index(chunk)?;
+        let (enc, ciphertext) = chunk[HEADER_SIZE..].split_at(ENC_SIZE);
+        Ok(SelectedV2Chunk {
+            hpke: &self.hpke,
+            private_key: &self.keys[index].hpke_private_key,
+            info: &self.hpke_infos[index],
+            enc,
+            ciphertext,
+        })
     }
 
     /// Decrypt one `EncryptedTokenV2`, failing closed on any check.
     pub fn decrypt_bytes(&self, chunk: &[u8]) -> Result<TokenPayload> {
-        let key = self.select(chunk)?;
-        let info = hpke_info(&self.server_pubkey, &key.key_id);
-        let (enc, ciphertext) = chunk[HEADER_SIZE..].split_at(ENC_SIZE);
+        self.select_chunk(chunk)?.decrypt()
+    }
+}
 
-        let hpke = hpke_suite()?;
-        let private_key = HpkePrivateKey::new(key.seed.to_vec());
+/// A v2 chunk whose length, `kem_id`, and `server_key_id` matched a key in a
+/// [`PushV2Keyring`], ready for HPKE decryption.
+pub(crate) struct SelectedV2Chunk<'a> {
+    hpke: &'a Hpke<HpkeRustCrypto>,
+    private_key: &'a HpkePrivateKey,
+    info: &'a [u8; HPKE_INFO_SIZE],
+    enc: &'a [u8],
+    ciphertext: &'a [u8],
+}
+
+impl SelectedV2Chunk<'_> {
+    /// Decrypt this matched v2 chunk and parse the resulting token plaintext.
+    ///
+    /// Transponder caches the HPKE suite, `HpkePrivateKey`, and `info` across
+    /// calls — everything `hpke-rs` exposes. Internally `x-wing 0.1.1` still
+    /// re-expands the decapsulation key from the 32-byte seed inside
+    /// `DecapsulationKey::decapsulate` while staying on MDK's shared
+    /// `hpke-rs` provider.
+    pub(crate) fn decrypt(self) -> Result<TokenPayload> {
         let plaintext = Zeroizing::new(
-            hpke.open(enc, &private_key, &info, &[], ciphertext, None, None, None)
+            self.hpke
+                .open(
+                    self.enc,
+                    self.private_key,
+                    self.info,
+                    &[],
+                    self.ciphertext,
+                    None,
+                    None,
+                    None,
+                )
                 .map_err(|_| Error::Crypto("marmot-push-v2 token decryption failed".to_string()))?,
         );
 

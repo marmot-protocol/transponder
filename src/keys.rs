@@ -41,6 +41,10 @@ pub(crate) fn load_push_v2_keyring(
     .context("Invalid marmot-push-v2 KEM key configuration")
 }
 
+/// Upper bound on a secret file (a 64-character hex key or a file holding
+/// rotated v2 KEM seeds fits comfortably within 64 KiB).
+const MAX_SECRET_FILE_BYTES: usize = 64 * 1024;
+
 /// Takes a secret out of the configuration: the value itself or, if it is blank,
 /// what is in the file. `None` if neither is set.
 fn take_secret(
@@ -59,20 +63,62 @@ fn take_secret(
     // Not the path: someone may have put the secret itself there.
     let failed = || format!("Failed to read the file in {setting}_file");
     let mut file = File::open(path).with_context(failed)?;
+    let metadata = file.metadata().with_context(failed)?;
     // Whoever can read the file can decrypt device tokens, so a file that is open
     // to others must not go unnoticed. The commands below create it with 0600.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = file.metadata().with_context(failed)?.permissions().mode() & 0o777;
+        let mode = metadata.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             anyhow::bail!(
                 "Refusing to load the file in {setting}_file: permissions {mode:03o} allow group/other access; restrict with `chmod 600 {path}`"
             );
         }
     }
-    let mut secret = Zeroizing::new(String::new());
-    file.read_to_string(&mut secret).with_context(failed)?;
+
+    let file_len = metadata.len();
+    if file_len > MAX_SECRET_FILE_BYTES as u64 {
+        anyhow::bail!(
+            "Refusing to load the file in {setting}_file: size exceeds {MAX_SECRET_FILE_BYTES} bytes"
+        );
+    }
+
+    // Preallocate one fixed buffer sized for the file plus an EOF probe byte
+    // (or the full cap when metadata reports 0 bytes, such as a non-regular
+    // file). Reading directly into this slice avoids growing `String`
+    // reallocations that would leave earlier secret copies unzeroized in freed
+    // heap memory, and avoids std's unzeroized stack probe buffer.
+    let buf_len = if file_len == 0 {
+        MAX_SECRET_FILE_BYTES
+    } else {
+        file_len as usize
+    } + 1;
+    let mut buf = Zeroizing::new(vec![0u8; buf_len]);
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).with_context(failed),
+        }
+    }
+    if total == buf.len() {
+        anyhow::bail!(
+            "Refusing to load the file in {setting}_file: size exceeds {MAX_SECRET_FILE_BYTES} bytes or grew while reading"
+        );
+    }
+
+    buf.truncate(total);
+    let secret = match String::from_utf8(std::mem::take(&mut *buf)) {
+        Ok(secret) => Zeroizing::new(secret),
+        Err(err) => {
+            let utf8_err = err.utf8_error();
+            drop(Zeroizing::new(err.into_bytes()));
+            return Err(anyhow::Error::new(utf8_err).context(failed()));
+        }
+    };
     if secret.trim().is_empty() {
         anyhow::bail!("The file in {setting}_file is empty");
     }
@@ -341,5 +387,61 @@ mod tests {
             let error = load_with(mode).unwrap_err().to_string();
             assert!(error.contains("group/other access"), "{mode:o}: {error}");
         }
+    }
+
+    #[test]
+    fn oversized_secret_file_is_rejected_and_valid_file_fits_preallocated_buffer() {
+        let secret_text = format!("{}\n", Keys::generate().secret_key().to_secret_hex());
+        let valid_file = file_with(&secret_text);
+        let mut empty = Zeroizing::new(String::new());
+        let loaded = take_secret(
+            &mut empty,
+            valid_file.path().to_str().unwrap(),
+            "server.private_key",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(loaded.as_str(), secret_text);
+        assert_eq!(loaded.capacity(), secret_text.len() + 1);
+
+        let oversized_file = file_with(&"a".repeat(MAX_SECRET_FILE_BYTES + 1));
+        let mut empty = Zeroizing::new(String::new());
+        let error = take_secret(
+            &mut empty,
+            oversized_file.path().to_str().unwrap(),
+            "server.private_key",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("exceeds"), "{error}");
+
+        let zero_byte_file = file_with("");
+        let mut empty = Zeroizing::new(String::new());
+        let error = take_secret(
+            &mut empty,
+            zero_byte_file.path().to_str().unwrap(),
+            "server.private_key",
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "The file in server.private_key_file is empty");
+
+        let mut invalid_utf8 = tempfile::NamedTempFile::new().unwrap();
+        #[cfg(unix)]
+        {
+            use std::fs::{Permissions, set_permissions};
+            use std::os::unix::fs::PermissionsExt;
+            set_permissions(invalid_utf8.path(), Permissions::from_mode(0o600)).unwrap();
+        }
+        invalid_utf8.write_all(&[0xff, 0xfe]).unwrap();
+        let mut empty = Zeroizing::new(String::new());
+        let error = take_secret(
+            &mut empty,
+            invalid_utf8.path().to_str().unwrap(),
+            "server.private_key",
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "Failed to read the file in server.private_key_file");
     }
 }

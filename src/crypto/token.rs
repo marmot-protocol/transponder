@@ -162,7 +162,16 @@ fn finalize_hmac(mac: Hmac<Sha256>) -> Zeroizing<[u8; 32]> {
 }
 
 /// Derive the Marmot Push v1 AEAD key from the raw ECDH X coordinate.
-fn derive_encryption_key(shared_x: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+///
+/// Rejects an all-zero `shared_x` as required by the Marmot Push v1
+/// specification.
+fn derive_encryption_key(shared_x: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+    if shared_x.iter().fold(0u8, |acc, &byte| acc | byte) == 0 {
+        return Err(Error::Crypto(
+            "Invalid ECDH shared secret: all-zero x-coordinate".to_string(),
+        ));
+    }
+
     // Extract: PRK = HMAC-SHA256(salt, IKM).
     let prk = {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(HKDF_SALT)
@@ -177,7 +186,7 @@ fn derive_encryption_key(shared_x: &[u8; 32]) -> Zeroizing<[u8; 32]> {
         .expect("HMAC-SHA256 accepts keys of any length");
     mac.update(HKDF_INFO);
     mac.update(&[0x01]);
-    finalize_hmac(mac)
+    Ok(finalize_hmac(mac))
 }
 
 impl TokenDecryptor {
@@ -236,7 +245,7 @@ impl TokenDecryptor {
         // Extract: PRK = HMAC-SHA256(salt, IKM).
         // (`<_ as Mac>` disambiguates from the `chacha20poly1305::KeyInit`
         // import, which also provides a `new_from_slice`.)
-        let encryption_key = derive_encryption_key(&shared_x);
+        let encryption_key = derive_encryption_key(&shared_x)?;
 
         // Decrypt using ChaCha20-Poly1305
         let cipher = ChaCha20Poly1305::new((&*encryption_key).into());
@@ -261,12 +270,25 @@ mod tests {
     #[test]
     fn marmot_push_v1_hkdf_conformance_vector() {
         let shared_x = std::array::from_fn(|index| index as u8);
-        let derived = derive_encryption_key(&shared_x);
+        let derived = derive_encryption_key(&shared_x).unwrap();
 
         assert_eq!(
             hex::encode(derived.as_ref()),
             "954b9d7be996c0e74517fe49e41e1278f44395d2855a52f50b5e322976dd168d"
         );
+    }
+
+    #[test]
+    fn all_zero_shared_x_is_rejected() {
+        let error = derive_encryption_key(&[0u8; 32]).unwrap_err();
+        assert!(
+            matches!(error, Error::Crypto(ref msg) if msg.contains("all-zero x-coordinate")),
+            "{error}"
+        );
+
+        let mut non_zero = [0u8; 32];
+        non_zero[31] = 1;
+        assert!(derive_encryption_key(&non_zero).is_ok());
     }
 
     /// The other tests encrypt tokens with code from this repository. If it had
