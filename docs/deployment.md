@@ -100,7 +100,7 @@ chmod 700 credentials secrets
 - APNs: `credentials/AuthKey_XXXXXXXXXX.p8`
 - FCM: `credentials/service-account.json`
 
-   `generate-keys` and `generate-push-v2-key` create mode `0600` files owned by the invoking user, and Transponder refuses to start if a key file allows group or other access (`mode & 0o077 != 0`). Before starting the service, set ownership of `secrets/` and `credentials/` to the runtime user while keeping directories `0700` and secret/credential files `0600`: UID/GID `65532:65532` for Docker Compose (see [Docker Compose Deployment](#docker-compose-deployment)) or `transponder:transponder` for native `systemd` (see [Native systemd Deployment](#native-systemd-deployment)).
+   `generate-keys` and `generate-push-v2-key` create mode `0600` files owned by the invoking user, and Transponder refuses to start if a key file allows group or other access (`mode & 0o077 != 0`). For Docker Compose, transfer ownership of `secrets/` and `credentials/` to UID/GID `65532:65532` while keeping `0700` directories and `0600` files before starting the stack (see [Docker Compose Deployment](#docker-compose-deployment)). For native `systemd`, the `install` commands in [Native systemd Deployment](#native-systemd-deployment) copy these files into `/etc/transponder/` with the required service-user ownership and modes.
 
 4. Edit `config/production.toml`:
 
@@ -146,13 +146,15 @@ The container image runs as `USER 65532:65532`, and Docker Compose bind mounts a
 On standard Linux Docker Engine, assign ownership to `65532:65532` while keeping `0700` directories and `0600` secret/credential files (and ensure `config/production.toml` is readable by `65532:65532`):
 
 ```bash
-sudo chown -R 65532:65532 secrets credentials
-sudo chmod 700 secrets credentials
 sudo chmod 600 secrets/server_private_key
 # If marmot-push-v2 is enabled:
 # sudo chmod 600 secrets/push_v2_kem_keys
-# Restrict push credential files too (APNs .p8 / FCM service-account.json):
-sudo chmod 600 credentials/*
+# Restrict push credential files too (APNs .p8 / FCM service-account.json);
+# use `sudo find` rather than shell globbing so this stays safe even after
+# credentials/ is owned by 65532 with mode 0700:
+sudo find credentials -type f -exec chmod 600 {} +
+sudo chown -R 65532:65532 secrets credentials
+sudo chmod 700 secrets credentials
 ```
 
 If you run rootless Docker or Docker Engine with user-namespace remapping (`userns-remap`), container UID/GID `65532:65532` maps to a subordinate host ID from `/etc/subuid` and `/etc/subgid` (`subuid_start + 65531` under rootless Docker, where container UID `0` maps to the invoking user and UID `1` starts at `subuid_start`; `subuid_start + 65532` under daemon `userns-remap`). Run `chown` with that mapped host UID/GID instead of literal `65532:65532`.
@@ -165,10 +167,16 @@ docker run --rm --user 65532:65532 \
   -v "$PWD/secrets/server_private_key:/run/secrets/transponder_private_key:ro" \
   -v "$PWD/credentials:/credentials:ro" \
   alpine:3 sh -ec '
-    test -r /etc/transponder/config.toml
-    test -r /run/secrets/transponder_private_key
-    for f in /credentials/*; do if [ -e "$f" ]; then test -r "$f"; fi; done
+    for f in /etc/transponder/config.toml /run/secrets/transponder_private_key; do
+      test -r "$f" || { echo "not readable as UID 65532: $f" >&2; exit 1; }
+    done
+    test -r /credentials -a -x /credentials || { echo "not accessible as UID 65532: /credentials" >&2; exit 1; }
+    for f in /credentials/*; do
+      [ -e "$f" ] || continue
+      test -r "$f" || { echo "not readable as UID 65532: $f" >&2; exit 1; }
+    done
     ls -ln /run/secrets/transponder_private_key /credentials
+    echo "preflight OK"
   '
 ```
 
@@ -214,6 +222,9 @@ install -m 0640 -o root -g transponder config/production.toml /etc/transponder/c
 install -m 0600 -o transponder -g transponder secrets/server_private_key /etc/transponder/secrets/server_private_key
 # Optional, enables marmot-push-v2; uncomment after `generate-push-v2-key`.
 # install -m 0600 -o transponder -g transponder secrets/push_v2_kem_keys /etc/transponder/secrets/push_v2_kem_keys
+# Push provider credentials (install whichever provider(s) you enable):
+# install -m 0600 -o transponder -g transponder credentials/AuthKey_XXXXXXXXXX.p8 /etc/transponder/credentials/AuthKey_XXXXXXXXXX.p8
+# install -m 0600 -o transponder -g transponder credentials/service-account.json /etc/transponder/credentials/service-account.json
 ```
 
 For `marmot-push-v2`, also uncomment `TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE` in the service unit.

@@ -33,6 +33,10 @@ const INBOX_RELAY_PUBLISH_RETRY_MAX_DELAY: Duration = Duration::from_secs(30 * 6
 /// relays and shutting down embedded Tor.
 const RELAY_DISCONNECT_RESERVE: Duration = Duration::from_secs(2);
 
+/// Poll interval while waiting for `nostr-sdk` relay tasks to finish
+/// disconnecting after [`RelayClient::disconnect`].
+const RELAY_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 /// Maximum time the pre-disconnect drain phase may spend out of `total`.
 ///
 /// Reserves up to [`RELAY_DISCONNECT_RESERVE`] (capped at half of `total` for
@@ -41,6 +45,20 @@ const RELAY_DISCONNECT_RESERVE: Duration = Duration::from_secs(2);
 fn shutdown_drain_budget(total: Duration) -> Duration {
     let disconnect_reserve = RELAY_DISCONNECT_RESERVE.min(total / 2);
     total.saturating_sub(disconnect_reserve)
+}
+
+/// Request relay/Tor disconnect and wait until every relay connection leaves
+/// the connected state.
+///
+/// `nostr-sdk`'s `Client::disconnect` only signals background relay tasks to
+/// terminate and returns immediately before they exit their read loop and run
+/// `close_ws`. Waiting until [`RelayClient::is_connected`] clears keeps the
+/// Tokio runtime alive long enough for relay tasks to process termination.
+async fn disconnect_relays(relay_client: &RelayClient) {
+    relay_client.disconnect().await;
+    while relay_client.is_connected() {
+        sleep(RELAY_DISCONNECT_POLL_INTERVAL).await;
+    }
 }
 
 /// Process the events in the queue, at most `max_concurrent` at a time.
@@ -161,8 +179,9 @@ async fn wait_for_stop(
 /// 4. Disconnect relays. Nothing has read their events since step 1.
 ///
 /// Stages 1–3 share [`shutdown_drain_budget`], reserving a final slice of
-/// `shutdown_timeout` so stage 4 still sends WebSocket close frames and shuts
-/// down embedded Tor when push draining stalls. Total wall time remains
+/// `shutdown_timeout` so stage 4 still shuts down embedded Tor, notifies relay
+/// tasks to close their WebSockets, and waits for them to disconnect before the
+/// runtime exits even when push draining stalls. Total wall time remains
 /// bounded by `shutdown_timeout`, and unused drain time rolls over to stage 4.
 async fn tear_down(
     mut tasks: JoinSet<Result<Infallible>>,
@@ -191,7 +210,7 @@ async fn tear_down(
     }
 
     let disconnect_budget = shutdown_timeout.saturating_sub(started.elapsed());
-    if timeout(disconnect_budget, relay_client.disconnect())
+    if timeout(disconnect_budget, disconnect_relays(&relay_client))
         .await
         .is_err()
     {
@@ -714,61 +733,139 @@ mod tests {
         }
     }
 
+    /// Forward one TCP connection to `relay_addr` and report whether the client
+    /// sent an RFC 6455 WebSocket Close frame (`opcode 0x8`) after the upgrade.
+    async fn proxy_observing_ws_close(
+        relay_addr: String,
+    ) -> (String, tokio::task::JoinHandle<bool>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("ws://{}", listener.local_addr().unwrap());
+
+        let observed_close = tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let relay = TcpStream::connect(relay_addr).await.unwrap();
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut relay_read, mut relay_write) = relay.into_split();
+            let back = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut relay_read, &mut client_write).await;
+            });
+
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 512];
+            while let Ok(n) = client_read.read(&mut chunk).await {
+                if n == 0 || relay_write.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            back.abort();
+
+            let header_end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let mut frames = &bytes[header_end..];
+            let mut saw_close = false;
+            while frames.len() >= 2 {
+                let opcode = frames[0] & 0x0f;
+                let masked = (frames[1] & 0x80) != 0;
+                let len = usize::from(frames[1] & 0x7f);
+                assert!(len < 126, "unexpected extended WebSocket frame in test");
+                let frame_len = 2 + usize::from(masked) * 4 + len;
+                if opcode == 0x8 && frames.len() >= frame_len {
+                    saw_close = true;
+                }
+                frames = frames.get(frame_len..).unwrap_or(&[]);
+            }
+            saw_close
+        });
+
+        (proxy_url, observed_close)
+    }
+
     #[tokio::test]
     async fn relays_still_disconnect_when_push_drain_times_out() {
         let relay = MockRelay::run().await.unwrap();
-        let config = test_relay_config(vec![relay.url().await.to_string()]);
-        let (relay_client, _events) = RelayClient::new(Keys::generate(), config, Metrics::new())
-            .await
-            .unwrap();
-        let relay_client = Arc::new(relay_client);
-        relay_client.connect().await.unwrap();
-        assert!(relay_client.is_connected());
-
-        let slow_provider = provider_server(Duration::from_secs(60)).await;
-        let push_dispatcher =
-            Arc::new(dispatcher_sending_to(&slow_provider, &slow_provider, Metrics::new()).await);
-        let token = TokenPayload {
-            platform: Platform::Apns,
-            device_token: vec![1].into(),
-        };
-        let push = push_dispatcher.prepare(&token).unwrap();
-        let late_push = push_dispatcher.prepare(&token).unwrap();
-        assert_eq!(push_dispatcher.dispatch(vec![push]).admitted, 1);
-
-        let mut tasks = JoinSet::new();
-        tasks.spawn(std::future::pending());
-        let event_tasks = TaskTracker::new();
-        let log = LogCapture::start(tracing::Level::WARN);
-
-        let started = Instant::now();
-        tear_down(
-            tasks,
-            event_tasks,
-            push_dispatcher.clone(),
-            relay_client.clone(),
-            Duration::from_millis(200),
-        )
-        .await;
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "shutdown must remain bounded when push draining stalls"
+        let relay_url = Url::from(relay.url().await);
+        let relay_addr = format!(
+            "{}:{}",
+            relay_url.host_str().unwrap(),
+            relay_url.port().unwrap()
         );
-        // Push draining started and closed the queues before timing out.
-        assert_eq!(push_dispatcher.dispatch(vec![late_push]).admitted, 0);
+        let (proxy_url, observed_close) = proxy_observing_ws_close(relay_addr).await;
+        let slow_provider = provider_server(Duration::from_secs(60)).await;
 
-        let disconnected = async {
-            while relay_client.is_connected() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        };
-        timeout(Duration::from_secs(2), disconnected)
+        // Run the client and tear_down on a dedicated runtime that shuts down
+        // immediately after tear_down returns, mirroring process exit in main().
+        tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let log = LogCapture::start(tracing::Level::WARN);
+            rt.block_on(async {
+                let config = test_relay_config(vec![proxy_url]);
+                let (relay_client, _events) =
+                    RelayClient::new(Keys::generate(), config, Metrics::new())
+                        .await
+                        .unwrap();
+                let relay_client = Arc::new(relay_client);
+                relay_client.connect().await.unwrap();
+                assert!(relay_client.is_connected());
+
+                let push_dispatcher = Arc::new(
+                    dispatcher_sending_to(&slow_provider, &slow_provider, Metrics::new()).await,
+                );
+                let token = TokenPayload {
+                    platform: Platform::Apns,
+                    device_token: vec![1].into(),
+                };
+                let push = push_dispatcher.prepare(&token).unwrap();
+                let late_push = push_dispatcher.prepare(&token).unwrap();
+                assert_eq!(push_dispatcher.dispatch(vec![push]).admitted, 1);
+
+                let mut tasks = JoinSet::new();
+                tasks.spawn(std::future::pending());
+                let event_tasks = TaskTracker::new();
+
+                let started = Instant::now();
+                tear_down(
+                    tasks,
+                    event_tasks,
+                    push_dispatcher.clone(),
+                    relay_client.clone(),
+                    Duration::from_millis(200),
+                )
+                .await;
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "shutdown must remain bounded when push draining stalls"
+                );
+                // Push draining started and closed the queues before timing out.
+                assert_eq!(push_dispatcher.dispatch(vec![late_push]).admitted, 0);
+                // Relay disconnect already completed before tear_down returned.
+                assert!(
+                    !relay_client.is_connected(),
+                    "relay_client must be disconnected before tear_down returns"
+                );
+            });
+            assert!(
+                log.text().contains("Graceful shutdown timed out"),
+                "{}",
+                log.text()
+            );
+            rt.shutdown_background();
+        })
+        .await
+        .unwrap();
+
+        let saw_close = timeout(Duration::from_secs(2), observed_close)
             .await
-            .expect("relay_client.disconnect() must run even when push draining times out");
+            .expect("proxy must finish once the client shuts down")
+            .unwrap();
         assert!(
-            log.text().contains("Graceful shutdown timed out"),
-            "{}",
-            log.text()
+            saw_close,
+            "relay must observe a WebSocket Close frame before tear_down returns"
         );
     }
 }
