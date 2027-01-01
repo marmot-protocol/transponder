@@ -36,4 +36,20 @@ async fn a_panic_in_a_task_is_reported_without_the_device_token() {
     let report = String::from_utf8_lossy(&reports[0].body);
     assert!(report.contains("error sending request"), "{report}");
     assert!(!report.contains(&device_token), "{report}");
+    // Parse the event JSON line from the Sentry envelope (header, item header, payload)
+    // to verify ContextIntegration's host-identifying fields do not leave the process.
+    let event_json: serde_json::Value = report
+        .lines()
+        .nth(2)
+        .and_then(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("expected event JSON on line 3 of envelope: {report}"));
+    assert!(event_json.get("server_name").is_none(), "{event_json}");
+    if let Some(contexts) = event_json.get("contexts").and_then(|c| c.as_object()) {
+        for forbidden in ["os", "device", "rust"] {
+            assert!(
+                !contexts.contains_key(forbidden),
+                "host context `{forbidden}` leaked in report: {event_json}"
+            );
+        }
+    }
 }
