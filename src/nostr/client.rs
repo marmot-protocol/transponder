@@ -188,6 +188,14 @@ impl RelayClient {
         }
     }
 
+    /// Send one client message to a single relay and return any error string.
+    async fn send_relay_msg(&self, relay_url: &RelayUrl, msg: ClientMessage<'_>) -> Option<String> {
+        match self.client.send_msg(msg).to([relay_url]).await {
+            Ok(mut output) => output.failed.remove(relay_url),
+            Err(error) => Some(error.to_string()),
+        }
+    }
+
     /// Subscribe to new gift wraps on each relay that connects, and again whenever
     /// a relay closes the subscription or times out before `EOSE`.
     pub async fn stay_subscribed(&self) -> ! {
@@ -196,27 +204,15 @@ impl RelayClient {
                 SubscriptionAction::Subscribe { relay_url, id } => {
                     let filter = new_gift_wraps(self.keys.public_key(), Timestamp::now().as_secs());
                     let request = ClientMessage::req(id.clone(), filter);
-                    let error = match self.client.send_msg(request).to([&relay_url]).await {
-                        Ok(mut output) => output.failed.remove(&relay_url),
-                        Err(error) => Some(error.to_string()),
-                    };
-                    if let Some(error) = error {
+                    if let Some(error) = self.send_relay_msg(&relay_url, request).await {
                         warn!(relay = %relay_url, error, "Failed to subscribe; trying again");
                         self.relays.request_failed(&relay_url, &id);
                     }
                 }
                 SubscriptionAction::Close { relay_url, id } => {
                     let close = ClientMessage::close(id);
-                    let error = match self.client.send_msg(close).to([&relay_url]).await {
-                        Ok(mut output) => output.failed.remove(&relay_url),
-                        Err(error) => Some(error.to_string()),
-                    };
-                    if let Some(error) = error {
-                        debug!(
-                            relay = %relay_url,
-                            error,
-                            "Failed to close timed-out gift-wrap subscription"
-                        );
+                    if let Some(error) = self.send_relay_msg(&relay_url, close).await {
+                        debug!(relay = %relay_url, error, "Failed to close timed-out subscription");
                     }
                 }
             }
@@ -305,17 +301,18 @@ impl RelayClient {
     }
 
     async fn try_publish_inbox_relays_to(&self, relay_url: &RelayUrl) -> Result<()> {
+        let not_connected =
+            || Error::Nostr("kind 10050 publish failed: relay not connected".into());
         if !self.relays.is_connected(relay_url) {
-            return Err(Error::Nostr(
-                "kind 10050 publish failed: relay not connected".into(),
-            ));
+            return Err(not_connected());
         }
 
         let relay = self
             .client
             .relay(relay_url)
             .await
-            .map_err(|error| format_inbox_relay_error("lookup", &error))?
+            .ok()
+            .flatten()
             .ok_or_else(|| {
                 Error::Nostr("kind 10050 publish failed: relay not configured".into())
             })?;
@@ -325,17 +322,12 @@ impl RelayClient {
             .await
             .map_err(|error| format_inbox_relay_error("fetch", &error))?;
         if existing == self.relay_urls {
-            info!(
-                relay = %relay_url,
-                "Skipping kind 10050 publish; inbox relay list unchanged"
-            );
+            info!(relay = %relay_url, "Skipping kind 10050 publish; inbox relay list unchanged");
             return Ok(());
         }
 
         if !self.relays.is_connected(relay_url) {
-            return Err(Error::Nostr(
-                "kind 10050 publish failed: relay not connected".into(),
-            ));
+            return Err(not_connected());
         }
 
         let list = InboxRelayList::new(self.relay_urls.iter().cloned());
@@ -1137,19 +1129,15 @@ mod tests {
             client.relay_urls
         );
 
-        // Per-relay rejection errors expose only the bounded NIP-01 prefix.
+        // Per-relay rejection errors expose only the exact bounded NIP-01 prefix.
         let per_relay_err = client
             .publish_inbox_relays_to(&refusing_url)
             .await
             .unwrap_err()
             .to_string();
-        assert!(
-            per_relay_err.contains("kind 10050 publish rejected by relay ("),
-            "{per_relay_err}"
-        );
-        assert!(
-            !per_relay_err.contains(&refusing_url.to_string()),
-            "error must not include relay URL: {per_relay_err}"
+        assert_eq!(
+            per_relay_err,
+            "Nostr error: kind 10050 publish rejected by relay (blocked)"
         );
 
         let hostile = nostr_sdk::error::Error::new(
@@ -1179,6 +1167,98 @@ mod tests {
             disconnected_err.contains("relay not connected"),
             "{disconnected_err}"
         );
+
+        // An unconfigured relay URL fails cleanly even if marked connected.
+        let unconfigured_url = RelayUrl::parse("wss://unconfigured.example.com").unwrap();
+        let _conn = disconnected_client
+            .relays
+            .connected(unconfigured_url.clone());
+        let unconfigured_err = disconnected_client
+            .publish_inbox_relays_to(&unconfigured_url)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unconfigured_err.contains("relay not configured"),
+            "{unconfigured_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_inbox_relays_to_handles_fetch_rejection_and_mid_fetch_disconnect() {
+        use futures::{SinkExt, StreamExt};
+
+        // Case 1: relay rejects the kind-10050 lookup REQ with CLOSED.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let (client, _events) = test_client(test_relay_config(vec![url.to_string()])).await;
+        let server = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.unwrap();
+            let mut socket = async_wsocket::native::accept_async(io).await.unwrap();
+            while let Some(Ok(msg)) = socket.next().await {
+                if let async_wsocket::native::Message::Text(text) = msg {
+                    let parsed: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+                    let sub_id = parsed[1].as_str().unwrap();
+                    let closed = format!(
+                        r#"["CLOSED","{sub_id}","restricted: secret wss://private.example.com"]"#
+                    );
+                    socket
+                        .send(async_wsocket::native::Message::Text(closed.into()))
+                        .await
+                        .unwrap();
+                    break;
+                }
+            }
+            let _ = timeout(Duration::from_secs(2), socket.next()).await;
+        });
+
+        client.connect().await.unwrap();
+        let err = client
+            .publish_inbox_relays_to(&url)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Nostr error: kind 10050 fetch rejected by relay (restricted)"
+        );
+        assert_eq!(
+            counter_value(
+                &client.metrics,
+                "transponder_inbox_relay_publish_failed_total",
+                &[]
+            ),
+            1.0
+        );
+        client.disconnect().await;
+        server.await.unwrap();
+
+        // Case 2: relay drops the connection mid-fetch before sending EOSE.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let mut config = test_relay_config(vec![url.to_string()]);
+        config.reconnect_interval_secs = 60;
+        let (client, _events) = test_client(config).await;
+        let server = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.unwrap();
+            let mut socket = async_wsocket::native::accept_async(io).await.unwrap();
+            while let Some(Ok(msg)) = socket.next().await {
+                if matches!(msg, async_wsocket::native::Message::Text(_)) {
+                    let _ = socket.close(None).await;
+                    break;
+                }
+            }
+        });
+
+        client.connect().await.unwrap();
+        let err = timeout(Duration::from_secs(5), client.publish_inbox_relays_to(&url))
+            .await
+            .expect("mid-fetch disconnect must fail fast without waiting for ok_timeout")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("relay not connected"), "{err}");
+        client.disconnect().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -1190,6 +1270,7 @@ mod tests {
         let mut config = test_relay_config(vec![url]);
         config.reconnect_interval_secs = 60;
         let (client, _events) = test_client(config).await;
+        let client = Arc::new(client);
 
         let req1_seen = Arc::new(tokio::sync::Notify::new());
         let req1_wait = req1_seen.clone();
@@ -1203,15 +1284,10 @@ mod tests {
             let next_text = async |socket: &mut async_wsocket::native::WebSocketStream<
                 tokio::net::TcpStream,
             >| loop {
-                match socket.next().await.unwrap().unwrap() {
-                    async_wsocket::native::Message::Text(text) => return text,
-                    async_wsocket::native::Message::Ping(payload) => {
-                        socket
-                            .send(async_wsocket::native::Message::Pong(payload))
-                            .await
-                            .unwrap();
-                    }
-                    other => panic!("unexpected frame: {other:?}"),
+                if let async_wsocket::native::Message::Text(text) =
+                    socket.next().await.unwrap().unwrap()
+                {
+                    return text;
                 }
             };
 
@@ -1247,40 +1323,36 @@ mod tests {
             let _ = timeout(Duration::from_secs(5), socket.next()).await;
         });
 
-        let subscribed = async {
-            client.connect().await.unwrap();
-            client.stay_subscribed().await
-        };
-        tokio::select! {
-            never = subscribed => match never {},
-            () = async {
-                timeout(Duration::from_secs(5), req1_wait.notified())
-                    .await
-                    .expect("client must send initial REQ");
-                assert!(!client.is_receiving());
+        client.connect().await.unwrap();
+        let sub_client = client.clone();
+        let sub_task = tokio::spawn(async move { sub_client.stay_subscribed().await });
 
-                // Advance past EOSE_TIMEOUT on a paused clock, then resume for TCP I/O.
-                tokio::time::pause();
-                tokio::time::advance(Duration::from_secs(30)).await;
-                tokio::time::resume();
-                timeout(Duration::from_secs(5), close1_wait.notified())
-                    .await
-                    .expect("client must close timed-out subscription");
+        timeout(Duration::from_secs(5), req1_wait.notified())
+            .await
+            .expect("client must send initial REQ");
+        assert!(!client.is_receiving());
 
-                // Advance past RESUBSCRIBE_DELAY so the replacement REQ is sent.
-                tokio::time::pause();
-                tokio::time::advance(Duration::from_secs(2)).await;
-                tokio::time::resume();
-                timeout(
-                    Duration::from_secs(5),
-                    client.relays.wait_for(|counts| counts.live == 1),
-                )
-                .await
-                .expect("replacement REQ must become live after EOSE");
-                assert!(client.is_receiving());
-            } => {}
-        }
+        // Advance past EOSE_TIMEOUT on a paused clock, then resume for TCP I/O.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        timeout(Duration::from_secs(5), close1_wait.notified())
+            .await
+            .expect("client must close timed-out subscription");
 
+        // Advance past RESUBSCRIBE_DELAY so the replacement REQ is sent.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        timeout(
+            Duration::from_secs(5),
+            client.relays.wait_for(|counts| counts.live == 1),
+        )
+        .await
+        .expect("replacement REQ must become live after EOSE");
+        assert!(client.is_receiving());
+
+        sub_task.abort();
         client.disconnect().await;
         server.await.unwrap();
     }

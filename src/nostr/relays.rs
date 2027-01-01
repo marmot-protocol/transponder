@@ -267,30 +267,26 @@ impl Relays {
             if let Some((at, relay_url, subscription, closes)) = next.min_by_key(|(at, ..)| *at) {
                 action = Err(Some(at));
                 if at <= now {
-                    match subscription {
-                        Subscription::Due(_) => {
-                            let id = SubscriptionId::generate();
-                            *subscription = Subscription::Requested {
-                                id: id.clone(),
-                                deadline: now + EOSE_TIMEOUT,
-                            };
-                            action = Ok(SubscriptionAction::Subscribe {
-                                relay_url: relay_url.clone(),
-                                id,
-                            });
-                        }
-                        Subscription::Requested { id, .. } => {
-                            let stale_id = id.clone();
-                            *closes = closes.saturating_add(1);
-                            let attempt = *closes;
-                            *subscription = Subscription::Due(now + resubscribe_delay(attempt));
-                            timed_out = Some((relay_url.clone(), attempt));
-                            action = Ok(SubscriptionAction::Close {
-                                relay_url: relay_url.clone(),
-                                id: stale_id,
-                            });
-                        }
-                        Subscription::Live { .. } => {}
+                    if let Subscription::Requested { id, .. } = subscription {
+                        let stale_id = id.clone();
+                        *closes = closes.saturating_add(1);
+                        let attempt = *closes;
+                        *subscription = Subscription::Due(now + resubscribe_delay(attempt));
+                        timed_out = Some((relay_url.clone(), attempt));
+                        action = Ok(SubscriptionAction::Close {
+                            relay_url: relay_url.clone(),
+                            id: stale_id,
+                        });
+                    } else {
+                        let id = SubscriptionId::generate();
+                        *subscription = Subscription::Requested {
+                            id: id.clone(),
+                            deadline: now + EOSE_TIMEOUT,
+                        };
+                        action = Ok(SubscriptionAction::Subscribe {
+                            relay_url: relay_url.clone(),
+                            id,
+                        });
                     }
                 }
             }
@@ -298,18 +294,14 @@ impl Relays {
             false
         });
         if let Some((relay, attempt)) = timed_out {
+            let timeout_secs = EOSE_TIMEOUT.as_secs();
             match attempt {
-                1 => warn!(
-                    %relay,
-                    timeout_secs = EOSE_TIMEOUT.as_secs(),
-                    "Timed out waiting for EOSE on gift-wrap subscription; re-subscribing"
-                ),
-                _ => debug!(
-                    %relay,
-                    attempt,
-                    timeout_secs = EOSE_TIMEOUT.as_secs(),
-                    "Timed out waiting for EOSE on gift-wrap subscription again; retrying"
-                ),
+                1 => {
+                    warn!(%relay, timeout_secs, "Timed out waiting for EOSE; re-subscribing")
+                }
+                _ => {
+                    debug!(%relay, attempt, timeout_secs, "Timed out waiting for EOSE again; retrying")
+                }
             }
         }
         action
@@ -639,9 +631,7 @@ mod tests {
     async fn a_relay_that_never_sends_eose_times_out_and_retries_with_backoff() {
         let relays = Relays::new([url("relay")], 0);
         let connection = relays.connected(url("relay"));
-        let SubscriptionAction::Subscribe { relay_url, mut id } = relays.next_action().await else {
-            panic!("first action on a new connection must be Subscribe");
-        };
+        let (_, relay_url, mut id) = next_request(&relays).await;
         assert_eq!(relay_url, url("relay"));
 
         let warn_log = LogCapture::start(tracing::Level::WARN);
@@ -664,19 +654,18 @@ mod tests {
             assert!(!connection.is_live(&id));
             connection.closed(&id, "error: late");
 
-            let retry_begin = Instant::now();
-            let SubscriptionAction::Subscribe {
-                relay_url,
-                id: next,
-            } = relays.next_action().await
-            else {
-                panic!("after EOSE timeout and backoff, next action must be Subscribe");
-            };
+            let (retry_delay, relay_url, next) = next_request(&relays).await;
             assert_eq!(relay_url, url("relay"));
             assert_ne!(next, id);
-            retry_delays.push(retry_begin.elapsed().as_secs());
+            retry_delays.push(retry_delay.as_secs());
             id = next;
         }
+
+        // `next_request` skips intermediate `Close` actions when awaiting the next `REQ`.
+        let (combined_delay, relay_url, after_skip) = next_request(&relays).await;
+        assert_eq!(relay_url, url("relay"));
+        assert_ne!(after_skip, id);
+        assert_eq!(combined_delay, EOSE_TIMEOUT + MAX_RESUBSCRIBE_DELAY);
 
         assert_eq!(retry_delays, [2, 4, 8, 16, 32, 60, 60]);
         let warnings = warn_log.text();

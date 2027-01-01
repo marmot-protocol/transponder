@@ -160,12 +160,8 @@ async fn publish_inbox_relays_to_relay(
                     // Omit the relay URL from ERROR logs (forwarded to GlitchTip).
                     error!(error = %error, "Failed to publish inbox relay list; retrying");
                 } else {
-                    warn!(
-                        relay = %relay_url,
-                        error = %error,
-                        attempt = attempts,
-                        "Failed to publish inbox relay list; retrying"
-                    );
+                    let (relay, attempt) = (&relay_url, attempts);
+                    warn!(%relay, %error, attempt, "Failed to publish inbox relay list; retrying");
                 }
             }
         }
