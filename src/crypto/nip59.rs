@@ -177,15 +177,18 @@ impl Nip59Handler {
     /// Unwrap a gift-wrapped event and extract the notification request rumor.
     ///
     /// The unwrap is performed manually with nostr-sdk primitives instead of
-    /// delegating to `UnwrappedGift::from_gift_wrap`, because the latter never
-    /// exposes (or validates) the seal kind. Every step below is enforced in
-    /// this function.
+    /// delegating to `UnwrappedGift::from_gift_wrap` so this function can
+    /// enforce pre-decrypt payload ceilings on both layers, hold decrypted
+    /// `seal_json` and `rumor_json` in [`Zeroizing`] buffers, and keep error
+    /// messages free of sender-supplied text. Every NIP-59 check below is
+    /// enforced in this function.
     ///
     /// Process:
     /// 1. Verify the event is kind 1059 (gift wrap)
     /// 2. Decrypt the gift wrap content (NIP-44) to get the seal event
-    /// 3. Verify the seal signature and that the seal is kind 13
-    /// 4. Decrypt the seal content (NIP-44) to get the rumor
+    /// 3. Verify the seal is kind 13 with empty tags and a valid signature
+    /// 4. Decrypt the seal content (NIP-44) to get the rumor and verify its
+    ///    optional `id` when present
     /// 5. Verify the rumor author matches the seal signer (the rumor is
     ///    unsigned, so its `pubkey` field is otherwise attacker-chosen)
     /// 6. Verify the rumor is kind 446 and return its metadata and content
@@ -210,21 +213,25 @@ impl Nip59Handler {
         let seal_json = self
             .keys
             .nip44_decrypt(&event.pubkey, &event.content)
+            .map(Zeroizing::new)
             .map_err(|_| Error::Crypto("Failed to decrypt gift wrap".to_string()))?;
         let seal = Event::from_json(&seal_json)
             .map_err(|_| Error::Crypto("Failed to parse seal event".to_string()))?;
 
-        // Step 3: verify the seal signature, then the seal kind. nostr-sdk's
-        // `UnwrappedGift::from_gift_wrap` verifies the signature but not the
-        // kind; both are enforced here.
-        seal.verify()
-            .map_err(|_| Error::Crypto("Invalid seal ID or signature".to_string()))?;
+        // Step 3: verify the seal kind, empty tags (NIP-59), and signature.
         if seal.kind != Kind::Seal {
             return Err(Error::Crypto(format!(
                 "Expected seal (kind 13), got kind {}",
                 seal.kind.as_u16()
             )));
         }
+        if !seal.tags.is_empty() {
+            return Err(Error::Crypto(
+                "Seal event must not contain tags".to_string(),
+            ));
+        }
+        seal.verify()
+            .map_err(|_| Error::Crypto("Invalid seal ID or signature".to_string()))?;
 
         if seal.content.len() > MAX_SEAL_CONTENT_LEN {
             return Err(Error::Crypto(format!(
@@ -240,7 +247,14 @@ impl Nip59Handler {
             .map_err(|_| Error::Crypto("Failed to decrypt seal".to_string()))?;
         let rumor = UnsignedEvent::from_json(&rumor_json)
             .map_err(|_| Error::Crypto("Failed to parse rumor".to_string()))?;
+        // Verify `rumor.id` when present (NIP-59 rumors may omit `id`, in
+        // which case `verify_id` succeeds). Move `rumor.content` into
+        // `Zeroizing` before returning on mismatch so it is still wiped.
+        let rumor_id_valid = rumor.verify_id().is_ok();
         let content = Zeroizing::new(rumor.content);
+        if !rumor_id_valid {
+            return Err(Error::Crypto("Invalid rumor ID".to_string()));
+        }
 
         // Step 5: bind the rumor author to the seal signer. The rumor is
         // unsigned, so its `pubkey` is attacker-chosen; the seal signer is the
@@ -687,6 +701,71 @@ mod tests {
 
         let error = handler.unwrap(&gift_wrap).await.unwrap_err().to_string();
         assert!(error.contains("Expected seal (kind 13), got kind 1"));
+    }
+
+    #[tokio::test]
+    async fn test_unwrap_rejects_seal_with_tags() {
+        let server_keys = Keys::generate();
+        let sender_keys = Keys::generate();
+        let handler = Nip59Handler::new(server_keys.clone());
+
+        let mut rumor = notification_rumor(sender_keys.public_key());
+        rumor.ensure_id();
+        let seal_content = sender_keys
+            .nip44_encrypt(&server_keys.public_key(), &rumor.as_json())
+            .unwrap();
+        let seal = EventBuilder::new(Kind::Seal, seal_content)
+            .tag(Tag::public_key(server_keys.public_key()))
+            .finalize(&sender_keys)
+            .unwrap();
+        let gift_wrap = wrap_seal_json(&server_keys, &seal.as_json()).await;
+
+        let error = handler.unwrap(&gift_wrap).await.unwrap_err().to_string();
+        assert!(
+            error.contains("Seal event must not contain tags"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unwrap_accepts_rumor_without_id() {
+        let server_keys = Keys::generate();
+        let sender_keys = Keys::generate();
+        let handler = Nip59Handler::new(server_keys.clone());
+
+        let rumor = notification_rumor(sender_keys.public_key());
+        assert!(rumor.id.is_none());
+        let seal_content = sender_keys
+            .nip44_encrypt(&server_keys.public_key(), &rumor.as_json())
+            .unwrap();
+        let seal = EventBuilder::new(Kind::Seal, seal_content)
+            .finalize(&sender_keys)
+            .unwrap();
+        let gift_wrap = wrap_seal_json(&server_keys, &seal.as_json()).await;
+
+        let unwrapped = handler.unwrap(&gift_wrap).await.unwrap();
+        assert_eq!(*unwrapped.content, "token-blob");
+    }
+
+    #[tokio::test]
+    async fn test_unwrap_rejects_rumor_with_mismatched_id() {
+        let server_keys = Keys::generate();
+        let sender_keys = Keys::generate();
+        let handler = Nip59Handler::new(server_keys.clone());
+
+        let mut rumor = notification_rumor(sender_keys.public_key());
+        rumor.ensure_id();
+        rumor.content = "tampered-blob".to_string();
+        let seal_content = sender_keys
+            .nip44_encrypt(&server_keys.public_key(), &rumor.as_json())
+            .unwrap();
+        let seal = EventBuilder::new(Kind::Seal, seal_content)
+            .finalize(&sender_keys)
+            .unwrap();
+        let gift_wrap = wrap_seal_json(&server_keys, &seal.as_json()).await;
+
+        let error = handler.unwrap(&gift_wrap).await.unwrap_err().to_string();
+        assert!(error.contains("Invalid rumor ID"), "{error}");
     }
 
     #[tokio::test]

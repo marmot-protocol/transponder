@@ -15,9 +15,7 @@ use tracing::{debug, trace, warn};
 use super::dedup::{Reservation, SeenEventStore, TriggerKey};
 use crate::config::ServerConfig;
 use crate::crypto::nip59::ParsedTrigger;
-use crate::crypto::{
-    Nip59Handler, Platform, PushV2Keyring, PushVersion, TokenDecryptor, TokenPayload,
-};
+use crate::crypto::{Nip59Handler, Platform, PushV2Keyring, PushVersion, TokenDecryptor};
 use crate::error::Result;
 use crate::metrics::{EventOutcome, Metrics, OperationOutcome};
 use crate::push::PushDispatcher;
@@ -239,24 +237,21 @@ impl EventProcessor {
         Ok((content_hash, trigger))
     }
 
-    /// Decrypt one chunk under the trigger's version.
-    fn decrypt_chunk(&self, version: PushVersion, bytes: &[u8]) -> Result<TokenPayload> {
-        match version {
-            PushVersion::V1 => self.token_decryptor.decrypt_bytes(bytes),
-            PushVersion::V2 => {
-                let keyring = self.push_v2_keyring.as_ref();
-                let keyring = keyring.expect("without a keyring, no v2 trigger is parsed");
-                keyring.decrypt_bytes(bytes)
-            }
-        }
-    }
-
     /// Decrypt the tokens of a trigger, and queue a push for each that can be
     /// sent and is within the rate limits.
     fn queue_pushes(&self, trigger: ParsedTrigger) -> EventOutcome {
         let version = trigger.version;
         let chunks = trigger.chunks();
         debug!(token_count = chunks.len(), "Decrypting tokens");
+
+        let keyring = match version {
+            PushVersion::V1 => None,
+            PushVersion::V2 => Some(
+                self.push_v2_keyring
+                    .as_ref()
+                    .expect("without a keyring, no v2 trigger is parsed"),
+            ),
+        };
 
         // Rate limiting happens BEFORE decryption intentionally:
         // Prevents wasting CPU on tokens we'll immediately rate-limit anyway.
@@ -270,6 +265,28 @@ impl EventProcessor {
                 continue;
             }
 
+            // For v2, validate the cheap `kem_id || server_key_id` header
+            // before touching the encrypted-token rate limiter so random
+            // padding chunks and foreign keys never hash 2,170 bytes or take
+            // the limiter lock.
+            let selected_v2 = match keyring {
+                Some(keyring) => {
+                    let started_at = Instant::now();
+                    match keyring.select_chunk(bytes) {
+                        Ok(selected) => Some(selected),
+                        Err(error) => {
+                            self.metrics.record_token_decryption(
+                                OperationOutcome::Failed,
+                                started_at.elapsed().as_secs_f64(),
+                            );
+                            trace!(%error, "Failed to decrypt token (ignoring)");
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+
             // Rate limit check 1: encrypted token (replay protection). Every
             // early exit below refunds the charge by dropping it.
             let Some(encrypted_charge) =
@@ -281,7 +298,10 @@ impl EventProcessor {
 
             // Decrypt the token
             let started_at = Instant::now();
-            let payload = self.decrypt_chunk(version, bytes);
+            let payload = match selected_v2 {
+                Some(selected) => selected.decrypt(),
+                None => self.token_decryptor.decrypt_bytes(bytes),
+            };
             self.metrics.record_token_decryption(
                 OperationOutcome::of(&payload),
                 started_at.elapsed().as_secs_f64(),
@@ -1494,6 +1514,75 @@ mod tests {
             assert_eq!(
                 counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
                 1.0
+            );
+        }
+
+        #[tokio::test]
+        async fn v2_header_rejections_bypass_encrypted_token_rate_limiter() {
+            let server_keys = Keys::generate();
+            let active = ServerKemKeypair::generate();
+            let stranger = ServerKemKeypair::generate();
+            let encryptor = TokenEncryptorV2::new(&server_keys, &active);
+
+            let padding = random_v2_padding_chunk();
+            let mut wrong_kem = encryptor.encrypt(&TestToken::apns_random());
+            wrong_kem[1] ^= 0x01;
+            let unknown_key_id =
+                TokenEncryptorV2::new(&server_keys, &stranger).encrypt(&TestToken::apns_random());
+            let valid = encryptor.encrypt(&TestToken::apns(APNS_A));
+
+            let (mut processor, metrics) = processor_with(&server_keys, |server| {
+                server.encrypted_token_rate_limit_per_minute = 1;
+            });
+            processor.push_v2_keyring = Some(
+                PushV2Keyring::new(server_keys.public_key().to_bytes(), vec![active]).unwrap(),
+            );
+
+            // Exhaust the encrypted-token limit for every rejected chunk and
+            // for the valid chunk. Rejected v2 headers must never consult the
+            // limiter, while a matching header must still be rate-limited
+            // before HPKE decryption runs.
+            for chunk in [&padding, &wrong_kem, &unknown_key_id, &valid] {
+                processor
+                    .encrypted_token_limiter
+                    .charge(chunk.as_slice())
+                    .unwrap()
+                    .keep();
+            }
+
+            let rejected_event = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
+                .build_v2(&trigger_content(&[padding, wrong_kem, unknown_key_id]))
+                .await;
+            assert_eq!(processor.process(&rejected_event).await, Processed);
+            assert_eq!(
+                counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
+                3.0
+            );
+            assert_eq!(timed(&metrics, "token_decrypt", "failed"), 3);
+            assert!(!has_family(
+                &metrics,
+                "transponder_tokens_rate_limited_total"
+            ));
+
+            let limited_valid_event = GiftWrapBuilder::new(server_keys.clone(), Keys::generate())
+                .build_v2(&trigger_content(&[valid]))
+                .await;
+            assert_eq!(processor.process(&limited_valid_event).await, RateLimited);
+            assert_eq!(
+                counter_value(
+                    &metrics,
+                    "transponder_tokens_rate_limited_total",
+                    &[("type", "encrypted_token"), ("reason", "minute")]
+                ),
+                1.0
+            );
+            assert_eq!(
+                counter_value(&metrics, "transponder_tokens_decrypted_total", &[]),
+                0.0
+            );
+            assert_eq!(
+                counter_value(&metrics, "transponder_tokens_decryption_failed_total", &[]),
+                3.0
             );
         }
     }

@@ -30,11 +30,12 @@ Zeroization ensures sensitive data is overwritten with zeros when no longer need
 | Derived encryption key | `crypto/token.rs` | Local variable |
 | Decrypted plaintext | `crypto/token.rs` | Local variable |
 
-### Priority 2: Device Tokens (HIGH)
+### Priority 2: Device Tokens and NIP-59 Decrypted Payloads (HIGH)
 
 | Item | Location | Type |
 |------|----------|------|
 | `TokenPayload::device_token` | `crypto/token.rs` | Struct field |
+| `seal_json`, `rumor_json` | `crypto/nip59.rs` | Local variable |
 | `UnwrappedNotification::content`, `ParsedTrigger::content` | `crypto/nip59.rs` | Struct field |
 | Token strings in dispatcher | `push/dispatcher/` | Local/message |
 
@@ -73,10 +74,20 @@ Ensure existing tests pass with zeroization enabled.
 
 ## Coverage and residual gaps
 
-### Server key
+### Server keys and secret files
 
 Everything that needs the server's Nostr key holds it as nostr's `Keys` or
 `SecretKey`. Both erase it on drop.
+
+Secret files (`server.private_key_file` and `server.push_v2_kem_keys_file`)
+are read in `src/keys.rs` into a single preallocated `Zeroizing<Vec<u8>>`
+(capped at 64 KiB) and converted in place into `Zeroizing<String>` (zeroizing
+the buffer on UTF-8 failure too), avoiding growing `String` reallocations that
+would leave earlier secret copies unzeroized in freed heap memory.
+
+In `src/crypto/nip59.rs`, `Nip59Handler::unwrap` holds both decrypted NIP-44
+JSON payloads (`seal_json` and `rumor_json`) and the extracted rumor `content`
+in `Zeroizing<String>` buffers.
 
 ### HKDF PRK (Priority 1)
 
@@ -109,6 +120,12 @@ no zeroize integration:
   enables `x-wing`'s `zeroize` feature so the expanded decapsulation key is
   wiped too. Provider-internal intermediates, such as HKDF-SHA384 hash state
   inside hpke-rs, are not guaranteed to be erased.
+- `nostr`'s NIP-44 decryption internals, `serde_json` parse intermediates, and
+  parsed `Event`/`UnsignedEvent` fields outside `rumor.content` (such as
+  `seal.content`) are not guaranteed to be zeroized by those crates. Likewise,
+  inline secrets loaded through `config`/TOML/environment parsing pass through
+  plain strings before `Zeroizing` deserialization wraps them; prefer key files
+  in production.
 
 These temporaries are scoped to a single `decrypt` call, but their remnants
 after drop are not zeroed — the memory-dump/swap/core-dump protection this
@@ -130,6 +147,9 @@ All verification steps completed successfully:
   extract/expand) and demoted `hkdf` to a dev-dependency
 - `src/crypto/token.rs` - Wrapped the device token and local variables, derived
   the encryption key via manual HKDF so the PRK is a `Zeroizing` buffer
+- `src/crypto/nip59.rs` - Wrapped `seal_json`, `rumor_json`, and extracted
+  notification content in `Zeroizing` buffers
+- `src/keys.rs` - Bounded preallocated `Zeroizing` buffer for secret-file reads
 - `src/push/dispatcher/` - Wrapped token strings in `Zeroizing<String>`
 
 ## Security Notes
