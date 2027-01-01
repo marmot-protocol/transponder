@@ -309,7 +309,7 @@ impl LaneState {
             }
             tokio::select! {
                 biased;
-                () = shutdown.cancelled() => return Err(reason),
+                () = shutdown.cancelled() => return Err("shutdown"),
                 () = sleep(wait) => {}
             }
             failed_by = Some(failure.status.map_or("transport", |_| "provider"));
@@ -418,8 +418,17 @@ mod tests {
         SendAttemptResult::Retriable(TemporaryFailure {
             status: Some(status),
             retry_after: retry_after.map(Duration::from_secs),
+            throttled: status == StatusCode::TOO_MANY_REQUESTS,
             error: status.to_string(),
         })
+    }
+
+    fn throttled_403_for_an_hour() -> SendAttemptResult {
+        SendAttemptResult::Retriable(TemporaryFailure::throttled(
+            StatusCode::FORBIDDEN,
+            Some(Duration::from_secs(3600)),
+            "403 Forbidden: TooManyProviderTokenUpdates".to_string(),
+        ))
     }
 
     fn try_again_in_a_minute() -> SendAttemptResult {
@@ -443,6 +452,7 @@ mod tests {
         SendAttemptResult::Retriable(TemporaryFailure {
             status: None,
             retry_after: None,
+            throttled: false,
             error: "no connection".to_string(),
         })
     }
@@ -766,7 +776,7 @@ mod tests {
         let mut lane = TestLane::open();
         assert!(lane.lane.is_delivering());
 
-        let outcomes: [(fn() -> SendAttemptResult, bool); 8] = [
+        let outcomes: [(fn() -> SendAttemptResult, bool); 9] = [
             // It counts at once, although these pushes get another try.
             (try_again_in_a_minute, false),
             (sent, true),
@@ -774,6 +784,7 @@ mod tests {
             (sent, true),
             // A provider that asks to wait may or may not deliver.
             (throttled_for_an_hour, true),
+            (throttled_403_for_an_hour, true),
             (wrong_credentials, false),
             (throttled_for_an_hour, false),
             // It processed the request, or it would not know that.
@@ -785,6 +796,10 @@ mod tests {
             assert_eq!(lane.answer(answer).await, pushes);
             assert_eq!(lane.lane.is_delivering(), is_delivering, "step {step}");
         }
+        assert_eq!(
+            lane.failed("throttled"),
+            (3 * (DELIVERY_FAILURE_STREAK_THRESHOLD as usize + 1)) as f64
+        );
     }
 
     /// Anyone can cause pushes, and would decide how much is logged.
@@ -891,10 +906,27 @@ mod tests {
         assert_eq!(first_tries, MAX_CONCURRENT_PUSHES);
         assert_eq!(lane.answer(sent).await, 3);
         assert!(lane.tasks.is_empty(), "every push should have ended");
-        let given_up = lane.failed("retries_exhausted");
+        let given_up = lane.failed("shutdown");
         assert_eq!(given_up, (2 * MAX_CONCURRENT_PUSHES) as f64);
+        assert_eq!(lane.failed("retries_exhausted"), 0.0);
         assert!(!lane.try_queue(1), "the queue should be closed");
         assert_eq!(lane.rejected(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_throttled_backoff_records_shutdown_reason() {
+        let mut lane = TestLane::open();
+        lane.queue(1);
+        lane.answer(|| try_again(StatusCode::TOO_MANY_REQUESTS, None))
+            .await;
+
+        lane.shut_down();
+
+        assert!(lane.requests().await.is_empty());
+        assert!(lane.tasks.is_empty(), "the push should have ended");
+        assert_eq!(lane.failed("shutdown"), 1.0);
+        assert_eq!(lane.failed("throttled"), 0.0);
+        assert_eq!(lane.failed("retries_exhausted"), 0.0);
     }
 
     /// A request takes up time that the server may not have when it stops.
@@ -910,6 +942,8 @@ mod tests {
 
         assert!(lane.requests().await.is_empty(), "it should not be sent");
         assert!(lane.tasks.is_empty(), "the push should have ended");
+        assert_eq!(lane.failed("shutdown"), 1.0);
+        assert_eq!(lane.failed("retries_exhausted"), 0.0);
     }
 
     /// It waits only for its turn, like a push that was not sent yet.

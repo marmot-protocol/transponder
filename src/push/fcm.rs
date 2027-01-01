@@ -6,6 +6,7 @@ use std::sync::Once;
 use std::time::{Duration, SystemTime};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use reqwest::header::AUTHORIZATION;
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -351,11 +352,17 @@ impl AuthTokenGenerator for FcmTokenGenerator {
             )));
         };
 
+        // Pre-format the Authorization header value once at mint time so the
+        // per-push hot path never allocates a bearer string.
+        // `token_response.access_token` is wiped on drop when this function
+        // returns.
+        let token = Zeroizing::new(format!("Bearer {}", token_response.access_token.as_str()));
+
         self.metrics.record_auth_token_refresh("fcm_oauth");
 
         trace!("Refreshed FCM access token");
         Ok(MintedToken {
-            token: token_response.access_token,
+            token,
             expires_at: SystemTime::now() + ttl,
         })
     }
@@ -458,86 +465,89 @@ impl FcmClient {
         }
     }
 
-    /// Parse an FCM error response, falling back to a status-derived error when
-    /// the provider body is empty, non-JSON, or exceeds the bounded read limit.
-    async fn parse_error_response(
-        response: reqwest::Response,
-        default_status: &str,
-    ) -> FcmErrorResponse {
-        crate::push::parse_bounded_error_body::<FcmErrorResponse>(response)
-            .await
-            .unwrap_or(FcmErrorResponse {
-                error: FcmError {
-                    status: default_status.to_string(),
-                    details: Vec::new(),
-                },
-            })
-    }
-
     /// Handle a rejected request.
     ///
     /// A sender picks the device token, so an error about the token says nothing
     /// about this server and must not count against readiness. Only FCM's own
-    /// error code tells the two apart: a token of another Firebase project gets
-    /// the same `403` as a service account without permission.
+    /// error code (or a parsed `400 INVALID_ARGUMENT` JSON error body) tells the
+    /// two apart: a token of another Firebase project gets the same `403` as a
+    /// service account without permission, and an unparseable/empty/oversized
+    /// `400` indicates a proxy or payload fault rather than a dead token.
     async fn handle_rejection(
         &self,
         response: reqwest::Response,
-        access_token: &str,
+        authorization: &str,
     ) -> SendAttemptResult {
-        let http_status = response.status().as_u16();
-        let default_status = match http_status {
-            400 => "INVALID_ARGUMENT",
-            401 => "UNAUTHENTICATED",
-            403 => "PERMISSION_DENIED",
-            _ => "NOT_FOUND",
-        };
-        let error = Self::parse_error_response(response, default_status).await;
-        let error = &error.error;
+        let status = response.status();
+        let http_status = status.as_u16();
+        let parsed = crate::push::parse_bounded_error_body::<FcmErrorResponse>(response)
+            .await
+            .map(|body| body.error);
 
-        match (fcm_provider_error_code(error), http_status) {
-            (Some("UNREGISTERED"), _) => {
-                debug!("FCM token unregistered");
-                SendAttemptResult::InvalidToken
+        if let Some(error) = parsed.as_ref() {
+            match fcm_provider_error_code(error) {
+                Some("UNREGISTERED") => {
+                    debug!("FCM token unregistered");
+                    return SendAttemptResult::InvalidToken;
+                }
+                Some("SENDER_ID_MISMATCH") => {
+                    self.other_project_warning.call_once(|| {
+                        warn!(
+                            "FCM rejected a device token of another Firebase project (logged once). If most pushes fail with invalid_token, check the service account and fcm.project_id"
+                        );
+                    });
+                    return SendAttemptResult::InvalidToken;
+                }
+                Some("THIRD_PARTY_AUTH_ERROR") => {
+                    self.other_platform_warning.call_once(|| {
+                        warn!(
+                            "FCM rejected an iOS or web device token (logged once). To push to those through FCM, add APNs or web push credentials to the Firebase project"
+                        );
+                    });
+                    return SendAttemptResult::InvalidToken;
+                }
+                _ if http_status == 400 && error.status == "INVALID_ARGUMENT" => {
+                    debug!("FCM rejected invalid token/request");
+                    return SendAttemptResult::InvalidToken;
+                }
+                _ => {}
             }
-            (Some("SENDER_ID_MISMATCH"), _) => {
-                self.other_project_warning.call_once(|| {
-                    warn!(
-                        "FCM rejected a device token of another Firebase project (logged once). If most pushes fail with invalid_token, check the service account and fcm.project_id"
-                    );
-                });
-                SendAttemptResult::InvalidToken
-            }
-            (Some("THIRD_PARTY_AUTH_ERROR"), _) => {
-                self.other_platform_warning.call_once(|| {
-                    warn!(
-                        "FCM rejected an iOS or web device token (logged once). To push to those through FCM, add APNs or web push credentials to the Firebase project"
-                    );
-                });
-                SendAttemptResult::InvalidToken
-            }
-            _ if error.status == "INVALID_ARGUMENT" => {
-                debug!("FCM rejected invalid token/request");
-                SendAttemptResult::InvalidToken
-            }
-            (_, 401) => {
+        }
+
+        match http_status {
+            401 => {
                 // Evict the rejected credential and ask for one more try with a
                 // freshly minted one (issue #85).
                 self.token_cache
-                    .invalidate_if_matches(access_token, Duration::ZERO)
+                    .invalidate_if_matches(authorization, Duration::ZERO)
                     .await;
                 SendAttemptResult::AuthRejected(Error::Fcm("Authentication error".to_string()))
             }
-            (_, 403) => {
+            403 => {
                 // Project or service-account authorization failure: a
                 // provider-wide configuration outage.
-                let codes = fcm_error_codes(error);
+                let codes = parsed
+                    .as_ref()
+                    .map(fcm_error_codes)
+                    .unwrap_or_else(|| "PERMISSION_DENIED".to_string());
                 SendAttemptResult::Permanent(Error::Fcm(format!(
                     "FCM permission denied: {codes} (check Cloud Messaging API enablement / service-account IAM)"
                 )))
             }
+            400 => {
+                let codes = parsed.as_ref().map(fcm_error_codes).unwrap_or_default();
+                let detail = if codes.is_empty() {
+                    status.to_string()
+                } else {
+                    codes
+                };
+                SendAttemptResult::Permanent(Error::Fcm(format!("Bad request: {detail}")))
+            }
             _ => {
-                let codes = fcm_error_codes(error);
+                let codes = parsed
+                    .as_ref()
+                    .map(fcm_error_codes)
+                    .unwrap_or_else(|| "NOT_FOUND".to_string());
                 SendAttemptResult::Permanent(Error::Fcm(format!("Bad request: {codes}")))
             }
         }
@@ -546,7 +556,7 @@ impl FcmClient {
     async fn handle_response(
         &self,
         response: reqwest::Response,
-        access_token: &str,
+        authorization: &str,
     ) -> SendAttemptResult {
         let status = response.status();
 
@@ -561,7 +571,7 @@ impl FcmClient {
                 debug!(status = status.as_u16(), "FCM notification accepted");
                 SendAttemptResult::Sent
             }
-            400 | 401 | 403 | 404 => self.handle_rejection(response, access_token).await,
+            400 | 401 | 403 | 404 => self.handle_rejection(response, authorization).await,
             _ => {
                 // Unknown statuses are provider/protocol errors, not evidence
                 // that the device token is dead. Keep them out of the
@@ -585,22 +595,21 @@ impl Provider for FcmClient {
 
     /// Send a silent push notification.
     async fn send(&self, device_token: &str, expires_at: Instant) -> SendAttemptResult {
-        let access_token = match self.token_cache.get().await {
+        let authorization = match self.token_cache.get().await {
             Ok(token) => token,
             Err(error) => return error.into_send_attempt(),
         };
         let time_to_live = expires_at.saturating_duration_since(Instant::now());
-        let authorization = Zeroizing::new(format!("Bearer {}", access_token.as_str()));
         // reqwest serializes the device token into a buffer that is not wiped.
         // That is accepted: it cannot be avoided without another HTTP client
         // (issue #126).
         let request = self
             .http_client
             .post(&self.send_url)
-            .header("authorization", authorization.as_str())
+            .header(AUTHORIZATION, authorization.as_str())
             .json(&Self::build_message(device_token, time_to_live));
         match request.send().await {
-            Ok(response) => self.handle_response(response, &access_token).await,
+            Ok(response) => self.handle_response(response, authorization.as_str()).await,
             Err(error) => SendAttemptResult::without_answer(error),
         }
     }
@@ -707,7 +716,7 @@ iwIDAQAB
 
     #[tokio::test]
     async fn the_server_signs_in_as_the_service_account() {
-        let (google, client) = google(access_token(3600)).await;
+        let (google, mut client) = google(access_token(3600)).await;
 
         for _ in 0..2 {
             let result = client.send("device-token", Instant::now()).await;
@@ -717,6 +726,10 @@ iwIDAQAB
         let name = "transponder_auth_token_refreshes_total";
         let signed_in = counter_value(&client.metrics, name, &[("service", "fcm_oauth")]);
         assert_eq!(signed_in, 1.0);
+        assert_eq!(
+            client.token_cache.cached_token_value().await.as_deref(),
+            Some("Bearer access-token")
+        );
         let requests = google.received_requests().await.unwrap();
         let [sign_in, first, second] = &requests[..] else {
             panic!("{requests:?}");
@@ -749,6 +762,24 @@ iwIDAQAB
         );
         let age = crate::push::unix_seconds(SystemTime::now()) - iat;
         assert!((30..90).contains(&age), "{age}");
+
+        // A 401 on a real send matches the pre-formatted cached Authorization
+        // header and evicts it so the next send re-mints.
+        Mock::given(method("POST"))
+            .and(path("/reject"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({ "error": { "status": "UNAUTHENTICATED" } })),
+            )
+            .mount(&google)
+            .await;
+        client.send_url = format!("{}/reject", google.uri());
+        let result = client.send("device-token", Instant::now()).await;
+        assert!(
+            matches!(result, SendAttemptResult::AuthRejected(_)),
+            "{result:?}"
+        );
+        assert_eq!(client.token_cache.cached_token_value().await, None);
     }
 
     #[test]
@@ -867,6 +898,7 @@ iwIDAQAB
         let expected = TemporaryFailure {
             status: Some(StatusCode::SERVICE_UNAVAILABLE),
             retry_after: Some(Duration::from_secs(30)),
+            throttled: false,
             error: "OAuth token request failed: 503 Service Unavailable".to_string(),
         };
         assert!(
@@ -963,7 +995,7 @@ iwIDAQAB
         let errors = [
             // Senders choose nothing else in the request.
             (400, json!({ "status": "INVALID_ARGUMENT" })),
-            (400, json!({})),
+            (400, with_code("UNREGISTERED")),
             (404, with_code("UNREGISTERED")),
             (403, with_code("SENDER_ID_MISMATCH")),
             (401, with_code("THIRD_PARTY_AUTH_ERROR")),
@@ -1014,12 +1046,27 @@ iwIDAQAB
                 with_detail("", FCM_ERROR, "errorCode", "NEW_ERROR"),
                 "FCM permission denied: NEW_ERROR (check",
             ),
+            (
+                403,
+                too_long.clone(),
+                "FCM permission denied: PERMISSION_DENIED (check",
+            ),
+            (
+                403,
+                json!({ "status": "INVALID_ARGUMENT" }),
+                "FCM permission denied: INVALID_ARGUMENT (check",
+            ),
             // Such as a wrong project ID. Only FCM's own code says that the
             // device token is not in use any more.
             (
                 404,
                 json!({ "status": "NOT_FOUND" }),
                 "Bad request: NOT_FOUND",
+            ),
+            (
+                404,
+                json!({ "status": "INVALID_ARGUMENT" }),
+                "Bad request: INVALID_ARGUMENT",
             ),
             (
                 404,
@@ -1040,17 +1087,68 @@ iwIDAQAB
     }
 
     #[tokio::test]
+    async fn unparseable_400_responses_are_permanent_provider_failures() {
+        let client = mock_fcm();
+        let oversized = format!(
+            r#"{{"error":{{"status":"INVALID_ARGUMENT","message":"{}"}}}}"#,
+            "A".repeat(4 * 1024 * 1024)
+        );
+        for raw_body in [
+            String::new(),
+            "<html>proxy secret-body-text</html>".to_string(),
+            r#"{"error":{}}"#.to_string(),
+            oversized,
+        ] {
+            let response: Response = axum::http::Response::builder()
+                .status(400)
+                .body(raw_body)
+                .unwrap()
+                .into();
+            let result = client.handle_response(response, "access-token").await;
+            assert!(
+                matches!(
+                    &result,
+                    SendAttemptResult::Permanent(Error::Fcm(msg))
+                        if msg.contains("400 Bad Request")
+                            && !msg.contains("secret-body-text")
+                            && !msg.contains("INVALID_ARGUMENT")
+                ),
+                "{result:?}"
+            );
+        }
+
+        // A parsed 400 whose status is not INVALID_ARGUMENT is also permanent.
+        let result = client
+            .handle_response(
+                rejection(400, &json!({ "status": "FAILED_PRECONDITION" })),
+                "access-token",
+            )
+            .await;
+        assert!(
+            matches!(
+                &result,
+                SendAttemptResult::Permanent(Error::Fcm(msg)) if msg == "Bad request: FAILED_PRECONDITION"
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn only_a_rejected_access_token_is_replaced() {
         let client = mock_fcm();
         let expires_at = SystemTime::now() + TOKEN_LIFETIME;
         client.token_cache.seed("newer", expires_at).await;
-        for (rejected, cached) in [("older", Some("newer")), ("newer", None)] {
-            let rejection = rejection(401, &json!({ "status": "UNAUTHENTICATED" }));
+        for (status_str, rejected, cached) in [
+            ("UNAUTHENTICATED", "older", Some("newer")),
+            ("INVALID_ARGUMENT", "older", Some("newer")),
+            ("UNAUTHENTICATED", "newer", None),
+        ] {
+            let rejection = rejection(401, &json!({ "status": status_str }));
             let result = client.handle_response(rejection, rejected).await;
 
             assert!(
                 matches!(result, SendAttemptResult::AuthRejected(_)),
-                "{result:?}"
+                "{status_str}: {result:?}"
             );
             let access_token = client.token_cache.cached_token_value().await;
             assert_eq!(access_token.as_deref(), cached);

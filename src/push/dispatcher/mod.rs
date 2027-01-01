@@ -412,8 +412,9 @@ mod tests {
             for (reason, count) in [
                 ("invalid_token", 1.0),
                 ("error", 3.0),
-                ("throttled", 1.0),
-                ("retries_exhausted", 2.0),
+                ("shutdown", 3.0),
+                ("throttled", 0.0),
+                ("retries_exhausted", 0.0),
             ] {
                 let labels = [("platform", platform), ("reason", reason)];
                 let failed = counter_value(&metrics, "transponder_push_failed_total", &labels);

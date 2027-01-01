@@ -45,6 +45,9 @@ pub(crate) struct TemporaryFailure {
     pub(crate) status: Option<StatusCode>,
     /// How long the provider asks to wait at least.
     pub(crate) retry_after: Option<Duration>,
+    /// Whether the provider is throttling requests (e.g. HTTP `429` or APNs
+    /// `403 TooManyProviderTokenUpdates`).
+    pub(crate) throttled: bool,
     /// What to write to the log.
     pub(crate) error: String,
 }
@@ -61,14 +64,31 @@ impl TemporaryFailure {
         may_pass.then(|| Self {
             status: Some(status),
             retry_after: retry_after_from_headers(response.headers()),
+            throttled: status == StatusCode::TOO_MANY_REQUESTS,
             error: status.to_string(),
         })
+    }
+
+    /// Build a throttled temporary failure for non-`429` responses that signal
+    /// provider-side rate limiting (such as APNs `403 TooManyProviderTokenUpdates`).
+    pub(crate) fn throttled(
+        status: StatusCode,
+        retry_after: Option<Duration>,
+        error: String,
+    ) -> Self {
+        Self {
+            status: Some(status),
+            retry_after,
+            throttled: true,
+            error,
+        }
     }
 
     pub(crate) fn without_answer(error: reqwest::Error) -> Self {
         Self {
             status: None,
             retry_after: None,
+            throttled: false,
             // The URL of an APNs request contains the device token (#172).
             error: Error::from(error).redact_transport_url().to_string(),
         }
@@ -76,7 +96,7 @@ impl TemporaryFailure {
 
     /// Whether the provider says that it gets too many requests.
     pub(crate) fn is_throttled(&self) -> bool {
-        self.status == Some(StatusCode::TOO_MANY_REQUESTS)
+        self.throttled
     }
 }
 
@@ -143,7 +163,7 @@ fn parse_retry_after_at(header_value: Option<&str>, now: SystemTime) -> Option<D
 
 /// The wait that the provider asks for in the `Retry-After` header, if
 /// [`parse_retry_after`] understands it.
-fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+pub(crate) fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     headers
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
@@ -170,8 +190,38 @@ mod tests {
         TemporaryFailure {
             status: None,
             retry_after: None,
+            throttled: false,
             error: "no connection".to_string(),
         }
+    }
+
+    #[test]
+    fn non_429_throttled_failure_preserves_status_and_uses_throttle_backoff() {
+        let failure = TemporaryFailure::throttled(
+            StatusCode::FORBIDDEN,
+            None,
+            "403 Forbidden: TooManyProviderTokenUpdates".to_string(),
+        );
+        assert_eq!(failure.status, Some(StatusCode::FORBIDDEN));
+        assert!(failure.is_throttled());
+
+        let mut backoff = Backoff::default();
+        let wait = backoff.next(&failure);
+        assert!(
+            Duration::from_secs(60) <= wait && wait <= Duration::from_secs(75),
+            "expected 60s..=75s throttle backoff, got {wait:?}"
+        );
+
+        let with_retry_after = TemporaryFailure::throttled(
+            StatusCode::FORBIDDEN,
+            Some(Duration::from_secs(90)),
+            "403 Forbidden: TooManyProviderTokenUpdates".to_string(),
+        );
+        let wait = Backoff::default().next(&with_retry_after);
+        assert!(
+            Duration::from_secs(90) <= wait && wait <= Duration::from_secs(113),
+            "expected Retry-After backoff, got {wait:?}"
+        );
     }
 
     #[test]
