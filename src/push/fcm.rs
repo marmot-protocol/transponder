@@ -125,7 +125,8 @@ fn validate_token_uri(raw: &str) -> Result<String> {
         return Ok(url.into());
     }
     Err(Error::Fcm(
-        "Invalid FCM token_uri: must be https://oauth2.googleapis.com/token (or empty)".to_string(),
+        "Invalid token_uri in fcm.service_account_path: must be https://oauth2.googleapis.com/token (or empty)"
+            .to_string(),
     ))
 }
 
@@ -1108,9 +1109,7 @@ iwIDAQAB
             let error = client_with_account_file(path).await.err().unwrap();
             let error = error.to_string();
             assert!(error.contains(expected), "{error}");
-            if path != bad_token_uri.path() {
-                assert!(error.contains("fcm.service_account_path"), "{error}");
-            }
+            assert!(error.contains("fcm.service_account_path"), "{error}");
             assert!(!error.contains("KEY-----"), "{error}");
             assert!(!error.contains("evil.example"), "{error}");
         }

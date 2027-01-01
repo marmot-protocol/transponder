@@ -165,9 +165,18 @@ impl CachedFailure {
         }
     }
 
-    fn to_acquisition_error(&self) -> TokenAcquisitionError {
+    fn to_acquisition_error(&self, remaining: Duration) -> TokenAcquisitionError {
         match self {
-            Self::Retriable(failure) => TokenAcquisitionError::Retriable(failure.clone()),
+            Self::Retriable(failure) => {
+                let mut replayed = failure.clone();
+                // Report only the remaining cooldown so callers arriving late
+                // in a long Retry-After window do not restart the full delay
+                // and drop timely pushes in the dispatcher. Keep `None` as
+                // `None` so 429 responses without Retry-After keep their
+                // default backoff.
+                replayed.retry_after = replayed.retry_after.map(|original| original.min(remaining));
+                TokenAcquisitionError::Retriable(replayed)
+            }
             Self::PermanentApns(message) => {
                 TokenAcquisitionError::Permanent(Error::Apns(message.clone()))
             }
@@ -213,11 +222,13 @@ impl<G> TokenCache<G> {
     async fn recent_failure(&self) -> Option<TokenAcquisitionError> {
         let mut failure = self.recent_failure.lock().await;
         let current = failure.as_ref()?;
-        if current.retry_at <= Instant::now() {
+        let now = Instant::now();
+        if current.retry_at <= now {
             *failure = None;
             return None;
         }
-        Some(current.failure.to_acquisition_error())
+        let remaining = current.retry_at.saturating_duration_since(now);
+        Some(current.failure.to_acquisition_error(remaining))
     }
 
     async fn mint_and_store(&self) -> Result<Zeroizing<String>, TokenAcquisitionError>
@@ -269,6 +280,16 @@ impl<G> TokenCache<G> {
 }
 
 impl<G: AuthTokenGenerator> TokenCache<G> {
+    fn resolve_proactive_failure(
+        error: TokenAcquisitionError,
+        still_valid: Zeroizing<String>,
+    ) -> Result<Zeroizing<String>, TokenAcquisitionError> {
+        match error {
+            TokenAcquisitionError::Retriable(_) => Ok(still_valid),
+            TokenAcquisitionError::Permanent(_) => Err(error),
+        }
+    }
+
     /// Get a valid credential, minting a fresh one if the cache is empty or
     /// expired.
     ///
@@ -286,8 +307,13 @@ impl<G: AuthTokenGenerator> TokenCache<G> {
         }
 
         // Within the refresh window, one caller refreshes while concurrent
-        // readers continue using the still-valid credential.
+        // readers continue using the still-valid credential. Check cached
+        // failures first so a concurrent reader losing `try_lock` cannot mask
+        // an established permanent refresh failure with the stale credential.
         if let Some(still_valid) = self.read_valid().await {
+            if let Some(error) = self.recent_failure().await {
+                return Self::resolve_proactive_failure(error, still_valid);
+            }
             let Ok(_refresh_guard) = self.refresh.try_lock() else {
                 return Ok(still_valid);
             };
@@ -295,10 +321,7 @@ impl<G: AuthTokenGenerator> TokenCache<G> {
                 return Ok(token);
             }
             if let Some(error) = self.recent_failure().await {
-                return match error {
-                    TokenAcquisitionError::Retriable(_) => Ok(still_valid),
-                    TokenAcquisitionError::Permanent(_) => Err(error),
-                };
+                return Self::resolve_proactive_failure(error, still_valid);
             }
             return match self.mint_and_store().await {
                 // Re-read after the mint: the earlier clone may have expired
@@ -731,36 +754,64 @@ mod tests {
     /// Otherwise every push that needs a credential would ask for one.
     #[tokio::test(start_paused = true)]
     async fn a_temporary_failure_holds_for_all_for_a_moment() {
-        for (retry_after, expected_cooldown) in [
-            (None, MINT_FAILURE_COOLDOWN),
-            (Some(Duration::ZERO), MINT_FAILURE_COOLDOWN),
-            (Some(Duration::from_secs(5)), Duration::from_secs(5)),
-            (Some(Duration::from_secs(3600)), Duration::from_secs(300)),
+        for (retry_after, expected_cooldown, initial_replay_retry_after, late_replay_retry_after) in [
+            (None, MINT_FAILURE_COOLDOWN, None, None),
+            (
+                Some(Duration::ZERO),
+                MINT_FAILURE_COOLDOWN,
+                Some(Duration::ZERO),
+                Some(Duration::ZERO),
+            ),
+            (
+                Some(Duration::from_secs(5)),
+                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
+                Some(Duration::from_millis(1)),
+            ),
+            (
+                Some(Duration::from_secs(3600)),
+                MAX_RETRIABLE_MINT_FAILURE_COOLDOWN,
+                Some(MAX_RETRIABLE_MINT_FAILURE_COOLDOWN),
+                Some(Duration::from_millis(1)),
+            ),
         ] {
-            let expected_failure = TemporaryFailure {
+            let origin_failure = TemporaryFailure {
                 status: Some(StatusCode::SERVICE_UNAVAILABLE),
                 retry_after,
                 error: "unavailable".to_string(),
             };
             let mut generator = StubGenerator::new();
             generator.fail_first = 1;
-            generator.retriable_failure = Some(expected_failure.clone());
+            generator.retriable_failure = Some(origin_failure.clone());
             let mints = generator.mints.clone();
             let cache = TokenCache::new(generator);
 
-            for _ in 0..2 {
-                assert!(matches!(
-                    cache.get().await,
-                    Err(TokenAcquisitionError::Retriable(failure)) if failure == expected_failure
-                ));
-            }
-            assert_eq!(mints.load(Ordering::SeqCst), 1, "{retry_after:?}");
-
-            // Still held just before the effective cooldown elapses.
-            tokio::time::advance(expected_cooldown - Duration::from_millis(1)).await;
+            // First caller sees the failure returned by the provider.
             assert!(matches!(
                 cache.get().await,
-                Err(TokenAcquisitionError::Retriable(failure)) if failure == expected_failure
+                Err(TokenAcquisitionError::Retriable(failure)) if failure == origin_failure
+            ));
+            // Immediate second caller sees the clamped cooldown, not an unclamped Retry-After.
+            let initial_replay = TemporaryFailure {
+                retry_after: initial_replay_retry_after,
+                ..origin_failure.clone()
+            };
+            assert!(matches!(
+                cache.get().await,
+                Err(TokenAcquisitionError::Retriable(failure)) if failure == initial_replay
+            ));
+            assert_eq!(mints.load(Ordering::SeqCst), 1, "{retry_after:?}");
+
+            // Just before expiry, replayed failures report only the remaining
+            // cooldown so a late push does not restart a multi-minute wait.
+            tokio::time::advance(expected_cooldown - Duration::from_millis(1)).await;
+            let late_replay = TemporaryFailure {
+                retry_after: late_replay_retry_after,
+                ..origin_failure.clone()
+            };
+            assert!(matches!(
+                cache.get().await,
+                Err(TokenAcquisitionError::Retriable(failure)) if failure == late_replay
             ));
             assert_eq!(mints.load(Ordering::SeqCst), 1, "{retry_after:?}");
 
@@ -768,6 +819,33 @@ mod tests {
             assert_eq!(cache.get().await.unwrap().as_str(), "token-2");
             assert_eq!(mints.load(Ordering::SeqCst), 2, "{retry_after:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_arrival_in_long_retry_after_cooldown_gets_remaining_wait() {
+        let mut generator = StubGenerator::new();
+        generator.fail_first = 1;
+        generator.retriable_failure = Some(TemporaryFailure {
+            status: Some(StatusCode::SERVICE_UNAVAILABLE),
+            retry_after: Some(Duration::from_secs(300)),
+            error: "unavailable".to_string(),
+        });
+        let cache = TokenCache::new(generator);
+
+        assert!(matches!(
+            cache.get().await,
+            Err(TokenAcquisitionError::Retriable(failure))
+                if failure.retry_after == Some(Duration::from_secs(300))
+        ));
+
+        // 290s later, only 10s remain in the cooldown: a newly accepted push
+        // must get a 10s wait, not 300s (which would exceed its 5-minute budget).
+        tokio::time::advance(Duration::from_secs(290)).await;
+        assert!(matches!(
+            cache.get().await,
+            Err(TokenAcquisitionError::Retriable(failure))
+                if failure.retry_after == Some(Duration::from_secs(10))
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -884,6 +962,15 @@ mod tests {
                 Err(TokenAcquisitionError::Permanent(Error::Fcm(msg))) if msg == "mint failure 1"
             ));
         }
+
+        // Even while another task holds the refresh mutex during the permanent
+        // cooldown, concurrent readers must see the cached permanent failure
+        // rather than falling back to the stale credential.
+        let _refresh_guard = cache.refresh.lock().await;
+        assert!(matches!(
+            cache.get().await,
+            Err(TokenAcquisitionError::Permanent(Error::Fcm(msg))) if msg == "mint failure 1"
+        ));
         assert_eq!(
             mints.load(Ordering::SeqCst),
             1,

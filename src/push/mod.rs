@@ -44,9 +44,9 @@ const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Wait for an HTTP/2 PING acknowledgement before dropping a dead pooled
 /// connection.
 ///
-/// `HTTP2_KEEP_ALIVE_INTERVAL + HTTP2_KEEP_ALIVE_TIMEOUT` exceeds
-/// [`REQUEST_TIMEOUT`], so active stalled requests still fail on the request
-/// timeout while idle half-open sockets are evicted in the background.
+/// The PING timer runs from last connection activity, so an idle half-open
+/// socket is dropped in the background and a stalled request fails on whichever
+/// of this timeout or [`REQUEST_TIMEOUT`] expires first.
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum number of bytes read from a provider error response before JSON
@@ -110,6 +110,12 @@ pub(crate) enum BoundedJsonBodyError {
 /// redirects. Production builds enforce HTTPS-only requests; unit tests allow
 /// loopback HTTP mock servers.
 fn http_client_builder() -> reqwest::ClientBuilder {
+    http_client_builder_with_https_only(cfg!(not(test)))
+}
+
+/// Shared provider HTTP client configuration with an explicit `https_only`
+/// toggle so unit tests can exercise the production HTTPS-only setting directly.
+fn http_client_builder_with_https_only(https_only: bool) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
@@ -119,7 +125,7 @@ fn http_client_builder() -> reqwest::ClientBuilder {
         .http2_keep_alive_while_idle(true)
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
-        .https_only(cfg!(not(test)))
+        .https_only(https_only)
 }
 
 /// Read at most `max_bytes` of a response body and deserialize the bounded
@@ -415,6 +421,24 @@ mod tests {
 
             assert_eq!(response.status().as_u16(), status);
         }
+    }
+
+    #[tokio::test]
+    async fn https_only_client_rejects_plain_http_requests() {
+        let server = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = http_client_builder_with_https_only(true).build().unwrap();
+
+        let error = client
+            .post(format!("{}/push", server.uri()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_builder(), "expected scheme rejection: {error}");
     }
 
     /// Minimal HTTP/2 frame reader/responder used to prove idle keep-alive PINGs
