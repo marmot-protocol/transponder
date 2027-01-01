@@ -1,6 +1,9 @@
 //! Short-lived Marmot Push trigger-content deduplication.
 
+use std::hash::{BuildHasher, RandomState};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use lru::LruCache;
@@ -11,6 +14,9 @@ use crate::crypto::PushVersion;
 
 /// Most entries that [`SeenEventStore::remove_expired`] removes in one call.
 pub(crate) const CLEANUP_BATCH_SIZE: usize = 1000;
+
+/// Maximum number of `std::sync::Mutex` stripes in [`SeenEventStore`].
+const MAX_SHARDS: usize = 16;
 
 /// Replay-dedup key for one trigger: the pair `(v, SHA-256(decoded content))`.
 ///
@@ -127,35 +133,59 @@ struct SeenTrigger {
 /// still borrowed from the cache.
 enum Resident {
     Terminal,
+    ExpiredTerminal,
     LiveReservation(watch::Receiver<()>),
     AbandonedReservation,
 }
 
-/// Bounded, volatile content-hash state.
+/// Choose the largest power-of-two shard count `<= MAX_SHARDS` whose per-shard
+/// capacity is still at least `max_concurrent`.
 ///
-/// Keys are [`TriggerKey`]s: a version plus the SHA-256 of decoded kind 446
-/// content, never Nostr event IDs.
-pub(crate) struct SeenEventStore {
+/// Preserves the `ServerConfig::validate` invariant that
+/// `max_dedup_cache_size >= max_concurrent_event_processing` makes
+/// [`Reservation::AtCapacity`] unreachable even if every concurrent trigger
+/// hashes into the same shard. Eviction runs per shard (for example, 6,250
+/// entries per shard at the default 100,000 total capacity across 16 shards),
+/// and shard assignment uses a per-process random hasher so a sender cannot
+/// grind padding to target one shard for early eviction.
+fn shard_count(cache_size: usize, max_concurrent: usize) -> usize {
+    let min_per_shard = max_concurrent.max(1);
+    let mut shards = 1;
+    while shards < MAX_SHARDS && cache_size / (shards * 2) >= min_per_shard {
+        shards *= 2;
+    }
+    shards
+}
+
+/// One lock-striped LRU partition of [`SeenEventStore`].
+struct Shard {
     entries: LruCache<TriggerKey, SeenTrigger>,
 }
 
-impl SeenEventStore {
-    pub(crate) fn bounded(cache_size: NonZeroUsize) -> Self {
+impl Shard {
+    fn new(cap: NonZeroUsize) -> Self {
         Self {
-            entries: LruCache::new(cache_size),
+            entries: LruCache::new(cap),
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn reserve(&mut self, content_hash: TriggerKey, now: Instant) -> Reservation {
+    fn reserve(
+        &mut self,
+        content_hash: TriggerKey,
+        now: Instant,
+        retention: Duration,
+    ) -> Reservation {
         let resident = self
             .entries
             .peek(&content_hash)
             .map(|entry| match &entry.state {
-                EntryState::Terminal => Resident::Terminal,
+                EntryState::Terminal => {
+                    if now.saturating_duration_since(entry.seen_at) >= retention {
+                        Resident::ExpiredTerminal
+                    } else {
+                        Resident::Terminal
+                    }
+                }
                 EntryState::InFlight(completed) if completed.has_changed().is_ok() => {
                     // Cloning preserves the observed version, so the waiter is not
                     // woken spuriously by the channel's initial value.
@@ -166,6 +196,12 @@ impl SeenEventStore {
 
         match resident {
             Some(Resident::Terminal) => return Reservation::Duplicate,
+            Some(Resident::ExpiredTerminal) => {
+                return Reservation::Acquired {
+                    guard: self.install_reservation(content_hash, now),
+                    reclaimed: false,
+                };
+            }
             Some(Resident::LiveReservation(completed)) => return Reservation::Wait(completed),
             // The previous owner dropped its guard without resolving the
             // reservation — a panic between acquiring it and completing, or a
@@ -200,9 +236,9 @@ impl SeenEventStore {
 
     /// Insert (or overwrite) an in-flight reservation and hand its guard out.
     ///
-    /// Overwriting is only reached for an abandoned reservation, whose
-    /// receivers are dropped here; their waiters have already been woken by the
-    /// previous owner's guard closing the channel.
+    /// Overwriting is reached for an expired terminal entry or an abandoned
+    /// reservation (whose waiters were already woken when the previous owner's
+    /// guard dropped and closed the channel).
     fn install_reservation(&mut self, content_hash: TriggerKey, now: Instant) -> ReservationGuard {
         let (completed, receiver) = watch::channel(());
         self.entries.put(
@@ -242,13 +278,125 @@ impl SeenEventStore {
         }
     }
 
-    /// Give up a reservation without recording a terminal outcome.
+    fn release(&mut self, content_hash: &TriggerKey) -> bool {
+        self.entries.pop(content_hash).is_some()
+    }
+
+    fn mark_terminal(&mut self, content_hash: &TriggerKey, now: Instant) {
+        // This also makes it the entry to be evicted last.
+        let entry = self.entries.get_mut(content_hash);
+        let entry = entry.expect("a live reservation is never removed");
+        entry.state = EntryState::Terminal;
+        entry.seen_at = now;
+    }
+
+    fn remove_expired(&mut self, now: Instant, retention: Duration, limit: usize) -> usize {
+        // The oldest entries come last, because each time is read with the
+        // shard already locked.
+        let expired: Vec<TriggerKey> = self
+            .entries
+            .iter()
+            .rev()
+            .take_while(|(_, entry)| {
+                now.checked_duration_since(entry.seen_at)
+                    .is_some_and(|age| age >= retention)
+            })
+            .filter(|(_, entry)| entry.state.is_reclaimable())
+            .take(limit)
+            .map(|(content_hash, _)| *content_hash)
+            .collect();
+        for content_hash in &expired {
+            self.entries.pop(content_hash);
+        }
+        expired.len()
+    }
+}
+
+/// Bounded, volatile, lock-striped content-hash state.
+///
+/// Keys are [`TriggerKey`]s: a version plus the SHA-256 of decoded kind 446
+/// content, never Nostr event IDs. Operations acquire only the single
+/// `std::sync::Mutex` shard for the key's randomized shard index and never hold
+/// a lock across an `.await`.
+pub(crate) struct SeenEventStore {
+    shards: Box<[Mutex<Shard>]>,
+    /// Per-process random hasher so a sender cannot craft trigger padding that
+    /// consistently lands in one shard to accelerate eviction there.
+    shard_hasher: RandomState,
+    len: AtomicUsize,
+    cleanup_cursor: AtomicUsize,
+}
+
+impl SeenEventStore {
+    pub(crate) fn bounded(cache_size: NonZeroUsize, max_concurrent: usize) -> Self {
+        let total = cache_size.get();
+        let count = shard_count(total, max_concurrent);
+        let base = total / count;
+        let remainder = total % count;
+        let shards = (0..count)
+            .map(|index| {
+                let cap = base + usize::from(index < remainder);
+                let cap = NonZeroUsize::new(cap).expect("each shard has capacity >= 1");
+                Mutex::new(Shard::new(cap))
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            shards,
+            shard_hasher: RandomState::new(),
+            len: AtomicUsize::new(0),
+            cleanup_cursor: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+
+    fn shard_index(&self, key: &TriggerKey) -> usize {
+        // `shards.len()` is a power of two <= 16.
+        (self.shard_hasher.hash_one(key) as usize) & (self.shards.len() - 1)
+    }
+
+    fn lock_shard(&self, index: usize) -> MutexGuard<'_, Shard> {
+        self.shards[index]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Atomically reserve `content_hash`, reading the timestamp under the
+    /// shard lock so LRU order matches timestamp order.
+    ///
+    /// Returns the reservation and whether the store's entry count changed.
+    pub(crate) fn reserve(
+        &self,
+        content_hash: TriggerKey,
+        retention: Duration,
+    ) -> (Reservation, bool) {
+        let mut shard = self.lock_shard(self.shard_index(&content_hash));
+        let before = shard.entries.len();
+        let reservation = shard.reserve(content_hash, Instant::now(), retention);
+        let after = shard.entries.len();
+        let len_changed = after > before;
+        if len_changed {
+            self.len.fetch_add(after - before, Ordering::Relaxed);
+        }
+        (reservation, len_changed)
+    }
+
+    /// Give up a reservation without recording a terminal outcome, returning
+    /// whether an entry was removed.
     ///
     /// Only the reservation's own owner calls this, so the resident entry is
     /// its reservation. Waiters are woken by the owner dropping its
     /// [`ReservationGuard`], not here.
-    pub(crate) fn release(&mut self, content_hash: &TriggerKey) {
-        self.entries.pop(content_hash);
+    pub(crate) fn release(&self, content_hash: &TriggerKey) -> bool {
+        let mut shard = self.lock_shard(self.shard_index(content_hash));
+        let removed = shard.release(content_hash);
+        if removed {
+            self.len.fetch_sub(1, Ordering::Relaxed);
+        }
+        removed
     }
 
     /// Complete a reservation, recording a terminal outcome for the hash.
@@ -260,36 +408,49 @@ impl SeenEventStore {
     ///
     /// Panics without a reservation. It cannot get lost, because nothing removes
     /// a live one.
-    pub(crate) fn mark_terminal(&mut self, content_hash: &TriggerKey, now: Instant) {
-        // This also makes it the entry to be evicted last.
-        let entry = self.entries.get_mut(content_hash);
-        let entry = entry.expect("a live reservation is never removed");
-        entry.state = EntryState::Terminal;
-        entry.seen_at = now;
+    pub(crate) fn mark_terminal(&self, content_hash: &TriggerKey) {
+        let mut shard = self.lock_shard(self.shard_index(content_hash));
+        shard.mark_terminal(content_hash, Instant::now());
     }
 
-    /// Remove up to [`CLEANUP_BATCH_SIZE`] entries older than `retention`, and
-    /// return how many there were.
+    /// Remove up to [`CLEANUP_BATCH_SIZE`] entries older than `retention`
+    /// across all shards fairly, and return how many there were.
     ///
+    /// Each shard is visited in round-robin order with a per-shard cap per
+    /// pass so a heavy shard cannot starve the others or hold its mutex long.
     /// Abandoned reservations are included: an owner that vanished leaves state
     /// nothing will resolve, and it must not hold a slot past the retention
     /// window just because it still looks in flight.
-    pub(crate) fn remove_expired(&mut self, now: Instant, retention: Duration) -> usize {
-        // The oldest entries come last, because each time is read with the
-        // store already locked.
-        let expired: Vec<TriggerKey> = self
-            .entries
-            .iter()
-            .rev()
-            .take_while(|(_, entry)| now.duration_since(entry.seen_at) >= retention)
-            .filter(|(_, entry)| entry.state.is_reclaimable())
-            .take(CLEANUP_BATCH_SIZE)
-            .map(|(content_hash, _)| *content_hash)
-            .collect();
-        for content_hash in &expired {
-            self.entries.pop(content_hash);
+    pub(crate) fn remove_expired(&self, now: Instant, retention: Duration) -> usize {
+        let count = self.shards.len();
+        let per_shard_budget = CLEANUP_BATCH_SIZE.div_ceil(count);
+        let start = self.cleanup_cursor.fetch_add(1, Ordering::Relaxed) % count;
+        let mut total_removed = 0;
+
+        while total_removed < CLEANUP_BATCH_SIZE {
+            let mut pass_removed = 0;
+            for offset in 0..count {
+                let remaining = CLEANUP_BATCH_SIZE - total_removed;
+                if remaining == 0 {
+                    break;
+                }
+                let limit = remaining.min(per_shard_budget);
+                let shard_idx = (start + offset) % count;
+                let removed = self
+                    .lock_shard(shard_idx)
+                    .remove_expired(now, retention, limit);
+                if removed > 0 {
+                    self.len.fetch_sub(removed, Ordering::Relaxed);
+                    total_removed += removed;
+                    pass_removed += removed;
+                }
+            }
+            if pass_removed == 0 {
+                break;
+            }
         }
-        expired.len()
+
+        total_removed
     }
 }
 
@@ -314,6 +475,8 @@ impl Reservation {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     const RETENTION: Duration = Duration::from_secs(300);
@@ -322,27 +485,44 @@ mod tests {
         TriggerKey::v1([byte; 32])
     }
 
+    fn keys_in_shard(store: &SeenEventStore, shard: usize, count: usize) -> Vec<TriggerKey> {
+        (0u64..)
+            .map(|n| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&n.to_le_bytes());
+                TriggerKey::v1(bytes)
+            })
+            .filter(|key| store.shard_index(key) == shard)
+            .take(count)
+            .collect()
+    }
+
+    fn store(cache_size: usize, max_concurrent: usize) -> SeenEventStore {
+        SeenEventStore::bounded(NonZeroUsize::new(cache_size).unwrap(), max_concurrent)
+    }
+
     /// Acquire a reservation, asserting it was a fresh (non-reclaimed) one.
-    fn acquire(store: &mut SeenEventStore, content_hash: TriggerKey) -> ReservationGuard {
-        let (guard, reclaimed) = store.reserve(content_hash, Instant::now()).acquired();
+    fn acquire(store: &SeenEventStore, content_hash: TriggerKey) -> ReservationGuard {
+        let (guard, reclaimed) = store.reserve(content_hash, RETENTION).0.acquired();
         assert!(!reclaimed, "expected a fresh reservation");
         guard
     }
 
     /// Record a trigger as processed.
-    fn remember(store: &mut SeenEventStore, content_hash: TriggerKey) {
+    fn remember(store: &SeenEventStore, content_hash: TriggerKey) {
         let _owner = acquire(store, content_hash);
-        store.mark_terminal(&content_hash, Instant::now());
+        store.mark_terminal(&content_hash);
     }
 
     #[tokio::test]
     async fn released_owner_wakes_waiter_for_retry() {
-        let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
+        let store = store(2, 2);
         let key = hash(1);
-        let owner = acquire(&mut store, key);
-        let mut waiter = store.reserve(key, Instant::now()).waiter();
+        let owner = acquire(&store, key);
+        let mut waiter = store.reserve(key, RETENTION).0.waiter();
 
-        store.release(&key);
+        assert!(store.release(&key));
+        assert_eq!(store.len(), 0);
         // The wake is the owner's guard dropping, not the release itself.
         assert!(
             waiter.has_changed().is_ok(),
@@ -350,21 +530,22 @@ mod tests {
         );
         drop(owner);
         assert!(waiter.changed().await.is_err(), "the channel closes");
-        let _retry = acquire(&mut store, key);
+        let _retry = acquire(&store, key);
+        assert_eq!(store.len(), 1);
     }
 
     #[tokio::test]
     async fn terminal_owner_wakes_waiter_as_duplicate() {
-        let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
+        let store = store(2, 2);
         let key = hash(2);
-        let owner = acquire(&mut store, key);
-        let mut waiter = store.reserve(key, Instant::now()).waiter();
+        let owner = acquire(&store, key);
+        let mut waiter = store.reserve(key, RETENTION).0.waiter();
 
-        store.mark_terminal(&key, Instant::now());
+        store.mark_terminal(&key);
         drop(owner);
         assert!(waiter.changed().await.is_err(), "the channel closes");
         assert!(matches!(
-            store.reserve(key, Instant::now()),
+            store.reserve(key, RETENTION).0,
             Reservation::Duplicate
         ));
     }
@@ -373,10 +554,10 @@ mod tests {
     /// it and resolving it) must not strand the entry in flight forever.
     #[tokio::test]
     async fn abandoned_owner_wakes_waiter_and_the_reservation_is_reclaimed() {
-        let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
+        let store = store(2, 2);
         let key = hash(3);
-        let owner = acquire(&mut store, key);
-        let mut waiter = store.reserve(key, Instant::now()).waiter();
+        let owner = acquire(&store, key);
+        let mut waiter = store.reserve(key, RETENTION).0.waiter();
 
         // No release, no mark_terminal: the owner simply ceases to exist.
         drop(owner);
@@ -387,7 +568,7 @@ mod tests {
         );
         assert!(
             matches!(
-                store.reserve(key, Instant::now()),
+                store.reserve(key, RETENTION).0,
                 Reservation::Acquired {
                     reclaimed: true,
                     ..
@@ -397,101 +578,264 @@ mod tests {
         );
     }
 
-    #[test]
-    fn abandoned_reservation_does_not_hold_a_slot_against_a_newcomer() {
-        let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
-        drop(acquire(&mut store, hash(1)));
-        drop(acquire(&mut store, hash(2)));
+    #[tokio::test(start_paused = true)]
+    async fn expired_terminal_entry_is_reacquired_on_reserve_without_cleanup() {
+        let store = store(2, 2);
+        let key = hash(4);
+        remember(&store, key);
 
-        // Both slots look in flight, but neither has an owner left.
-        let _newcomer = acquire(&mut store, hash(3));
-        assert_eq!(store.len(), 2);
+        // One millisecond before retention expires, the entry is still a duplicate.
+        tokio::time::advance(RETENTION - Duration::from_millis(1)).await;
+        assert!(matches!(
+            store.reserve(key, RETENTION).0,
+            Reservation::Duplicate
+        ));
+
+        // At the retention boundary, reserve overwrites the expired terminal
+        // entry in place without waiting for `remove_expired`.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let (reservation, len_changed) = store.reserve(key, RETENTION);
+        let (_guard, reclaimed) = reservation.acquired();
+        assert!(
+            !reclaimed,
+            "an expired terminal entry is not an abandoned owner"
+        );
+        assert!(!len_changed, "overwriting in place keeps len unchanged");
+        assert_eq!(store.len(), 1);
+        assert!(matches!(
+            store.reserve(key, RETENTION).0,
+            Reservation::Wait(_)
+        ));
     }
 
     #[test]
-    fn abandoned_reservation_expires_with_the_retention_window() {
-        let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
+    fn abandoned_reservation_does_not_hold_a_slot_against_a_newcomer() {
+        let store = store(2, 2);
+        drop(acquire(&store, hash(1)));
+        drop(acquire(&store, hash(2)));
+
+        // Both slots look in flight, but neither has an owner left.
+        let _newcomer = acquire(&store, hash(3));
+        assert_eq!(store.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_reservation_expires_with_the_retention_window() {
+        let store = store(2, 2);
         let abandoned = hash(1);
         let live = hash(2);
-        let reserved_at = Instant::now();
 
         // The live one is older, and must not keep the cleanup from the other.
-        let _owner = store.reserve(live, reserved_at).acquired();
-        drop(store.reserve(abandoned, reserved_at));
+        let _owner = acquire(&store, live);
+        drop(acquire(&store, abandoned));
 
-        let now = reserved_at + RETENTION;
-        assert_eq!(store.remove_expired(now, RETENTION), 1);
+        tokio::time::advance(RETENTION).await;
+        assert_eq!(store.remove_expired(Instant::now(), RETENTION), 1);
+        assert_eq!(store.len(), 1);
         assert!(
-            matches!(store.reserve(live, now), Reservation::Wait(_)),
+            matches!(store.reserve(live, RETENTION).0, Reservation::Wait(_)),
             "cleanup reclaims abandoned reservations and never live ones"
         );
     }
 
     #[tokio::test]
     async fn capacity_pressure_evicts_terminal_state_not_in_flight_reservation() {
-        let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
+        let store = store(2, 2);
         let in_flight = hash(1);
         let terminal = hash(2);
         let newcomer = hash(3);
 
-        let owner = acquire(&mut store, in_flight);
-        let mut waiter = store.reserve(in_flight, Instant::now()).waiter();
-        remember(&mut store, terminal);
+        let owner = acquire(&store, in_flight);
+        let mut waiter = store.reserve(in_flight, RETENTION).0.waiter();
+        remember(&store, terminal);
 
-        let _newcomer_owner = acquire(&mut store, newcomer);
+        let _newcomer_owner = acquire(&store, newcomer);
         assert!(
             waiter.has_changed().is_ok(),
             "the in-flight owner's completion channel must remain open"
         );
 
-        store.mark_terminal(&in_flight, Instant::now());
+        store.mark_terminal(&in_flight);
         drop(owner);
         assert!(waiter.changed().await.is_err(), "the channel closes");
         assert!(matches!(
-            store.reserve(in_flight, Instant::now()),
+            store.reserve(in_flight, RETENTION).0,
             Reservation::Duplicate
         ));
     }
 
     #[test]
     fn all_in_flight_capacity_fails_closed_without_evicting_an_owner() {
-        let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
+        let store = store(2, 2);
         let first = hash(1);
         let second = hash(2);
 
-        let _first_owner = acquire(&mut store, first);
-        let _second_owner = acquire(&mut store, second);
+        let _first_owner = acquire(&store, first);
+        let _second_owner = acquire(&store, second);
         assert!(matches!(
-            store.reserve(hash(3), Instant::now()),
+            store.reserve(hash(3), RETENTION).0,
             Reservation::AtCapacity
         ));
         assert!(matches!(
-            store.reserve(first, Instant::now()),
+            store.reserve(first, RETENTION).0,
             Reservation::Wait(_)
         ));
     }
 
     #[test]
     fn a_full_store_forgets_the_trigger_that_finished_first() {
-        let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
+        let store = store(2, 2);
         // The first one to start is the last one to finish.
-        let _slow = acquire(&mut store, hash(1));
-        remember(&mut store, hash(2));
-        store.mark_terminal(&hash(1), Instant::now());
+        let _slow = acquire(&store, hash(1));
+        remember(&store, hash(2));
+        store.mark_terminal(&hash(1));
 
-        let _newcomer = acquire(&mut store, hash(3));
+        let _newcomer = acquire(&store, hash(3));
 
         assert!(matches!(
-            store.reserve(hash(1), Instant::now()),
+            store.reserve(hash(1), RETENTION).0,
             Reservation::Duplicate
         ));
     }
 
     #[test]
     fn the_versions_have_separate_replay_state() {
-        let mut store = SeenEventStore::bounded(NonZeroUsize::new(2).unwrap());
-        remember(&mut store, TriggerKey::new(PushVersion::V2, [9; 32]));
+        let store = store(2, 2);
+        remember(&store, TriggerKey::new(PushVersion::V2, [9; 32]));
 
-        let _v1 = acquire(&mut store, TriggerKey::new(PushVersion::V1, [9; 32]));
+        let _v1 = acquire(&store, TriggerKey::new(PushVersion::V1, [9; 32]));
+    }
+
+    #[test]
+    fn shard_count_preserves_at_capacity_invariant_and_exact_total_capacity() {
+        // Equal cache_size and max_concurrent falls back to 1 shard so all 64
+        // concurrent reservations succeed even if they share a shard.
+        let tight = store(64, 64);
+        assert_eq!(tight.shards.len(), 1);
+        let tight_keys = keys_in_shard(&tight, 0, 65);
+        let guards: Vec<_> = tight_keys[..64]
+            .iter()
+            .map(|&key| acquire(&tight, key))
+            .collect();
+        assert_eq!(tight.len(), 64);
+        assert!(matches!(
+            tight.reserve(tight_keys[64], RETENTION).0,
+            Reservation::AtCapacity
+        ));
+        drop(guards);
+
+        // Large enough cache shards across 16 stripes while keeping every
+        // shard >= max_concurrent, so 64 concurrent reservations hashing into
+        // the exact same stripe still never trigger AtCapacity.
+        let sharded = store(16 * 64, 64);
+        assert_eq!(sharded.shards.len(), 16);
+        let shard0_keys = keys_in_shard(&sharded, 0, 65);
+        let same_shard_guards: Vec<_> = shard0_keys[..64]
+            .iter()
+            .map(|&key| acquire(&sharded, key))
+            .collect();
+        assert_eq!(sharded.len(), 64);
+        assert!(matches!(
+            sharded.reserve(shard0_keys[64], RETENTION).0,
+            Reservation::AtCapacity
+        ));
+        // Another shard remains completely independent and available.
+        let shard1_key = keys_in_shard(&sharded, 1, 1)[0];
+        let _other_shard = acquire(&sharded, shard1_key);
+        assert_eq!(sharded.len(), 65);
+        drop(same_shard_guards);
+
+        // Remainder slots are distributed so total capacity equals cache_size
+        // exactly even when cache_size is not divisible by shard_count.
+        let uneven = store(100, 3);
+        assert_eq!(uneven.shards.len(), 16);
+        let total_cap: usize = uneven
+            .shards
+            .iter()
+            .map(|shard| shard.lock().unwrap().entries.cap().get())
+            .sum();
+        assert_eq!(total_cap, 100);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remove_expired_sweeps_all_shards_fairly_without_starvation() {
+        let store = store(100_000, 64);
+        assert_eq!(store.shards.len(), 16);
+
+        // Flood shard 0 past CLEANUP_BATCH_SIZE while placing 10 entries in
+        // every other shard.
+        for key in keys_in_shard(&store, 0, CLEANUP_BATCH_SIZE + 100) {
+            remember(&store, key);
+        }
+        for shard in 1..16 {
+            for key in keys_in_shard(&store, shard, 10) {
+                remember(&store, key);
+            }
+        }
+        let initial_len = CLEANUP_BATCH_SIZE + 100 + 15 * 10;
+        assert_eq!(store.len(), initial_len);
+
+        tokio::time::advance(RETENTION).await;
+        let now = Instant::now();
+
+        // A single batch must remove CLEANUP_BATCH_SIZE entries AND sweep
+        // shards 1..15 rather than letting shard 0 consume the whole budget.
+        let first_batch = store.remove_expired(now, RETENTION);
+        assert_eq!(first_batch, CLEANUP_BATCH_SIZE);
+        for shard in 1..16 {
+            assert_eq!(
+                store.shards[shard].lock().unwrap().entries.len(),
+                0,
+                "shard {shard} must not be starved by shard 0"
+            );
+        }
+
+        // Draining the remaining batches empties the whole store and keeps
+        // `len()` exact.
+        let mut total = first_batch;
+        loop {
+            let removed = store.remove_expired(now, RETENTION);
+            if removed == 0 {
+                break;
+            }
+            total += removed;
+        }
+        assert_eq!(total, initial_len);
+        assert_eq!(store.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_operations_across_shards_keep_len_exact() {
+        let store = Arc::new(store(100_000, 64));
+        assert_eq!(store.shards.len(), 16);
+
+        let mut handles = Vec::new();
+        for worker in 0..8usize {
+            let store = Arc::clone(&store);
+            handles.push(tokio::spawn(async move {
+                for i in 0..128usize {
+                    let mut bytes = [0u8; 32];
+                    bytes[..8].copy_from_slice(&((worker * 1000 + i) as u64).to_le_bytes());
+                    let key = TriggerKey::v1(bytes);
+                    let _guard = acquire(&store, key);
+                    if i % 2 == 0 {
+                        store.mark_terminal(&key);
+                    } else {
+                        store.release(&key);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        let actual_sum: usize = store
+            .shards
+            .iter()
+            .map(|shard| shard.lock().unwrap().entries.len())
+            .sum();
+        assert_eq!(actual_sum, 8 * 64);
+        assert_eq!(store.len(), actual_sum);
     }
 }

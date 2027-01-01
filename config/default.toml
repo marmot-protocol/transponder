@@ -30,8 +30,9 @@ private_key = ""
 # Inline alternative (comma- or whitespace-separated); prefer the file.
 # push_v2_kem_keys = ""
 
-# Graceful shutdown timeout in seconds. Must be >= 1; a value of 0 makes the
-# drain time out immediately and abandon in-flight push notifications.
+# Graceful shutdown timeout in seconds. Allowed: 1..=300; 0 makes the drain
+# time out immediately and abandon in-flight push notifications, and values
+# above 300 are rejected at startup so shutdown cannot hang indefinitely.
 # Increase this for environments with slow networks or high in-flight notification counts
 shutdown_timeout_secs = 10
 
@@ -43,7 +44,8 @@ shutdown_timeout_secs = 10
 
 # Short-lived decoded-content hash retention, in seconds. This controls
 # decoded-trigger deduplication only, not relay catch-up. Trigger material is
-# volatile and is never written to disk. Default: 5 minutes.
+# volatile and is never written to disk. Allowed: 1..=3600; larger overrides
+# are rejected at startup. Default: 5 minutes.
 # dedup_retention_secs = 300
 
 # Maximum tracked keys for each rate limit cache (encrypted_token and device_token).
@@ -85,11 +87,9 @@ shutdown_timeout_secs = 10
 # device_token_rate_limit_per_hour = 5000
 
 # Maximum number of events processed at once. Beyond it, relays are read more
-# slowly.
-# Decrypting takes at most this many CPU cores. If other programs share the
-# machine, set it below the number of cores: anyone can flood the server with
-# junk, and it decrypts as much as the CPU allows. Reading can take one more core
-# for each flooded relay.
+# slowly. Blocking crypto work is additionally bounded by
+# `available_parallelism().clamp(2, 32)` so a high setting cannot saturate the
+# blocking thread pool or thrash small VMs.
 # Default: 64
 # max_concurrent_event_processing = 64
 

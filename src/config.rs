@@ -139,6 +139,8 @@ pub struct ServerConfig {
     pub push_v2_kem_keys_file: String,
 
     /// Graceful shutdown timeout in seconds.
+    ///
+    /// Allowed: `1..=300`. Default: 10.
     #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_secs: u64,
 
@@ -148,6 +150,9 @@ pub struct ServerConfig {
     pub max_dedup_cache_size: usize,
 
     /// Duration to retain decoded trigger-content hashes in memory.
+    ///
+    /// Allowed: `1..=3600` (at most one hour, matching Marmot Push's
+    /// short-lived in-memory replay window). Default: 300.
     #[serde(default = "default_dedup_retention_secs")]
     pub dedup_retention_secs: u64,
 
@@ -195,8 +200,11 @@ pub struct ServerConfig {
 
     /// Maximum number of events processed concurrently.
     ///
-    /// Bounds the CPU cores that decrypting can take, since anyone can send
-    /// events. While this many are in progress, relays are read more slowly.
+    /// Bounds how many events are in flight at once; while this many are in
+    /// progress, relays are read more slowly. Blocking crypto work inside event
+    /// processing is additionally capped by
+    /// `available_parallelism().clamp(2, 32)` so high concurrency settings
+    /// cannot saturate the blocking thread pool or thrash small VMs.
     /// Default: 64.
     #[serde(default = "default_max_concurrent_event_processing")]
     pub max_concurrent_event_processing: usize,
@@ -262,6 +270,17 @@ pub struct RelayConfig {
 /// networks and Tor bootstrapping while keeping a misconfiguration from wedging
 /// the process, so anything larger is rejected at load time.
 const MAX_RELAY_DURATION_SECS: u64 = 300;
+/// Upper bound for [`ServerConfig::shutdown_timeout_secs`], in seconds.
+///
+/// Five minutes comfortably covers draining in-flight push requests while
+/// preventing an unbounded value (e.g. `u64::MAX`) from hanging shutdown.
+const MAX_SHUTDOWN_TIMEOUT_SECS: u64 = 300;
+/// Upper bound for [`ServerConfig::dedup_retention_secs`], in seconds.
+///
+/// One hour aligns with Marmot Push's short-lived in-memory replay window and
+/// keeps a misconfigured retention duration from holding trigger hashes
+/// indefinitely.
+const MAX_DEDUP_RETENTION_SECS: u64 = 3600;
 const MAX_CACHE_ENTRIES: usize = 1_000_000;
 
 /// Highest rate limits that can be configured, so that a mistyped number cannot
@@ -982,9 +1001,11 @@ impl ServerConfig {
         .collect()
     }
 
-    /// Rejects rate-limit counts outside `1..=ceiling`, and rejects the cache
-    /// sizes, `max_tokens_per_event`, `shutdown_timeout_secs`, and
-    /// `max_concurrent_event_processing` when set to `0`,
+    /// Rejects rate-limit counts outside `1..=ceiling`, rejects `0` for cache
+    /// sizes, `max_tokens_per_event`, `shutdown_timeout_secs`,
+    /// `dedup_retention_secs`, and `max_concurrent_event_processing`, and
+    /// rejects `shutdown_timeout_secs` above [`MAX_SHUTDOWN_TIMEOUT_SECS`],
+    /// `dedup_retention_secs` above [`MAX_DEDUP_RETENTION_SECS`],
     /// `max_concurrent_event_processing` above [`MAX_CONCURRENT_EVENT_PROCESSING`],
     /// and `max_tokens_per_event` above the Marmot Push protocol ceiling.
     ///
@@ -995,16 +1016,24 @@ impl ServerConfig {
     /// constructors now take `NonZeroUsize`, so the zero is rejected here with
     /// a named-field error instead. A `0` `shutdown_timeout_secs` makes the
     /// graceful drain time out immediately, abandoning in-flight push
-    /// notifications, so it is rejected rather than silently skipping the drain.
-    /// A `0` `max_concurrent_event_processing` would silently force sequential
-    /// event processing, while an oversized value would panic in
-    /// `Semaphore::new` at startup, so the field is range-checked here. Each
-    /// error names the offending config field.
+    /// notifications, while an unbounded value hangs shutdown; both ends are
+    /// range-checked. `dedup_retention_secs` is capped to keep replay state
+    /// short-lived as Marmot Push requires. A `0`
+    /// `max_concurrent_event_processing` would silently force sequential event
+    /// processing, while an oversized value would panic in `Semaphore::new` at
+    /// startup, so the field is range-checked here. Each error names the
+    /// offending config field.
     fn validate(&self) -> std::result::Result<(), config::ConfigError> {
         if self.shutdown_timeout_secs == 0 {
             return Err(config::ConfigError::Message(
                 "server.shutdown_timeout_secs must be greater than 0; a value of 0 makes graceful shutdown time out immediately and abandon in-flight push notifications".to_string(),
             ));
+        }
+
+        if self.shutdown_timeout_secs > MAX_SHUTDOWN_TIMEOUT_SECS {
+            return Err(config::ConfigError::Message(format!(
+                "server.shutdown_timeout_secs must be at most {MAX_SHUTDOWN_TIMEOUT_SECS} seconds"
+            )));
         }
 
         let zero_checked_fields = [
@@ -1033,6 +1062,12 @@ impl ServerConfig {
                     "{field} must be greater than 0"
                 )));
             }
+        }
+
+        if self.dedup_retention_secs > MAX_DEDUP_RETENTION_SECS {
+            return Err(config::ConfigError::Message(format!(
+                "server.dedup_retention_secs must be at most {MAX_DEDUP_RETENTION_SECS} seconds"
+            )));
         }
 
         for (field, value, maximum) in [
@@ -2818,6 +2853,73 @@ mod tests {
         let config = from_test_env(&[("TRANSPONDER_SERVER_SHUTDOWN_TIMEOUT_SECS", "1")]).unwrap();
 
         assert_eq!(config.server.shutdown_timeout_secs, 1);
+    }
+
+    #[test]
+    fn test_oversized_shutdown_timeout_rejected_from_file_and_env() {
+        for value in [301_u64, u64::MAX] {
+            let value_str = value.to_string();
+            let error = from_test_env(&[("TRANSPONDER_SERVER_SHUTDOWN_TIMEOUT_SECS", &value_str)])
+                .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("server.shutdown_timeout_secs"),
+                "expected error to name `server.shutdown_timeout_secs`, got: {message}"
+            );
+            assert!(
+                message.contains("at most 300"),
+                "expected `at most 300`, got: {message}"
+            );
+        }
+
+        let file = create_temp_config("[server]\nshutdown_timeout_secs = 301\n");
+        let error = load_with_test_env(file.path(), &[]).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("server.shutdown_timeout_secs"),
+            "{message}"
+        );
+        assert!(message.contains("at most 300"), "{message}");
+    }
+
+    #[test]
+    fn test_shutdown_timeout_upper_bound_accepted() {
+        let config = from_test_env(&[("TRANSPONDER_SERVER_SHUTDOWN_TIMEOUT_SECS", "300")]).unwrap();
+        assert_eq!(config.server.shutdown_timeout_secs, 300);
+    }
+
+    #[test]
+    fn test_oversized_dedup_retention_rejected_from_file_and_env() {
+        for value in [3601_u64, u64::MAX] {
+            let value_str = value.to_string();
+            let error = from_test_env(&[("TRANSPONDER_SERVER_DEDUP_RETENTION_SECS", &value_str)])
+                .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("server.dedup_retention_secs"),
+                "expected error to name `server.dedup_retention_secs`, got: {message}"
+            );
+            assert!(
+                message.contains("at most 3600"),
+                "expected `at most 3600`, got: {message}"
+            );
+        }
+
+        let file = create_temp_config("[server]\ndedup_retention_secs = 3601\n");
+        let error = load_with_test_env(file.path(), &[]).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("server.dedup_retention_secs"), "{message}");
+        assert!(message.contains("at most 3600"), "{message}");
+    }
+
+    #[test]
+    fn test_dedup_retention_boundaries_accepted() {
+        for value in [1_u64, 3600] {
+            let value_str = value.to_string();
+            let config =
+                from_test_env(&[("TRANSPONDER_SERVER_DEDUP_RETENTION_SECS", &value_str)]).unwrap();
+            assert_eq!(config.server.dedup_retention_secs, value);
+        }
     }
 
     #[test]

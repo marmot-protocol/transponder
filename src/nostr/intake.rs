@@ -20,11 +20,12 @@ use lru::LruCache;
 use nostr_sdk::error::Error;
 use nostr_sdk::prelude::*;
 use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::debug;
 
 use super::client::{BoxedFuture, MAX_RELAY_MESSAGE_LEN};
 use super::relays::{Connection, Relays};
+use crate::defaults::MAX_INTAKE_VERIFY_CONCURRENCY;
 use crate::metrics::Metrics;
 
 /// Gift wraps waiting for the event loop. When the queue is full, relays are
@@ -46,6 +47,13 @@ const MAX_TAG_VALUES: usize = 2_000;
 /// once, before any unwrap work.
 const SEEN_EVENT_IDS: NonZeroUsize = NonZeroUsize::new(35_000).unwrap();
 
+fn verify_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(2, MAX_INTAKE_VERIFY_CONCURRENCY)
+}
+
 /// WebSocket transport that queues new gift wraps for the event loop and passes
 /// on to nostr-sdk only the messages it needs.
 #[derive(Debug, Clone)]
@@ -54,6 +62,7 @@ pub(super) struct RelayIntake {
     server_pubkey: PublicKey,
     relays: Relays,
     seen: Arc<Mutex<LruCache<EventId, ()>>>,
+    verify_permits: Arc<Semaphore>,
     events: mpsc::Sender<Event>,
     metrics: Metrics,
 }
@@ -72,6 +81,7 @@ impl RelayIntake {
             server_pubkey,
             relays,
             seen: Arc::new(Mutex::new(LruCache::new(SEEN_EVENT_IDS))),
+            verify_permits: Arc::new(Semaphore::new(verify_concurrency())),
             events,
             metrics,
         };
@@ -135,14 +145,15 @@ impl RelayIntake {
             // expiration. It logs a message it rejects in full, so it must not see
             // an event it could reject: a relay could write its own text into the
             // logs. An event with an expiration could still expire on the way.
-            RelayMessage::Event { event, .. }
+            RelayMessage::Event { event, .. } => {
                 if event.kind != Kind::InboxRelays
                     || event.pubkey != self.server_pubkey
                     || event.tags.expiration().is_some()
-                    || !is_valid(&event) =>
-            {
-                debug!(relay = %relay_url, "Dropped unexpected relay event");
-                return false;
+                    || self.verify_event(event.into_owned()).await.is_none()
+                {
+                    debug!(relay = %relay_url, "Dropped unexpected relay event");
+                    return false;
+                }
             }
             RelayMessage::EndOfStoredEvents(subscription_id) => {
                 connection.eose(&subscription_id);
@@ -169,13 +180,17 @@ impl RelayIntake {
             self.metrics.record_relay_backlog_event_ignored();
             return;
         }
+        // During shutdown the event loop stops before relays disconnect.
+        if self.events.is_closed() {
+            return;
+        }
         if self.seen().contains(&event.id) {
             return;
         }
-        if !is_valid(&event) {
+        let Some(event) = self.verify_event(event).await else {
             debug!(relay = %connection.relay_url(), "Dropped invalid or expired gift wrap");
             return;
-        }
+        };
 
         // Wait for a slot before remembering the ID. If this relay disconnects
         // while waiting, another relay's copy must still count as new.
@@ -186,12 +201,28 @@ impl RelayIntake {
             slot.send(event);
         }
     }
-}
 
-/// Whether an event is within the tag limit, not expired and correctly signed.
-fn is_valid(event: &Event) -> bool {
-    let tag_values: usize = event.tags.iter().map(Tag::len).sum();
-    tag_values <= MAX_TAG_VALUES && !event.is_expired() && event.verify().is_ok()
+    /// Check cheap structural bounds synchronously, then offload event ID +
+    /// Schnorr signature verification onto Tokio's blocking pool under the
+    /// bounded verification semaphore. Returns `Some(event)` when valid so
+    /// callers avoid cloning large gift wraps.
+    async fn verify_event(&self, event: Event) -> Option<Event> {
+        let tag_values: usize = event.tags.iter().map(Tag::len).sum();
+        if tag_values > MAX_TAG_VALUES || event.is_expired() {
+            return None;
+        }
+        let permit = Arc::clone(&self.verify_permits)
+            .acquire_owned()
+            .await
+            .expect("verify semaphore is never closed");
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            event.verify().is_ok().then_some(event)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
 }
 
 impl WebSocketTransport for RelayIntake {
@@ -337,67 +368,149 @@ mod tests {
         assert_eq!(counter_value(&intake.metrics, ignored, &[]), 2.0);
     }
 
-    #[tokio::test]
-    async fn a_full_queue_slows_the_relay_down_and_loses_nothing() {
-        let (intake, mut events) = test_intake();
-        let (connection, id) = subscribe_live(&intake, "relay").await;
-        let mut sent = Vec::new();
-        for index in 0..EVENT_QUEUE_SIZE {
-            let event = gift_wrap(&index.to_string());
-            intake
-                .receive(&connection, &event_message(&id, &event))
-                .await;
+    /// Waker backed by a `Notify` so manual-poll tests can wait deterministically
+    /// for a `spawn_blocking` wakeup without sleeping or spinning.
+    struct NotifyWaker(tokio::sync::Notify);
+
+    impl std::task::Wake for NotifyWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    /// Poll `fut` once with a fresh `NotifyWaker` so wakeups from an earlier
+    /// poll cannot satisfy a later `notified().await`.
+    fn poll_once<F: Future + Unpin>(fut: &mut F) -> (std::task::Poll<F::Output>, Arc<NotifyWaker>) {
+        let waker = Arc::new(NotifyWaker(tokio::sync::Notify::new()));
+        let std_waker = std::task::Waker::from(Arc::clone(&waker));
+        let mut cx = std::task::Context::from_waker(&std_waker);
+        (std::pin::Pin::new(fut).poll(&mut cx), waker)
+    }
+
+    fn single_blocking_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    struct BlockingPoolBlocker {
+        release_tx: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl BlockingPoolBlocker {
+        async fn occupy() -> Self {
+            let started = Arc::new(tokio::sync::Notify::new());
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let started_clone = Arc::clone(&started);
+            let task = tokio::task::spawn_blocking(move || {
+                started_clone.notify_one();
+                let _ = release_rx.blocking_recv();
+            });
+            started.notified().await;
+            Self { release_tx, task }
+        }
+
+        async fn release(self) {
+            self.release_tx.send(()).unwrap();
+            self.task.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_full_queue_slows_the_relay_down_and_loses_nothing() {
+        let runtime = single_blocking_thread_runtime();
+        runtime.block_on(async {
+            let (intake, mut events) = test_intake();
+            let (connection, id) = subscribe_live(&intake, "relay").await;
+            let mut sent = Vec::new();
+            for index in 0..EVENT_QUEUE_SIZE {
+                let event = gift_wrap(&index.to_string());
+                intake
+                    .receive(&connection, &event_message(&id, &event))
+                    .await;
+                sent.push(event.id);
+            }
+
+            let event = gift_wrap("one more");
+            let message = event_message(&id, &event);
             sent.push(event.id);
-        }
+            let mut receiving = Box::pin(intake.receive(&connection, &message));
+            // Poll 1: occupy the blocking pool so `verify_event` cannot finish
+            // before its `JoinHandle` registers `wake`.
+            let blocker = BlockingPoolBlocker::occupy().await;
+            let (poll, wake) = poll_once(&mut receiving);
+            assert_pending!(poll);
+            blocker.release().await;
+            // Wait for signature verification to finish on the blocking pool.
+            wake.0.notified().await;
+            // Poll 2: verification completes and `receive` parks on the full queue.
+            assert_pending!(
+                poll_once(&mut receiving).0,
+                "the relay must wait for a free slot"
+            );
 
-        let event = gift_wrap("one more");
-        let message = event_message(&id, &event);
-        sent.push(event.id);
-        let mut receiving = task::spawn(intake.receive(&connection, &message));
-        assert_pending!(receiving.poll(), "the relay must wait for a free slot");
-
-        let mut taken = vec![events.recv().await.unwrap().id];
-        assert!(!assert_ready!(receiving.poll()));
-        taken.extend(queued(&mut events));
-        assert_eq!(taken, sent);
+            let mut taken = vec![events.recv().await.unwrap().id];
+            assert!(!assert_ready!(poll_once(&mut receiving).0));
+            taken.extend(queued(&mut events));
+            assert_eq!(taken, sent);
+        });
     }
 
-    #[tokio::test]
-    async fn a_relay_lost_while_waiting_for_a_slot_does_not_hide_the_event() {
-        let (intake, mut events) = test_intake();
-        let (lost, lost_id) = subscribe_live(&intake, "lost").await;
-        let (healthy, healthy_id) = subscribe_live(&intake, "healthy").await;
-        for index in 0..EVENT_QUEUE_SIZE {
-            let event = gift_wrap(&index.to_string());
+    #[test]
+    fn a_relay_lost_while_waiting_for_a_slot_does_not_hide_the_event() {
+        let runtime = single_blocking_thread_runtime();
+        runtime.block_on(async {
+            let (intake, mut events) = test_intake();
+            let (lost, lost_id) = subscribe_live(&intake, "lost").await;
+            let (healthy, healthy_id) = subscribe_live(&intake, "healthy").await;
+            for index in 0..EVENT_QUEUE_SIZE {
+                let event = gift_wrap(&index.to_string());
+                intake
+                    .receive(&healthy, &event_message(&healthy_id, &event))
+                    .await;
+            }
+
+            // nostr-sdk drops the read loop when a relay disconnects.
+            let trigger = gift_wrap("trigger");
+            let message = event_message(&lost_id, &trigger);
+            let mut receiving = Box::pin(intake.receive(&lost, &message));
+            // Advance past blocking signature verification deterministically so
+            // the future is parked specifically on `self.events.reserve().await`.
+            let blocker = BlockingPoolBlocker::occupy().await;
+            let (poll, wake) = poll_once(&mut receiving);
+            assert_pending!(poll);
+            blocker.release().await;
+            wake.0.notified().await;
+            assert_pending!(poll_once(&mut receiving).0);
+            drop(receiving);
+
+            queued(&mut events);
             intake
-                .receive(&healthy, &event_message(&healthy_id, &event))
+                .receive(&healthy, &event_message(&healthy_id, &trigger))
                 .await;
-        }
-
-        // nostr-sdk drops the read loop when a relay disconnects.
-        let trigger = gift_wrap("trigger");
-        let message = event_message(&lost_id, &trigger);
-        let mut receiving = task::spawn(intake.receive(&lost, &message));
-        assert_pending!(receiving.poll());
-        drop(receiving);
-
-        queued(&mut events);
-        intake
-            .receive(&healthy, &event_message(&healthy_id, &trigger))
-            .await;
-        assert_eq!(queued(&mut events), [trigger.id]);
+            assert_eq!(queued(&mut events), [trigger.id]);
+        });
     }
 
-    #[tokio::test]
-    async fn relays_are_still_read_after_the_event_loop_stops() {
-        // Shutdown stops the event loop first and disconnects relays last.
-        let (intake, events) = test_intake();
-        let (connection, id) = subscribe_live(&intake, "relay").await;
-        drop(events);
+    #[test]
+    fn relays_are_still_read_after_the_event_loop_stops() {
+        // Shutdown stops the event loop first and disconnects relays last; late
+        // gift wraps must drop immediately without consuming blocking-pool work.
+        let runtime = single_blocking_thread_runtime();
+        runtime.block_on(async {
+            let (intake, events) = test_intake();
+            let (connection, id) = subscribe_live(&intake, "relay").await;
+            drop(events);
 
-        let message = event_message(&id, &gift_wrap("late"));
-        let mut receiving = task::spawn(intake.receive(&connection, &message));
-        assert!(!assert_ready!(receiving.poll()));
+            let blocker = BlockingPoolBlocker::occupy().await;
+            let message = event_message(&id, &gift_wrap("late"));
+            let mut receiving = task::spawn(intake.receive(&connection, &message));
+            assert!(!assert_ready!(receiving.poll()));
+            blocker.release().await;
+        });
     }
 
     #[tokio::test]
@@ -451,6 +564,75 @@ mod tests {
                 .await;
         }
         assert_eq!(queued(&mut events), [largest.id]);
+    }
+
+    #[test]
+    fn signature_verification_runs_on_the_blocking_pool_after_cheap_checks() {
+        let runtime = single_blocking_thread_runtime();
+
+        runtime.block_on(async {
+            let server = Keys::generate();
+            let (intake, mut events) = test_intake_for(&server);
+            let (connection, id) = subscribe_live(&intake, "relay").await;
+            let connection = Arc::new(connection);
+
+            // Occupy the runtime's only blocking thread.
+            let blocker = BlockingPoolBlocker::occupy().await;
+
+            // Cheap structural checks (expiry and tag limit) must reject without
+            // waiting on the blocking pool.
+            let expired = EventBuilder::new(Kind::GiftWrap, "expired")
+                .tag(Tag::expiration(Timestamp::from_secs(1)))
+                .finalize(&Keys::generate())
+                .unwrap();
+            let too_many_tags = EventBuilder::new(Kind::GiftWrap, "")
+                .tag(Tag::parse(vec!["a"; MAX_TAG_VALUES + 1]).unwrap())
+                .finalize(&Keys::generate())
+                .unwrap();
+            for rejected in [&expired, &too_many_tags] {
+                let passed_on = intake
+                    .receive(&connection, &event_message(&id, rejected))
+                    .await;
+                assert!(!passed_on);
+            }
+            assert_eq!(queued(&mut events), []);
+
+            // Valid gift wrap and kind 10050 verification must wait for the
+            // blocking pool instead of running Schnorr verification on the worker.
+            let valid_wrap = gift_wrap("live");
+            let wrap_msg = event_message(&id, &valid_wrap);
+            let inbox_list = EventBuilder::new(Kind::InboxRelays, "")
+                .finalize(&server)
+                .unwrap();
+            let inbox_msg = event_message(&id, &inbox_list);
+
+            let intake_wrap = intake.clone();
+            let conn_wrap = connection.clone();
+            let wrap_task =
+                tokio::spawn(async move { intake_wrap.receive(&conn_wrap, &wrap_msg).await });
+
+            let intake_inbox = intake.clone();
+            let conn_inbox = connection.clone();
+            let inbox_task =
+                tokio::spawn(async move { intake_inbox.receive(&conn_inbox, &inbox_msg).await });
+
+            let sibling_done = tokio::spawn(async { 99usize }).await.unwrap();
+            assert_eq!(sibling_done, 99);
+            assert!(
+                !wrap_task.is_finished(),
+                "gift-wrap verify() must run on the blocking pool"
+            );
+            assert!(
+                !inbox_task.is_finished(),
+                "kind 10050 verify() must run on the blocking pool"
+            );
+
+            blocker.release().await;
+
+            assert!(!wrap_task.await.unwrap());
+            assert!(inbox_task.await.unwrap());
+            assert_eq!(queued(&mut events), [valid_wrap.id]);
+        });
     }
 
     #[tokio::test]
