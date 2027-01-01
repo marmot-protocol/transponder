@@ -32,8 +32,9 @@ use regex::Regex;
 ///   tokens shorter than 64 hex chars are still caught in request URLs.
 /// - Relay URLs and authenticated HTTP(S) URLs run before FCM tokens, bearer
 ///   credentials, and `nsec` keys so a greedy token pattern cannot consume an
-///   adjacent `ws(s)://` or `http(s)://` scheme and expose its host. Relay URLs
-///   also run before `.onion` so an onion relay URL is redacted as a whole.
+///   adjacent `ws(s)://` or `http(s)://` scheme and expose a relay host or
+///   HTTP(S) credentials. Relay URLs also run before `.onion` so an onion relay
+///   URL is redacted as a whole.
 /// - Every pattern here requires at least one character outside
 ///   `[A-Za-z0-9_.:-]` (`/`, whitespace, or `@`), so none of them can match
 ///   inside and fracture an FCM registration token.
@@ -55,8 +56,10 @@ static PRE_FCM_REDACTIONS: LazyLock<[(Regex, &'static str); 4]> = LazyLock::new(
             "[REDACTED-RELAY-URL]",
         ),
         (
-            Regex::new(r#"(?i)(https?)://[^@\s/?#"'\\]+@"#)
-                .expect("static redaction regex is valid"),
+            // Keep apostrophes (valid unencoded URL userinfo per RFC 3986 /
+            // WHATWG) and allow greedy matching through any unescaped `@` in
+            // raw passwords up to the final authority `@`.
+            Regex::new(r#"(?i)(https?)://[^\s/?#"\\]+@"#).expect("static redaction regex is valid"),
             "$1://[REDACTED]@",
         ),
     ]
@@ -129,8 +132,12 @@ pub(crate) fn redact(input: &str) -> Cow<'_, str> {
 
 fn apply_patterns(output: &mut Cow<'_, str>, patterns: &[(Regex, &'static str)]) {
     for (pattern, replacement) in patterns {
-        if let Cow::Owned(redacted) = pattern.replace_all(output, *replacement) {
-            *output = Cow::Owned(redacted);
+        // Gate `replace_all` behind `is_match`: replacements that expand
+        // captures (`$1`) allocate capture slots inside `captures_iter` even
+        // when the pattern does not match, which would break zero-allocation
+        // passthrough on clean strings.
+        if pattern.is_match(output) {
+            *output = Cow::Owned(pattern.replace_all(output, *replacement).into_owned());
         }
     }
 }
@@ -285,6 +292,27 @@ mod tests {
             output,
             "proxy http://[REDACTED]@proxy.internal:8080/path refused"
         );
+
+        // Apostrophes are valid unencoded URL userinfo and must not bypass redaction.
+        let apostrophe_auth = "https://alice:don'tshare@proxy.example/";
+        let output = redact(apostrophe_auth);
+        assert!(!output.contains("don'tshare"));
+        assert_eq!(output, "https://[REDACTED]@proxy.example/");
+
+        // Unescaped `@` inside a raw password must be consumed up to the final `@`.
+        let at_in_password = "proxy http://user:p@ss@proxy.internal refused";
+        let output = redact(at_in_password);
+        assert!(!output.contains("p@ss"));
+        assert!(!output.contains("ss@"));
+        assert_eq!(output, "proxy http://[REDACTED]@proxy.internal refused");
+
+        // An adjacent FCM token must not consume `https:` and leave credentials exposed.
+        let fcm = format!("{}:APA91{}", "fzd".repeat(12), "AbC_-.123".repeat(8));
+        let adjacent_http = format!("{fcm}https://user:s3cr3t@proxy.example/");
+        let output = redact(&adjacent_http);
+        assert!(!output.contains("s3cr3t"));
+        assert!(!output.contains(&fcm));
+        assert_eq!(output, "[REDACTED-FCM]//[REDACTED]@proxy.example/");
 
         // Onion host behind authenticated HTTPS URL is also redacted.
         let onion_auth = "GET https://user:s3cr3t@vwxyz234abcdefgh.onion/path failed";

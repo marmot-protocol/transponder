@@ -188,9 +188,9 @@ fn is_first_party_target(target: &str) -> bool {
 /// identity-bearing metadata (`server_name`, `user`, and non-allowlisted typed
 /// contexts such as `Os`/`Device`/`Runtime`) and mechanically redacts
 /// secret-shaped substrings (see [`crate::redaction`]) from the event culprit,
-/// transaction, message, log-entry fields, exceptions and stacktrace locals,
-/// thread metadata and stacktraces, breadcrumbs, request fields, tags,
-/// allowlisted contexts (`Other` and `Trace`), and extra values.
+/// transaction, message, log-entry fields, exception types and values, thread
+/// names, stack-frame locals, breadcrumbs, request fields, tags, allowlisted
+/// contexts (`Other` and `Trace`), and extra values.
 ///
 /// The redaction is a backstop, not the primary guarantee: first-party sites
 /// still must never put secrets in `error!`/`panic!`/`expect`/`unwrap` messages
