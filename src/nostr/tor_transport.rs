@@ -1,49 +1,28 @@
 //! Direct embedded-Arti WebSocket transport. No local DNS or SOCKS listener is
-//! involved in onion connections. ClearNet uses the SDK's default transport.
+//! involved in onion connections. ClearNet uses [`ClearnetTransport`], sharing
+//! its WebSocket framing limits and cached TLS configuration.
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arti_client::config::{CfgPath, TorClientConfigBuilder};
 use arti_client::{BootstrapBehavior, TorClient};
-use async_wsocket::Message;
 use futures::future::BoxFuture;
-use futures::{Sink, StreamExt};
 use nostr_sdk::error::Error;
 use nostr_sdk::prelude::{RelayUrl, Url};
-use nostr_sdk::transport::websocket::{
-    DefaultWebsocketTransport, WebSocketSink, WebSocketStream, WebSocketTransport,
-};
+use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OnceCell, watch};
-use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http::HeaderValue};
-use tokio_tungstenite::{Connector, client_async_tls_with_config};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tor_rtcompat::tokio::TokioRustlsRuntime;
 
+use super::transport::{ClearnetTransport, OnionHost, classify_onion_host, transport_error};
 use crate::config::RelayConfig;
-use crate::nostr::client::MAX_RELAY_MESSAGE_LEN;
-
-/// What nostr-sdk's own transport sends, so onion relays see the same client as
-/// ClearNet relays do.
-const USER_AGENT: &str = "nostr-sdk/0.45.7";
-
-/// WebSocket limits for onion relays, sized like the SDK's relay message
-/// limit so an oversized message is refused while it is being read rather
-/// than buffered up to tungstenite's 64 MiB default first.
-fn websocket_config() -> tungstenite::protocol::WebSocketConfig {
-    tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(MAX_RELAY_MESSAGE_LEN))
-        .max_frame_size(Some(MAX_RELAY_MESSAGE_LEN))
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
@@ -53,19 +32,11 @@ enum Route {
 
 fn route_url(url: &Url, onions: &BTreeSet<RelayUrl>) -> Result<Route, ()> {
     let relay = RelayUrl::parse(url.as_str()).map_err(|_| ())?;
-    if !relay.is_onion() {
-        return Ok(Route::Direct);
+    match classify_onion_host((&relay).into()) {
+        OnionHost::NotOnion => Ok(Route::Direct),
+        OnionHost::Canonical if onions.contains(&relay) => Ok(Route::Tor),
+        OnionHost::Canonical | OnionHost::NonCanonical => Err(()),
     }
-    if onions.contains(&relay) {
-        Ok(Route::Tor)
-    } else {
-        Err(())
-    }
-}
-
-// Never retain arbitrary upstream errors: they can embed destination identities.
-fn transport_error(reason: &'static str) -> Error {
-    Error::transport(io::Error::other(reason))
 }
 
 trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -211,6 +182,7 @@ impl TorConnector for ArtiConnector {
 /// Routes configured onions through one lazily initialized embedded Arti client.
 pub(super) struct TorTransport {
     onions: BTreeSet<RelayUrl>,
+    direct: ClearnetTransport,
     connector: Arc<dyn TorConnector>,
     shutdown: CancellationToken,
 }
@@ -225,11 +197,17 @@ impl fmt::Debug for TorTransport {
 
 impl TorTransport {
     /// Create a transport without starting Arti or touching its state directories.
-    pub(super) fn new(config: &RelayConfig) -> Result<Self, Error> {
+    pub(super) fn new(config: &RelayConfig, direct: ClearnetTransport) -> Result<Self, Error> {
         let onions = config
             .onion
             .iter()
-            .map(|url| RelayUrl::parse(url))
+            .map(|url| {
+                let relay = RelayUrl::parse(url).map_err(|_| ())?;
+                if classify_onion_host((&relay).into()) != OnionHost::Canonical {
+                    return Err(());
+                }
+                Ok(relay)
+            })
             .collect::<Result<_, _>>()
             .map_err(|_| transport_error("Invalid configured onion relay"))?;
         let shutdown = CancellationToken::new();
@@ -240,6 +218,7 @@ impl TorTransport {
         });
         Ok(Self {
             onions,
+            direct,
             connector,
             shutdown,
         })
@@ -265,7 +244,7 @@ impl WebSocketTransport for TorTransport {
             match route_url(url, &self.onions)
                 .map_err(|_| transport_error("Unconfigured onion relay"))?
             {
-                Route::Direct => return DefaultWebsocketTransport.connect(url, proxy).await,
+                Route::Direct => return self.direct.connect(url, proxy).await,
                 Route::Tor => {}
             }
             if proxy.is_some() {
@@ -281,105 +260,22 @@ impl WebSocketTransport for TorTransport {
                 .ok_or_else(|| transport_error("Missing onion port"))?;
             // Passing the hostname to Arti is essential: never resolve it locally.
             let stream = self.connector.connect(host, port).await?;
-            // rustls deprecates `ring` (no post-quantum key exchange); it is still the
-            // chosen provider so the build stays off aws-lc-rs. Behaviour is unchanged.
-            #[allow(deprecated)]
-            let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| transport_error("Tor WebSocket TLS configuration failed"))?
-            .with_root_certificates(rustls::RootCertStore::from_iter(
-                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-            ))
-            .with_no_client_auth();
-            let mut request = url
-                .as_str()
-                .into_client_request()
-                .map_err(|_| transport_error("Invalid onion WebSocket request"))?;
-            request
-                .headers_mut()
-                .insert("user-agent", HeaderValue::from_static(USER_AGENT));
-            let (socket, _) = client_async_tls_with_config(
-                request,
-                stream,
-                Some(websocket_config()),
-                Some(Connector::Rustls(Arc::new(tls_config))),
-            )
-            .await
-            .map_err(|_| transport_error("Onion WebSocket handshake failed"))?;
-            let (tx, rx) = socket.split();
-            let tx: WebSocketSink = Box::pin(MessageSink(tx));
-            let rx: WebSocketStream = Box::pin(rx.map(|message| {
-                message
-                    .map_err(|_| transport_error("Onion WebSocket receive failed"))
-                    .and_then(from_native_message)
-            }));
-            Ok((tx, rx))
+            self.direct.handshake(url, stream).await
         })
-    }
-}
-
-fn from_native_message(message: tungstenite::Message) -> Result<Message, Error> {
-    Ok(match message {
-        tungstenite::Message::Text(text) => Message::Text(text.to_string()),
-        tungstenite::Message::Binary(bytes) => Message::Binary(bytes.to_vec()),
-        tungstenite::Message::Ping(bytes) => Message::Ping(bytes.to_vec()),
-        tungstenite::Message::Pong(bytes) => Message::Pong(bytes.to_vec()),
-        tungstenite::Message::Close(frame) => Message::Close(frame.map(Into::into)),
-        tungstenite::Message::Frame(_) => {
-            return Err(transport_error("Unexpected raw WebSocket frame"));
-        }
-    })
-}
-
-// Avoid SinkExt::sink_map_err: SDK upstream documents a panic in that adapter.
-struct MessageSink<S>(S);
-impl<S: Sink<tungstenite::Message> + Unpin + Send> Sink<Message> for MessageSink<S> {
-    type Error = Error;
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        Pin::new(&mut self.0)
-            .poll_ready(cx)
-            .map_err(|_| transport_error("Onion WebSocket send failed"))
-    }
-    fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Error> {
-        Pin::new(&mut self.0)
-            .start_send(item.into())
-            .map_err(|_| transport_error("Onion WebSocket send failed"))
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        Pin::new(&mut self.0)
-            .poll_flush(cx)
-            .map_err(|_| transport_error("Onion WebSocket flush failed"))
-    }
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        Pin::new(&mut self.0)
-            .poll_close(cx)
-            .map_err(|_| transport_error("Onion WebSocket close failed"))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::transport::USER_AGENT;
     use super::*;
-    use futures::SinkExt;
+    use crate::nostr::client::MAX_RELAY_MESSAGE_LEN;
+    use async_wsocket::Message;
+    use futures::{SinkExt, StreamExt};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, DuplexStream};
-
-    #[test]
-    fn onion_websocket_limits_match_the_relay_message_limit() {
-        let config = websocket_config();
-        assert_eq!(config.max_message_size, Some(MAX_RELAY_MESSAGE_LEN));
-        assert_eq!(config.max_frame_size, Some(MAX_RELAY_MESSAGE_LEN));
-    }
-
-    #[test]
-    fn user_agent_names_the_locked_sdk_version() {
-        let version = USER_AGENT.strip_prefix("nostr-sdk/").unwrap();
-        let locked = format!("name = \"nostr-sdk\"\nversion = \"{version}\"\n");
-        assert!(include_str!("../../Cargo.lock").contains(&locked));
-    }
+    use tokio_tungstenite::tungstenite;
 
     #[derive(Debug)]
     struct FakeConnector {
@@ -418,6 +314,7 @@ mod tests {
         });
         let transport = TorTransport {
             onions: BTreeSet::from([RelayUrl::parse(url.as_str()).unwrap()]),
+            direct: ClearnetTransport::new(),
             connector: connector.clone(),
             shutdown: CancellationToken::new(),
         };
@@ -436,6 +333,55 @@ mod tests {
     fn unconfigured_onion_fails_closed() {
         let url = Url::parse("ws://unexpected.onion").unwrap();
         assert!(route_url(&url, &BTreeSet::new()).is_err());
+    }
+
+    #[test]
+    fn rooted_and_non_canonical_onion_urls_fail_closed_in_routing() {
+        let canonical = RelayUrl::parse("wss://example.onion").unwrap();
+        let rooted = RelayUrl::parse("wss://example.onion.").unwrap();
+        let onions = BTreeSet::from([canonical, rooted]);
+        for raw in [
+            "wss://example.onion.",
+            "wss://EXAMPLE.ONION.",
+            "ws://Example.Onion..",
+            "wss://onion",
+            "wss://onion.",
+            "wss://.onion",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(
+                route_url(&url, &onions),
+                Err(()),
+                "{raw} must fail closed and never route directly"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_route_rejects_oversized_messages_at_the_transport_layer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let (transport, connector) = fake_transport(&url, None);
+        let server = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(io).await.unwrap();
+            let oversized = "x".repeat(MAX_RELAY_MESSAGE_LEN + 1);
+            let _ = socket
+                .send(tungstenite::Message::Text(oversized.into()))
+                .await;
+            // Hold the connection open until the client rejects and drops it.
+            let _ = socket.next().await;
+        });
+        let (tx, mut rx) = transport.connect(&url, None).await.unwrap();
+        let err = rx
+            .next()
+            .await
+            .expect("stream must yield a transport error, not EOF")
+            .unwrap_err();
+        assert_eq!(err.to_string(), "WebSocket receive failed");
+        assert_eq!(connector.calls.load(Ordering::SeqCst), 0);
+        drop((tx, rx));
+        server.await.unwrap();
     }
 
     #[test]
@@ -485,6 +431,8 @@ mod tests {
             rx.next().await.unwrap().unwrap(),
             Message::Close(_)
         ));
+        // Plain ws:// onion connections never initialize rustls TLS config.
+        assert!(format!("{:?}", transport.direct).contains("tls_initialized: false"));
         server.await.unwrap();
     }
 
@@ -516,7 +464,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wss_requires_tls_over_the_tor_stream() {
+    async fn wss_requires_tls_over_the_tor_stream_and_shares_cached_config_with_clearnet() {
         let url = Url::parse("wss://example.onion").unwrap();
         let (client_io, mut server_io) = tokio::io::duplex(4096);
         let (transport, _) = fake_transport(&url, Some(client_io));
@@ -529,6 +477,20 @@ mod tests {
         });
         assert!(transport.connect(&url, None).await.is_err());
         server.await.unwrap();
+
+        assert!(format!("{:?}", transport.direct).contains("tls_initialized: true"));
+        let tokio_tungstenite::Connector::Rustls(tor_tls) =
+            transport.direct.connector_for(&url).unwrap()
+        else {
+            panic!("wss:// onion must use rustls");
+        };
+        let clearnet_url = Url::parse("wss://relay.example.com").unwrap();
+        let tokio_tungstenite::Connector::Rustls(clearnet_tls) =
+            transport.direct.connector_for(&clearnet_url).unwrap()
+        else {
+            panic!("wss:// ClearNet must use rustls");
+        };
+        assert!(Arc::ptr_eq(&tor_tls, &clearnet_tls));
     }
 
     #[tokio::test]
@@ -749,29 +711,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[test]
-    fn inbound_websocket_messages_preserve_text_pong_and_close_reason() {
-        assert_eq!(
-            from_native_message(tungstenite::Message::Text("event".into())).unwrap(),
-            Message::Text("event".into())
-        );
-        assert_eq!(
-            from_native_message(tungstenite::Message::Pong(vec![1].into())).unwrap(),
-            Message::Pong(vec![1])
-        );
-        let close = tungstenite::protocol::CloseFrame {
-            code: tungstenite::protocol::frame::coding::CloseCode::Normal,
-            reason: "done".into(),
-        };
-        assert_eq!(
-            from_native_message(tungstenite::Message::Close(Some(close))).unwrap(),
-            Message::Close(Some(async_wsocket::message::CloseFrame {
-                code: 1000,
-                reason: "done".into()
-            }))
-        );
-    }
-
     #[tokio::test]
     async fn unknown_onion_is_rejected_before_any_dial() {
         let configured = Url::parse("ws://example.onion").unwrap();
@@ -782,71 +721,24 @@ mod tests {
     }
 
     #[test]
-    fn raw_frames_are_rejected_without_panicking() {
-        let frame = tungstenite::protocol::frame::Frame::message(
-            Vec::<u8>::new(),
-            tungstenite::protocol::frame::coding::OpCode::Data(
-                tungstenite::protocol::frame::coding::Data::Binary,
-            ),
-            true,
-        );
-        assert!(from_native_message(tungstenite::Message::Frame(frame)).is_err());
-    }
-
-    #[test]
-    fn invalid_relay_schemes_are_rejected() {
+    fn invalid_and_rooted_onion_configs_are_rejected() {
         let url = Url::parse("https://example.onion").unwrap();
         assert!(route_url(&url, &BTreeSet::new()).is_err());
-        let config: RelayConfig = serde_json::from_value(serde_json::json!({
-            "onion": ["not a relay URL"],
-        }))
-        .unwrap();
-        assert!(TorTransport::new(&config).is_err());
-    }
-
-    struct FailingSink;
-    impl Sink<tungstenite::Message> for FailingSink {
-        type Error = io::Error;
-        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-            Poll::Ready(Err(io::Error::other("sensitive destination.onion")))
+        for bad in [
+            "not a relay URL",
+            "wss://example.onion.",
+            "wss://EXAMPLE.ONION.",
+            "wss://relay.example.com",
+        ] {
+            let config: RelayConfig = serde_json::from_value(serde_json::json!({
+                "onion": [bad],
+            }))
+            .unwrap();
+            assert!(
+                TorTransport::new(&config, ClearnetTransport::new()).is_err(),
+                "{bad} must be rejected by TorTransport::new"
+            );
         }
-        fn start_send(self: Pin<&mut Self>, _: tungstenite::Message) -> Result<(), io::Error> {
-            Err(io::Error::other("sensitive destination.onion"))
-        }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-            Poll::Ready(Err(io::Error::other("sensitive destination.onion")))
-        }
-        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-            Poll::Ready(Err(io::Error::other("sensitive destination.onion")))
-        }
-    }
-
-    #[tokio::test]
-    async fn sink_errors_never_expose_upstream_destinations() {
-        let mut sink = MessageSink(FailingSink);
-        let messages = [
-            futures::future::poll_fn(|cx| Pin::new(&mut sink).poll_ready(cx))
-                .await
-                .unwrap_err()
-                .to_string(),
-            Pin::new(&mut sink)
-                .start_send(Message::Text("event".into()))
-                .unwrap_err()
-                .to_string(),
-            futures::future::poll_fn(|cx| Pin::new(&mut sink).poll_flush(cx))
-                .await
-                .unwrap_err()
-                .to_string(),
-            futures::future::poll_fn(|cx| Pin::new(&mut sink).poll_close(cx))
-                .await
-                .unwrap_err()
-                .to_string(),
-        ];
-        assert!(
-            messages
-                .iter()
-                .all(|message| !message.contains("destination.onion"))
-        );
     }
 
     #[tokio::test]

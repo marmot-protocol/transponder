@@ -8,13 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nostr_sdk::prelude::*;
-use nostr_sdk::transport::websocket::{DefaultWebsocketTransport, WebSocketTransport};
+use nostr_sdk::transport::websocket::WebSocketTransport;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{info, warn};
 
 use super::intake::RelayIntake;
 use super::relays::Relays;
+use super::transport::{ClearnetTransport, OnionHost, classify_onion_host};
 use crate::config::RelayConfig;
 use crate::defaults::NIP59_TIMESTAMP_TWEAK_WINDOW_SECS;
 use crate::error::{Error, Result};
@@ -89,20 +90,20 @@ impl RelayClient {
         let relay_urls = parse_relay_urls(&config)?;
 
         #[cfg(feature = "tor")]
-        let tor_transport = if config.onion.is_empty() {
-            None
+        let (tor_transport, transport): (
+            Option<Arc<super::tor_transport::TorTransport>>,
+            Arc<dyn WebSocketTransport>,
+        ) = if config.onion.is_empty() {
+            (None, Arc::new(ClearnetTransport::new()))
         } else {
-            Some(Arc::new(
-                super::tor_transport::TorTransport::new(&config)
+            let tor = Arc::new(
+                super::tor_transport::TorTransport::new(&config, ClearnetTransport::new())
                     .map_err(|_| Error::Nostr("Failed to configure embedded Tor".into()))?,
-            ))
+            );
+            (Some(tor.clone()), tor)
         };
-        let transport: Arc<dyn WebSocketTransport> = Arc::new(DefaultWebsocketTransport);
-        #[cfg(feature = "tor")]
-        let transport = match &tor_transport {
-            Some(tor_transport) => tor_transport.clone() as Arc<dyn WebSocketTransport>,
-            None => transport,
-        };
+        #[cfg(not(feature = "tor"))]
+        let transport: Arc<dyn WebSocketTransport> = Arc::new(ClearnetTransport::new());
         let relays = Relays::new(relay_urls.iter().cloned(), config.max_reconnect_attempts);
         let (intake, events) = RelayIntake::new(
             transport,
@@ -324,7 +325,7 @@ fn parse_clearnet_relay_url(
     allow_unencrypted: bool,
 ) -> std::result::Result<RelayUrl, String> {
     let relay_url = parse_relay_url(url)?;
-    if relay_url.is_onion() {
+    if classify_onion_host((&relay_url).into()) != OnionHost::NotOnion {
         return Err("must not have a .onion host; configure it under relays.onion".into());
     }
     if !relay_url.scheme().is_secure() {
@@ -341,13 +342,18 @@ fn parse_clearnet_relay_url(
 
 /// Parse an entry of `relays.onion`. The error says what is wrong with it.
 ///
-/// A relay with another host would be connected to without Tor.
+/// A relay with another host would be connected to without Tor. A `.onion` host
+/// with a trailing DNS root dot (`.onion.`) is also rejected so it cannot be
+/// misclassified or passed to Arti in non-canonical form.
 fn parse_onion_relay_url(url: &str) -> std::result::Result<RelayUrl, String> {
     let relay_url = parse_relay_url(url)?;
-    if !relay_url.is_onion() {
-        return Err("must have a .onion host".into());
+    match classify_onion_host((&relay_url).into()) {
+        OnionHost::Canonical => Ok(relay_url),
+        OnionHost::NonCanonical => {
+            Err("must have a canonical .onion host without a trailing dot".into())
+        }
+        OnionHost::NotOnion => Err("must have a .onion host".into()),
     }
-    Ok(relay_url)
 }
 
 /// Parse any relay address. The server publishes it for everyone to see, and the
@@ -649,6 +655,11 @@ mod tests {
             ("wss://", "is not a valid ws://"),
             ("ws://private.example.com", "must use wss://; set relays."),
             ("wss://private.onion", "must not have a .onion host"),
+            ("wss://private.onion.", "must not have a .onion host"),
+            ("wss://PRIVATE.ONION.", "must not have a .onion host"),
+            ("wss://Private.Onion..", "must not have a .onion host"),
+            ("wss://onion", "must not have a .onion host"),
+            ("wss://onion.", "must not have a .onion host"),
             // The inbox relay list would show it to everyone.
             ("wss://private@relay.example.com", "must not have a user"),
             ("wss://:private@relay.example.com", "must not have a user"),
@@ -658,9 +669,121 @@ mod tests {
             config.allow_unencrypted_clearnet_relays = false;
             let error = parse_relay_urls(&config).unwrap_err().to_string();
             let expected = format!("Nostr error: Entry 2 of relays.clearnet {problem}");
-            assert!(error.starts_with(&expected), "{error}");
-            assert!(!error.contains("private"), "{error}");
+            assert!(error.starts_with(&expected), "{url}: {error}");
+            assert!(!error.to_ascii_lowercase().contains("private"), "{error}");
         }
+    }
+
+    #[test]
+    fn rooted_and_non_canonical_onion_urls_are_rejected_everywhere() {
+        for url in [
+            "wss://private.onion.",
+            "wss://PRIVATE.ONION.",
+            "ws://Private.Onion..",
+            "wss://onion",
+            "wss://onion.",
+            "wss://.onion",
+        ] {
+            let clearnet_err = parse_clearnet_relay_url(url, true).unwrap_err();
+            assert!(
+                clearnet_err.contains("must not have a .onion host"),
+                "{url}: {clearnet_err}"
+            );
+            assert!(!clearnet_err.to_ascii_lowercase().contains("private"));
+
+            let onion_err = parse_onion_relay_url(url).unwrap_err();
+            assert!(onion_err.contains(".onion"), "{url}: {onion_err}");
+            assert!(!onion_err.to_ascii_lowercase().contains("private"));
+        }
+    }
+
+    #[tokio::test]
+    async fn clearnet_rejects_oversized_relay_messages_at_the_transport_layer() {
+        use futures::{SinkExt, StreamExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut config = test_relay_config(vec![url]);
+        config.reconnect_interval_secs = 60;
+        let (client, mut events) = test_client(config).await;
+        let server_pubkey = client.keys.public_key();
+        let oversized_sent = Arc::new(tokio::sync::Notify::new());
+        let wait_oversized = oversized_sent.clone();
+
+        let server = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.unwrap();
+            let mut socket = async_wsocket::native::accept_async(io).await.unwrap();
+            // Wait for the client's REQ (skipping nostr-sdk's initial Ping).
+            let req = loop {
+                match socket.next().await.unwrap().unwrap() {
+                    async_wsocket::native::Message::Text(text) => break text,
+                    async_wsocket::native::Message::Ping(payload) => {
+                        socket
+                            .send(async_wsocket::native::Message::Pong(payload))
+                            .await
+                            .unwrap();
+                    }
+                    other => panic!("unexpected frame before REQ: {other:?}"),
+                }
+            };
+            let parsed: Vec<serde_json::Value> = serde_json::from_str(&req).unwrap();
+            let sub_id = parsed[1].as_str().unwrap().to_owned();
+            socket
+                .send(async_wsocket::native::Message::Text(
+                    format!(r#"["EOSE","{sub_id}"]"#).into(),
+                ))
+                .await
+                .unwrap();
+
+            // Send a frame one byte above MAX_RELAY_MESSAGE_LEN. A bounded
+            // WebSocket transport must reject it during read and drop the
+            // connection before RelayIntake ever sees the text.
+            let oversized = "x".repeat(MAX_RELAY_MESSAGE_LEN + 1);
+            let _ = socket
+                .send(async_wsocket::native::Message::Text(oversized.into()))
+                .await;
+            oversized_sent.notify_one();
+
+            // Also send a valid gift wrap on the same connection. If the
+            // transport did not reject the oversized frame, the connection
+            // stays alive and this event reaches `events`.
+            let follow_up = gift_wrap(server_pubkey, Duration::ZERO);
+            let msg = RelayMessage::event(SubscriptionId::new(sub_id), follow_up).as_json();
+            let _ = socket
+                .send(async_wsocket::native::Message::Text(msg.into()))
+                .await;
+            // Keep the server half open until the client closes or times out.
+            let _ = timeout(Duration::from_secs(5), socket.next()).await;
+        });
+
+        let log = LogCapture::start(tracing::Level::DEBUG);
+        while_subscribed(&client, async {
+            wait_oversized.notified().await;
+            // Either the connection drops (bounded transport rejected it) or
+            // the follow-up event arrives on the still-open connection.
+            tokio::select! {
+                _ = client.relays.wait_for(|counts| counts.connected() == 0) => {}
+                event = events.recv() => {
+                    panic!(
+                        "oversized frame did not close the ClearNet transport; \
+                         follow-up event arrived on the same connection: {event:?}"
+                    );
+                }
+            }
+        })
+        .await;
+
+        assert!(
+            events.try_recv().is_err(),
+            "connection should have closed on the oversized frame before any follow-up event"
+        );
+        let logs = log.text();
+        assert!(
+            !logs.contains("Dropped oversized relay message"),
+            "oversized message reached RelayIntake instead of failing at the WebSocket transport:\n{logs}"
+        );
+        client.disconnect().await;
+        server.await.unwrap();
     }
 
     #[cfg(feature = "tor")]
@@ -671,14 +794,22 @@ mod tests {
             ("private.onion", "is not a valid ws://"),
             // It would be connected to without Tor (#122).
             ("wss://private.example.com", "must have a .onion host"),
+            (
+                "wss://private.onion.",
+                "must have a canonical .onion host without a trailing dot",
+            ),
+            (
+                "wss://PRIVATE.ONION.",
+                "must have a canonical .onion host without a trailing dot",
+            ),
             ("ws://user:private@example.onion", "must not have a user"),
         ] {
             let mut config = test_relay_config(vec!["wss://relay.example.com".into()]);
             config.onion = vec!["ws://example.onion:8080".into(), url.into()];
             let error = parse_relay_urls(&config).unwrap_err().to_string();
             let expected = format!("Nostr error: Entry 2 of relays.onion {problem}");
-            assert!(error.starts_with(&expected), "{error}");
-            assert!(!error.contains("private"), "{error}");
+            assert!(error.starts_with(&expected), "{url}: {error}");
+            assert!(!error.to_ascii_lowercase().contains("private"), "{error}");
         }
     }
 
