@@ -6,7 +6,7 @@ use std::sync::Once;
 use std::time::{Duration, SystemTime};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tracing::{debug, trace, warn};
@@ -22,6 +22,12 @@ use crate::push::retry::{SendAttemptResult, TemporaryFailure};
 
 /// FCM OAuth2 token endpoint.
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+/// Allowed Google OAuth2 host for service-account token exchange.
+const OAUTH_TOKEN_HOST: &str = "oauth2.googleapis.com";
+
+/// Allowed path on [`OAUTH_TOKEN_HOST`] for service-account token exchange.
+const OAUTH_TOKEN_PATH: &str = "/token";
 
 /// FCM OAuth2 scope.
 const FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
@@ -75,22 +81,52 @@ struct TokenResponse {
     expires_in: Option<u64>,
 }
 
-/// Return how long an FCM OAuth token should stay cached.
+/// Return how long an FCM OAuth token should stay cached, or `None` if the
+/// provider reports an already-expired (`0`) lifetime.
 ///
 /// Use the provider-reported lifetime as an upper bound. Prefer a 60s expiry
 /// margin and a 30s cache lifetime, reducing the margin for short-lived tokens
 /// instead of extending their lifetime. The shared cache separately schedules
 /// proactive refresh before this local eviction deadline.
 #[must_use]
-fn token_cache_lifetime(expires_in: Option<u64>) -> Duration {
-    expires_in
-        .map(|seconds| {
+fn token_cache_lifetime(expires_in: Option<u64>) -> Option<Duration> {
+    match expires_in {
+        Some(0) => None,
+        Some(seconds) => Some(
             Duration::from_secs(seconds.saturating_sub(TOKEN_REFRESH_SAFETY_MARGIN_SECS))
                 .max(TOKEN_LIFETIME_MIN)
                 .min(TOKEN_LIFETIME_MAX)
-                .min(Duration::from_secs(seconds))
-        })
-        .unwrap_or(TOKEN_LIFETIME)
+                .min(Duration::from_secs(seconds)),
+        ),
+        None => Some(TOKEN_LIFETIME),
+    }
+}
+
+/// Validate and normalize the service account's `token_uri`.
+///
+/// Accepts an empty string (defaulting to [`OAUTH_TOKEN_URL`]) or the
+/// canonical Google OAuth2 token endpoint over HTTPS with no userinfo,
+/// non-default port, query, or fragment. Never includes `raw` in the error
+/// message in case a secret was pasted into the field.
+fn validate_token_uri(raw: &str) -> Result<String> {
+    if raw.is_empty() {
+        return Ok(OAUTH_TOKEN_URL.to_string());
+    }
+    if let Ok(url) = reqwest::Url::parse(raw)
+        && url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str() == Some(OAUTH_TOKEN_HOST)
+        && url.port().is_none()
+        && url.path() == OAUTH_TOKEN_PATH
+        && url.query().is_none()
+        && url.fragment().is_none()
+    {
+        return Ok(url.into());
+    }
+    Err(Error::Fcm(
+        "Invalid FCM token_uri: must be https://oauth2.googleapis.com/token (or empty)".to_string(),
+    ))
 }
 
 /// FCM message payload.
@@ -233,19 +269,15 @@ impl FcmTokenGenerator {
         account: ServiceAccount,
         encoding_key: EncodingKey,
         metrics: Metrics,
-    ) -> Self {
-        let token_uri = if account.token_uri.is_empty() {
-            OAUTH_TOKEN_URL.to_string()
-        } else {
-            account.token_uri
-        };
-        Self {
+    ) -> Result<Self> {
+        let token_uri = validate_token_uri(&account.token_uri)?;
+        Ok(Self {
             http_client,
             client_email: account.client_email,
             token_uri,
             encoding_key,
             metrics,
-        }
+        })
     }
 }
 
@@ -298,19 +330,25 @@ impl AuthTokenGenerator for FcmTokenGenerator {
                         error,
                     )));
                 }
-                Err(
-                    crate::push::BoundedJsonBodyError::TooLarge
-                    | crate::push::BoundedJsonBodyError::Parse,
-                ) => {
-                    return Err(temporary_oauth_error(TemporaryFailure {
-                        status: Some(StatusCode::OK),
-                        retry_after: None,
-                        error: "the answer holds no usable token".to_string(),
-                    }));
+                Err(crate::push::BoundedJsonBodyError::TooLarge) => {
+                    return Err(TokenAcquisitionError::permanent(Error::Fcm(
+                        "OAuth token response exceeded the size cap".to_string(),
+                    )));
+                }
+                Err(crate::push::BoundedJsonBodyError::Parse) => {
+                    return Err(TokenAcquisitionError::permanent(Error::Fcm(
+                        "OAuth token response was malformed JSON".to_string(),
+                    )));
                 }
             };
 
-        let ttl = token_cache_lifetime(token_response.expires_in);
+        let Some(ttl) = token_cache_lifetime(token_response.expires_in)
+            .filter(|_| !token_response.access_token.is_empty())
+        else {
+            return Err(TokenAcquisitionError::permanent(Error::Fcm(
+                "OAuth token response held an unusable or already-expired token".to_string(),
+            )));
+        };
 
         self.metrics.record_auth_token_refresh("fcm_oauth");
 
@@ -343,9 +381,9 @@ impl FcmClient {
     /// # Errors
     ///
     /// Returns an error if the file cannot be read or holds no service account
-    /// with a key that can sign, or if the project ID cannot be one. It names
-    /// the setting and not its value, because someone may have put the content
-    /// of the file there.
+    /// with a key that can sign, or if the project ID or `token_uri` is
+    /// invalid. It names the setting and not its value, because someone may
+    /// have put the content of the file there.
     pub async fn new(config: &FcmConfig, metrics: Metrics) -> Result<Self> {
         let json = tokio::fs::read_to_string(&config.service_account_path).await;
         // The raw JSON and parsed private-key string are zeroizing; the
@@ -391,7 +429,7 @@ impl FcmClient {
         let send_url = format!("https://fcm.googleapis.com/v1/projects/{project_id}/messages:send");
         let http_client = crate::push::http_client_builder().build()?;
         let generator =
-            FcmTokenGenerator::new(http_client.clone(), account, encoding_key, metrics.clone());
+            FcmTokenGenerator::new(http_client.clone(), account, encoding_key, metrics.clone())?;
 
         Ok(Self {
             http_client,
@@ -594,6 +632,7 @@ mod tests {
     use std::path::Path;
 
     use jsonwebtoken::{DecodingKey, Validation, decode};
+    use reqwest::StatusCode;
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -625,8 +664,10 @@ iwIDAQAB
     }
 
     async fn client_signing_in_at(token_uri: &str) -> FcmClient {
-        let account = service_account_file(token_uri);
-        client_with_account_file(account.path()).await.unwrap()
+        let account = service_account_file("");
+        let mut client = client_with_account_file(account.path()).await.unwrap();
+        client.token_cache.generator_mut().token_uri = token_uri.to_string();
+        client
     }
 
     /// A Google that answers the sign-in like this and takes every push, and a
@@ -719,8 +760,46 @@ iwIDAQAB
             serde_json::from_value(account).unwrap(),
             EncodingKey::from_secret(b""),
             Metrics::new(),
-        );
+        )
+        .unwrap();
         assert_eq!(generator.token_uri, "https://oauth2.googleapis.com/token");
+    }
+
+    #[test]
+    fn validate_token_uri_allows_only_google_oauth_over_https() {
+        for valid in [
+            "",
+            "https://oauth2.googleapis.com/token",
+            "https://OAUTH2.GOOGLEAPIS.COM/token",
+            "https://oauth2.googleapis.com:443/token",
+        ] {
+            assert_eq!(
+                validate_token_uri(valid).unwrap(),
+                "https://oauth2.googleapis.com/token",
+                "{valid:?}"
+            );
+        }
+
+        for invalid in [
+            "http://oauth2.googleapis.com/token",
+            "http://127.0.0.1:8080/token",
+            "https://evil.example/token",
+            "https://oauth2.googleapis.com.evil.example/token",
+            "https://sub.oauth2.googleapis.com/token",
+            "https://user:pass@oauth2.googleapis.com/token",
+            "https://user@oauth2.googleapis.com/token",
+            "https://oauth2.googleapis.com:8443/token",
+            "https://oauth2.googleapis.com/other",
+            "https://oauth2.googleapis.com/token?x=1",
+            "https://oauth2.googleapis.com/token#frag",
+            "not-a-url",
+            "   ",
+        ] {
+            let error = validate_token_uri(invalid).unwrap_err().to_string();
+            assert!(error.contains("token_uri"), "{invalid:?}: {error}");
+            assert!(!error.contains("pass"), "{invalid:?}: {error}");
+            assert!(!error.contains("evil.example"), "{invalid:?}: {error}");
+        }
     }
 
     #[test]
@@ -733,60 +812,66 @@ iwIDAQAB
             (Some(60), 30),
             (Some(30), 30),
             (Some(10), 10),
-            (Some(0), 0),
             // Google does not have to say when it expires.
             (None, 3000),
             (Some(u64::MAX), 3600),
         ] {
             let used_for = Duration::from_secs(used_for);
-            assert_eq!(token_cache_lifetime(expires_in), used_for, "{expires_in:?}");
+            assert_eq!(
+                token_cache_lifetime(expires_in),
+                Some(used_for),
+                "{expires_in:?}"
+            );
         }
+        assert_eq!(token_cache_lifetime(Some(0)), None);
     }
 
     #[tokio::test]
-    async fn an_expired_access_token_is_not_used_again() {
-        let (google, client) = google(access_token(0)).await;
-
-        for _ in 0..2 {
-            client.send("device-token", Instant::now()).await;
-        }
-
-        let requests = google.received_requests().await.unwrap();
-        let paths: Vec<_> = requests.iter().map(|request| request.url.path()).collect();
-        assert_eq!(paths, ["/token", "/send", "/token", "/send"]);
-    }
-
-    #[tokio::test]
-    async fn a_push_is_sent_again_if_the_sign_in_may_work_later() {
+    async fn an_unusable_oauth_success_body_is_a_permanent_failure() {
         let body = |body: &str| ResponseTemplate::new(200).set_body_string(body);
         // This one is refused rather than read to its end (#154).
         let padding = "A".repeat(MAX_OAUTH_BODY_BYTES);
         let too_long = format!(r#"{{"access_token":"{padding}"}}"#);
-        let unavailable = ResponseTemplate::new(503).insert_header("retry-after", "30");
-        for (answer, status, retry_after, error) in [
-            (unavailable, 503, Some(30), "503 Service Unavailable"),
-            (
-                body(&too_long),
-                200,
-                None,
-                "the answer holds no usable token",
-            ),
-            (body("{}"), 200, None, "the answer holds no usable token"),
+        let empty_token = ResponseTemplate::new(200)
+            .set_body_json(json!({ "access_token": "", "expires_in": 3600 }));
+        for (answer, expected) in [
+            (body(&too_long), "exceeded the size cap"),
+            (body("{}"), "malformed JSON"),
+            (access_token(0), "unusable"),
+            (empty_token, "unusable"),
         ] {
-            let (_google, client) = google(answer).await;
+            let (google, client) = google(answer).await;
 
-            let result = client.send("device-token", Instant::now()).await;
-
-            let expected = TemporaryFailure {
-                status: StatusCode::from_u16(status).ok(),
-                retry_after: retry_after.map(Duration::from_secs),
-                error: format!("OAuth token request failed: {error}"),
-            };
-            assert!(
-                matches!(&result, SendAttemptResult::Retriable(failure) if *failure == expected),
-                "{expected:?}: {result:?}"
-            );
+            for _ in 0..2 {
+                let result = client.send("device-token", Instant::now()).await;
+                assert!(
+                    matches!(&result, SendAttemptResult::Permanent(Error::Fcm(msg)) if msg.contains(expected)),
+                    "{expected}: {result:?}"
+                );
+            }
+            // Permanent mint failures coalesce during cooldown and never hit /send.
+            let requests = google.received_requests().await.unwrap();
+            let paths: Vec<_> = requests.iter().map(|request| request.url.path()).collect();
+            assert_eq!(paths, ["/token"], "{expected}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_push_is_sent_again_if_the_sign_in_may_work_later() {
+        let unavailable = ResponseTemplate::new(503).insert_header("retry-after", "30");
+        let (_google, client) = google(unavailable).await;
+
+        let result = client.send("device-token", Instant::now()).await;
+
+        let expected = TemporaryFailure {
+            status: Some(StatusCode::SERVICE_UNAVAILABLE),
+            retry_after: Some(Duration::from_secs(30)),
+            error: "OAuth token request failed: 503 Service Unavailable".to_string(),
+        };
+        assert!(
+            matches!(&result, SendAttemptResult::Retriable(failure) if *failure == expected),
+            "{expected:?}: {result:?}"
+        );
     }
 
     #[tokio::test]
@@ -1012,17 +1097,22 @@ iwIDAQAB
         let mut public_key: Value = serde_json::from_str(&account).unwrap();
         public_key["private_key"] = SERVICE_ACCOUNT_PUBLIC_KEY.into();
         let public_key = file_with(&public_key.to_string());
+        let bad_token_uri = service_account_file("https://evil.example/token");
         for (path, expected) in [
             // The account itself instead of its path.
             (Path::new(&account), "Failed to read"),
             (encoded_twice.path(), "holds no service account"),
             (public_key.path(), "Failed to sign"),
+            (bad_token_uri.path(), "token_uri"),
         ] {
             let error = client_with_account_file(path).await.err().unwrap();
             let error = error.to_string();
             assert!(error.contains(expected), "{error}");
-            assert!(error.contains("fcm.service_account_path"), "{error}");
+            if path != bad_token_uri.path() {
+                assert!(error.contains("fcm.service_account_path"), "{error}");
+            }
             assert!(!error.contains("KEY-----"), "{error}");
+            assert!(!error.contains("evil.example"), "{error}");
         }
     }
 

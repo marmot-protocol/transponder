@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::transponder;
 use nostr_sdk::local_relay::MockRelay;
 use nostr_sdk::prelude::*;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdout};
 use tokio::time::{sleep, timeout};
@@ -166,10 +166,21 @@ async fn start_sending_a_push(mut command: Command) -> SendingServer {
         "project_id": "test-project",
         "private_key": include_str!("../src/push/fixtures/service_account_key.txt"),
         "client_email": "test@example.com",
-        "token_uri": format!("http://{}", google.local_addr().unwrap()),
+        "token_uri": "",
     });
     std::fs::write(account.path(), account_json.to_string()).unwrap();
     let health_address = format!("127.0.0.1:{}", free_port());
+    let proxy_url = format!("http://{}", google.local_addr().unwrap());
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        command.env_remove(var);
+    }
     command.envs([
         ("TRANSPONDER_SERVER_PRIVATE_KEY", server_key),
         (
@@ -187,6 +198,7 @@ async fn start_sending_a_push(mut command: Command) -> SendingServer {
             account.path().to_str().unwrap(),
         ),
         ("TRANSPONDER_HEALTH_BIND_ADDRESS", &health_address),
+        ("HTTPS_PROXY", &proxy_url),
     ]);
     let server = Server::start(command);
 
@@ -200,7 +212,22 @@ async fn start_sending_a_push(mut command: Command) -> SendingServer {
     let gift_wrap = wrap_again(&gift_wrap, &Keys::parse(server_key).unwrap());
     assert!(relay.notify_event(gift_wrap));
     let sign_in = timeout(Duration::from_secs(30), google.accept()).await;
-    let (google, _) = sign_in.expect("the server should sign in").unwrap();
+    let (mut google, _) = sign_in.expect("the server should sign in").unwrap();
+    let mut connect_request = Vec::new();
+    let mut buf = [0u8; 256];
+    while !connect_request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = timeout(Duration::from_secs(5), google.read(&mut buf))
+            .await
+            .expect("the server should send CONNECT")
+            .unwrap();
+        assert!(n > 0, "unexpected EOF before CONNECT headers");
+        connect_request.extend_from_slice(&buf[..n]);
+    }
+    let connect_request = String::from_utf8_lossy(&connect_request);
+    assert!(
+        connect_request.starts_with("CONNECT oauth2.googleapis.com:443 "),
+        "{connect_request}"
+    );
     SendingServer {
         server,
         health_url,
@@ -231,11 +258,10 @@ async fn the_server_sends_the_push_for_a_trigger_even_if_it_has_to_stop() {
     server
         .wait_until_logged("Initiating graceful shutdown")
         .await;
-    // This Google does not let the server sign in. Otherwise the push would go out
-    // to the real FCM.
+    // Reject the proxy tunnel so the sign-in finishes without reaching Google.
     let answer = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n";
     sending.google.write_all(answer).await.unwrap();
-    server.wait_until_logged("400 Bad Request").await;
+    server.wait_until_logged("OAuth token request failed").await;
 
     let status = server.wait_until_stopped().await;
     assert!(status.success(), "{status}");

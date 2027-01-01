@@ -30,6 +30,25 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest wait for a provider request, including the connection.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Idle time before TCP keep-alive probes check whether a provider socket is
+/// still alive.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(15);
+
+/// Interval between HTTP/2 PING frames on idle provider connections.
+///
+/// Kept well below common NAT/firewall idle timeouts (60–300s) so silent
+/// middlebox drops are detected before the next push burst stalls on a
+/// half-open pooled connection.
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Wait for an HTTP/2 PING acknowledgement before dropping a dead pooled
+/// connection.
+///
+/// `HTTP2_KEEP_ALIVE_INTERVAL + HTTP2_KEEP_ALIVE_TIMEOUT` exceeds
+/// [`REQUEST_TIMEOUT`], so active stalled requests still fail on the request
+/// timeout while idle half-open sockets are evicted in the background.
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Maximum number of bytes read from a provider error response before JSON
 /// parsing.
 ///
@@ -83,11 +102,24 @@ pub(crate) enum BoundedJsonBodyError {
     Parse,
 }
 
-/// Start building a provider's HTTP client with the timeouts both share.
+/// Start building a provider's HTTP client with the shared timeouts,
+/// keep-alive probes, and transport hardening.
+///
+/// Redirects and automatic `Referer` headers are disabled so bearer
+/// credentials, POST payloads, and APNs device-token paths cannot leak across
+/// redirects. Production builds enforce HTTPS-only requests; unit tests allow
+/// loopback HTTP mock servers.
 fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
+        .tcp_keepalive(Some(TCP_KEEPALIVE))
+        .http2_keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
+        .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+        .http2_keep_alive_while_idle(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .https_only(cfg!(not(test)))
 }
 
 /// Read at most `max_bytes` of a response body and deserialize the bounded
@@ -168,9 +200,10 @@ mod tests {
     use super::*;
     use crate::test_support::{mock_apns, mock_fcm};
     use serde::Deserialize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
-    use wiremock::matchers::{any, method};
+    use wiremock::matchers::{any, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -348,5 +381,137 @@ mod tests {
         let (iat, exp) = auth_jwt_iat_exp(5, 3600);
         assert_eq!(iat, 0);
         assert_eq!(exp, 3600);
+    }
+
+    #[tokio::test]
+    async fn http_client_does_not_follow_redirects() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/redirected"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = http_client_builder().build().unwrap();
+
+        for (endpoint, status) in [("/307", 307u16), ("/308", 308u16)] {
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("location", format!("{}/redirected", server.uri())),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let response = client
+                .post(format!("{}{endpoint}", server.uri()))
+                .header("authorization", "bearer secret")
+                .body("payload")
+                .send()
+                .await
+                .unwrap();
+
+            assert_eq!(response.status().as_u16(), status);
+        }
+    }
+
+    /// Minimal HTTP/2 frame reader/responder used to prove idle keep-alive PINGs
+    /// evict dead pooled connections before the next push burst stalls.
+    async fn read_h2_frame(stream: &mut tokio::net::TcpStream) -> std::io::Result<(u8, u8, u32)> {
+        let mut header = [0u8; 9];
+        stream.read_exact(&mut header).await?;
+        let len = ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | (header[2] as usize);
+        let frame_type = header[3];
+        let flags = header[4];
+        let stream_id =
+            u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await?;
+        Ok((frame_type, flags, stream_id))
+    }
+
+    async fn serve_one_h2_ok(stream: &mut tokio::net::TcpStream) {
+        // Server SETTINGS frame (empty).
+        stream
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut preface = [0u8; 24];
+        stream.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+        loop {
+            let (frame_type, flags, stream_id) = read_h2_frame(stream).await.unwrap();
+            if frame_type == 4 && (flags & 1) == 0 {
+                // SETTINGS ACK.
+                stream
+                    .write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+            } else if frame_type == 1 {
+                // HEADERS :status=200 (HPACK static index 8 => 0x88), END_STREAM | END_HEADERS.
+                let mut resp = [0, 0, 1, 1, 5, 0, 0, 0, 0, 0x88];
+                resp[5..9].copy_from_slice(&stream_id.to_be_bytes());
+                stream.write_all(&resp).await.unwrap();
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_http2_keep_alive_evicts_half_open_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/push", listener.local_addr().unwrap());
+        let client = http_client_builder()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+
+        let (first_resp, mut conn1) = tokio::join!(client.post(&url).send(), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            serve_one_h2_ok(&mut stream).await;
+            stream
+        });
+        assert_eq!(first_resp.unwrap().status(), reqwest::StatusCode::OK);
+
+        // Simulate a silent NAT/firewall drop on the idle connection: read frames
+        // from conn1 without ever sending a PING ACK.
+        tokio::time::pause();
+        let ping_seen = timeout(HTTP2_KEEP_ALIVE_INTERVAL + Duration::from_secs(5), async {
+            loop {
+                let (frame_type, flags, stream_id) = read_h2_frame(&mut conn1).await.unwrap();
+                if frame_type == 6 && flags == 0 && stream_id == 0 {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(ping_seen.is_ok(), "idle HTTP/2 connection must send a PING");
+
+        // Wait until the unanswered PING times out and hyper closes conn1.
+        let closed = timeout(HTTP2_KEEP_ALIVE_TIMEOUT + Duration::from_secs(5), async {
+            let mut buf = [0u8; 64];
+            while conn1.read(&mut buf).await.unwrap_or(0) > 0 {}
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "unanswered HTTP/2 keep-alive PING must close the dead connection"
+        );
+        tokio::time::resume();
+
+        // Next request must open a fresh TCP connection rather than stalling on conn1.
+        let (second_resp, _conn2) = timeout(Duration::from_secs(5), async {
+            tokio::join!(client.post(&url).send(), async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                serve_one_h2_ok(&mut stream).await;
+                stream
+            })
+        })
+        .await
+        .expect("second request must open a fresh connection instead of stalling");
+        assert_eq!(second_resp.unwrap().status(), reqwest::StatusCode::OK);
     }
 }
