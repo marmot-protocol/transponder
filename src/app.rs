@@ -24,7 +24,7 @@ use crate::shutdown::{force_quit_on_next_signal, stop_signal};
 /// How often [`clean_up`] does its work.
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// First retry delay after a kind 10050 inbox relay list reached no relay.
+/// First retry delay after a kind 10050 publish fails on a relay.
 const INBOX_RELAY_PUBLISH_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Upper bound on the kind 10050 publication retry delay.
 const INBOX_RELAY_PUBLISH_RETRY_MAX_DELAY: Duration = Duration::from_secs(30 * 60);
@@ -104,6 +104,15 @@ async fn run_relays(relay_client: Arc<RelayClient>) -> Result<Infallible> {
         .context("Failed to connect to relays")?;
     info!("Transponder running");
 
+    // Warn once after the startup grace window if all ClearNet or all Tor
+    // relays are still down, without delaying kind 10050 publication to relays
+    // that are already connected.
+    let slow_relays = {
+        let relay_client = relay_client.clone();
+        async move { relay_client.wait_for_slow_relays().await }
+    };
+    let _slow_relays = AbortOnDropHandle::new(tokio::spawn(slow_relays));
+
     // This reads what relays answer. If it panics, that must not stop the server,
     // so it has a task of its own.
     let publication =
@@ -113,25 +122,47 @@ async fn run_relays(relay_client: Arc<RelayClient>) -> Result<Infallible> {
     relay_client.stay_subscribed().await
 }
 
-/// Advertise the kind 10050 inbox relay list, retrying with capped backoff
-/// until a relay accepts it.
+/// Advertise the kind 10050 inbox relay list to every configured relay,
+/// waiting for late-connecting relays and retrying per-relay failures with
+/// capped exponential backoff until all configured relays have confirmed the
+/// current list.
 ///
-/// Clients without a relay hint route triggers by this list, so a list that
-/// no relay accepted at startup must not wait for the next restart. Only the
-/// first failure is reported at `ERROR` (and so to GlitchTip).
+/// Clients without a relay hint route triggers by this list, so slow or
+/// initially offline relays (such as Tor `.onion` relays) must still receive
+/// it once they connect. Only each relay's first failure is reported at
+/// `ERROR` (and so to GlitchTip).
 async fn publish_inbox_relays_with_retry(relay_client: Arc<RelayClient>, initial_delay: Duration) {
-    // One relay is enough for a success, so give the others a chance to get it too.
-    relay_client.wait_for_slow_relays().await;
+    let tasks = relay_client
+        .configured_relays()
+        .into_iter()
+        .map(|relay_url| {
+            publish_inbox_relays_to_relay(relay_client.clone(), relay_url, initial_delay)
+        });
+    futures::future::join_all(tasks).await;
+}
 
+/// Ensure one configured relay holds the current kind 10050 inbox relay list,
+/// waiting on relay connection state without polling and backing off on errors.
+async fn publish_inbox_relays_to_relay(
+    relay_client: Arc<RelayClient>,
+    relay_url: RelayUrl,
+    initial_delay: Duration,
+) {
     let mut delay = initial_delay;
-    for attempt in 1u32.. {
-        match relay_client.publish_inbox_relays().await {
+    let mut attempts = 0u32;
+    loop {
+        relay_client.wait_for_relay_connected(&relay_url).await;
+        match relay_client.publish_inbox_relays_to(&relay_url).await {
             Ok(()) => return,
-            Err(error) if attempt == 1 => {
-                error!(error = %error, "Failed to publish inbox relay list; retrying");
-            }
             Err(error) => {
-                warn!(error = %error, attempt, "Failed to publish inbox relay list; retrying");
+                attempts = attempts.saturating_add(1);
+                if attempts == 1 {
+                    // Omit the relay URL from ERROR logs (forwarded to GlitchTip).
+                    error!(error = %error, "Failed to publish inbox relay list; retrying");
+                } else {
+                    let (relay, attempt) = (&relay_url, attempts);
+                    warn!(%relay, %error, attempt, "Failed to publish inbox relay list; retrying");
+                }
             }
         }
         sleep(delay).await;
@@ -337,6 +368,7 @@ mod tests {
     };
     use crate::test_vectors::apns_trigger;
     use nostr_sdk::local_relay::{LocalRelay, MockRelay};
+    use std::collections::BTreeSet;
     use std::io::Write;
     use tempfile::NamedTempFile;
     use tokio::net::TcpListener;
@@ -555,21 +587,24 @@ mod tests {
 
     #[tokio::test]
     async fn inbox_relay_publication_is_retried() {
-        // A kind 10050 list that no relay accepted at startup must be retried,
-        // or clients that route by it keep using a stale inbox until restart. This
-        // relay refuses every event.
+        // A kind 10050 list that a relay refuses must be retried, or clients
+        // that route by it keep using a stale inbox until restart. Only the
+        // first failure logs ERROR (GlitchTip), without leaking the relay URL;
+        // subsequent retries log WARN.
         let relay = LocalRelay::builder().max_event_size(0).build();
         relay.run().await.unwrap();
-        let config = test_relay_config(vec![relay.url().await.to_string()]);
+        let url = relay.url().await.to_string();
+        let config = test_relay_config(vec![url.clone()]);
         let metrics = Metrics::new();
         let relay_client = RelayClient::new(Keys::generate(), config, metrics.clone());
         let (relay_client, _events) = relay_client.await.unwrap();
         let relay_client = Arc::new(relay_client);
         relay_client.connect().await.unwrap();
 
+        let log = LogCapture::start(tracing::Level::WARN);
         let failures = "transponder_inbox_relay_publish_failed_total";
-        let two_failures = async {
-            while counter_value(&metrics, failures, &[]) < 2.0 {
+        let three_failures = async {
+            while counter_value(&metrics, failures, &[]) < 3.0 {
                 sleep(Duration::from_millis(20)).await;
             }
         };
@@ -577,19 +612,42 @@ mod tests {
             () = publish_inbox_relays_with_retry(relay_client, Duration::from_millis(10)) => {
                 panic!("no relay can have accepted the list")
             }
-            result = timeout(Duration::from_secs(5), two_failures) => {
+            result = timeout(Duration::from_secs(5), three_failures) => {
                 result.expect("a failed publication must be retried");
             }
         }
+
+        let captured = log.text();
+        let error_lines: Vec<&str> = captured
+            .lines()
+            .filter(|line| line.contains("ERROR"))
+            .collect();
+        let warn_lines: Vec<&str> = captured
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .collect();
+        assert_eq!(
+            error_lines.len(),
+            1,
+            "only the first failure may log ERROR:\n{captured}"
+        );
+        assert!(
+            !error_lines[0].contains(&url),
+            "ERROR log must not include the relay URL:\n{}",
+            error_lines[0]
+        );
+        assert!(
+            warn_lines.len() >= 2,
+            "retries after the first failure must log WARN:\n{captured}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_inbox_relay_list_waits_for_relays_that_connect_slowly() {
+    async fn disconnected_relays_wait_for_connection_without_failing_publish() {
         let config = test_relay_config(vec!["wss://relay.example.com".to_string()]);
         let metrics = Metrics::new();
         let relay_client = RelayClient::new(Keys::generate(), config, metrics.clone());
         let (relay_client, _events) = relay_client.await.unwrap();
-        // Each try fails, because no relay ever connects.
         let tries = || {
             let failures = "transponder_inbox_relay_publish_failed_total";
             counter_value(&metrics, failures, &[])
@@ -600,10 +658,10 @@ mod tests {
         );
         let mut publication = tokio_test::task::spawn(publication);
 
-        for (seconds, expected) in [(9, 0.0), (20, 1.0)] {
-            let _ = timeout(Duration::from_secs(seconds), &mut publication).await;
-            assert_eq!(tries(), expected);
-        }
+        // Waiting for a relay that has not connected yet must not poll or record
+        // spurious publish failures.
+        let _ = timeout(Duration::from_secs(120), &mut publication).await;
+        assert_eq!(tries(), 0.0);
     }
 
     #[tokio::test]
@@ -622,7 +680,8 @@ mod tests {
                 sleep(Duration::from_millis(10)).await;
             }
         };
-        // Only the list of inbox relays waits for the other relay, for 10 seconds.
+        // Neither the slow-relay warning nor per-relay kind 10050 publication
+        // blocks subscribing to the healthy relay.
         tokio::select! {
             Err(error) = run_relays(relay_client.clone()) => panic!("{error}"),
             in_time = timeout(Duration::from_secs(8), receiving) => {
@@ -666,6 +725,171 @@ mod tests {
         let again = publish_inbox_relays_with_retry(relay_client, Duration::from_secs(3600));
         let again = timeout(Duration::from_secs(5), again).await;
         again.expect("a list that a relay has must not be retried");
+    }
+
+    #[tokio::test]
+    async fn late_connecting_relay_still_receives_inbox_relay_list() {
+        let relay_a = MockRelay::run().await.unwrap();
+        let url_a = relay_a.url().await;
+        // Reserve a port for Relay B, then release it so Relay B starts down.
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = reserved.local_addr().unwrap().port();
+        let url_b = RelayUrl::parse(&format!("ws://127.0.0.1:{port_b}")).unwrap();
+        drop(reserved);
+
+        let keys = Keys::generate();
+        let mut config = test_relay_config(vec![url_a.to_string(), url_b.to_string()]);
+        config.reconnect_interval_secs = 0;
+        let metrics = Metrics::new();
+        let (relay_client, _events) = RelayClient::new(keys.clone(), config, metrics.clone())
+            .await
+            .unwrap();
+        let relay_client = Arc::new(relay_client);
+        relay_client.connect().await.unwrap();
+
+        let mut publication = tokio::spawn(publish_inbox_relays_with_retry(
+            relay_client.clone(),
+            Duration::from_millis(50),
+        ));
+
+        let observer_a = Client::default();
+        observer_a.add_relay(&url_a).await.unwrap();
+        observer_a.connect().await;
+        let filter = Filter::new()
+            .kind(Kind::Custom(10050))
+            .author(keys.public_key());
+
+        timeout(Duration::from_secs(15), async {
+            while observer_a
+                .fetch_events(filter.clone())
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Relay A must receive kind 10050 while Relay B is still offline");
+
+        // Publication must NOT exit early just because Relay A succeeded, and
+        // waiting for offline Relay B must not record spurious publish failures.
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            !publication.is_finished(),
+            "publication task exited while Relay B had not yet received kind 10050"
+        );
+        assert_eq!(
+            counter_value(
+                &metrics,
+                "transponder_inbox_relay_publish_failed_total",
+                &[]
+            ),
+            0.0,
+            "waiting for an offline relay must not count as a publish failure"
+        );
+
+        // Now bring Relay B online; it must receive kind 10050 even though Relay A
+        // already holds the current list, and then the publication task must exit.
+        let relay_b = LocalRelay::builder().port(port_b).build();
+        relay_b.run().await.unwrap();
+
+        timeout(Duration::from_secs(10), &mut publication)
+            .await
+            .expect("publication task must exit once all configured relays confirm kind 10050")
+            .unwrap();
+
+        let observer_b = Client::default();
+        observer_b.add_relay(&url_b).await.unwrap();
+        observer_b.connect().await;
+        let events_b = observer_b
+            .fetch_events(filter)
+            .timeout(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let newest_b = events_b
+            .iter()
+            .max_by_key(|e| e.created_at)
+            .expect("late-connecting Relay B must receive kind 10050");
+        assert_eq!(
+            BTreeSet::from_iter(nip17::extract_relay_list(newest_b)),
+            BTreeSet::from([url_a, url_b])
+        );
+    }
+
+    #[tokio::test]
+    async fn recovering_relay_receives_inbox_relay_list_after_initial_rejection() {
+        let relay_a = MockRelay::run().await.unwrap();
+        let url_a = relay_a.url().await;
+        // Relay B starts connected but refuses all writes.
+        let refusing_b = LocalRelay::builder().max_event_size(0).build();
+        refusing_b.run().await.unwrap();
+        let url_b = refusing_b.url().await;
+        let port_b = Url::from(url_b.clone()).port().unwrap();
+
+        let keys = Keys::generate();
+        let mut config = test_relay_config(vec![url_a.to_string(), url_b.to_string()]);
+        config.reconnect_interval_secs = 0;
+        let metrics = Metrics::new();
+        let (relay_client, _events) = RelayClient::new(keys.clone(), config, metrics.clone())
+            .await
+            .unwrap();
+        let relay_client = Arc::new(relay_client);
+        relay_client.connect().await.unwrap();
+        relay_client.wait_for_slow_relays().await;
+
+        let mut publication = tokio::spawn(publish_inbox_relays_with_retry(
+            relay_client.clone(),
+            Duration::from_millis(20),
+        ));
+
+        let failures = "transponder_inbox_relay_publish_failed_total";
+        timeout(Duration::from_secs(5), async {
+            while counter_value(&metrics, failures, &[]) < 1.0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("refusing Relay B must record at least one publish failure");
+        assert!(!publication.is_finished());
+
+        // Replace Relay B on the same port with a healthy relay that accepts events.
+        refusing_b.shutdown();
+        drop(refusing_b);
+        timeout(Duration::from_secs(5), async {
+            while TcpListener::bind(("127.0.0.1", port_b)).await.is_err() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("refusing Relay B should release its port after shutdown");
+        let healthy_b = LocalRelay::builder().port(port_b).build();
+        healthy_b.run().await.unwrap();
+
+        timeout(Duration::from_secs(10), &mut publication)
+            .await
+            .expect("publication must finish once Relay B recovers and accepts kind 10050")
+            .unwrap();
+
+        let filter = Filter::new()
+            .kind(Kind::Custom(10050))
+            .author(keys.public_key());
+        let observer_b = Client::default();
+        observer_b.add_relay(&url_b).await.unwrap();
+        observer_b.connect().await;
+        let events_b = observer_b
+            .fetch_events(filter)
+            .timeout(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let newest_b = events_b
+            .iter()
+            .max_by_key(|e| e.created_at)
+            .expect("recovered Relay B must receive kind 10050");
+        assert_eq!(
+            BTreeSet::from_iter(nip17::extract_relay_list(newest_b)),
+            BTreeSet::from([url_a, url_b])
+        );
     }
 
     #[tokio::test]
