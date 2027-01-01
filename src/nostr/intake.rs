@@ -72,6 +72,7 @@ fn verify_concurrency() -> usize {
 pub(super) struct RelayIntake {
     transport: Arc<dyn WebSocketTransport>,
     server_pubkey: PublicKey,
+    server_pubkey_hex: Arc<str>,
     relays: Relays,
     seen: Arc<Mutex<LruCache<EventId, ()>>>,
     verify_permits: Arc<Semaphore>,
@@ -91,6 +92,7 @@ impl RelayIntake {
         let intake = Self {
             transport,
             server_pubkey,
+            server_pubkey_hex: Arc::from(server_pubkey.to_hex()),
             relays,
             seen: Arc::new(Mutex::new(LruCache::new(SEEN_EVENT_IDS))),
             verify_permits: Arc::new(Semaphore::new(verify_concurrency())),
@@ -210,8 +212,8 @@ impl RelayIntake {
         }
         if !event
             .tags
-            .public_keys()
-            .any(|pubkey| pubkey == self.server_pubkey)
+            .iter()
+            .any(|tag| tag.kind() == "p" && tag.content() == Some(self.server_pubkey_hex.as_ref()))
         {
             debug!(relay = %connection.relay_url(), "Dropped off-recipient gift wrap");
             return;
@@ -618,13 +620,25 @@ mod tests {
             let (connection, id) = subscribe_live(&intake, "relay").await;
             let log = LogCapture::start(tracing::Level::DEBUG);
 
+            let server_hex = server.public_key().to_hex();
             let real_trigger = gift_wrap(server.public_key(), "real");
             let missing_p = EventBuilder::new(Kind::GiftWrap, "missing")
                 .finalize(&Keys::generate())
                 .unwrap();
             let other_p = gift_wrap(other.public_key(), "other");
             let uppercase_p = EventBuilder::new(Kind::GiftWrap, "upper")
-                .tag(Tag::parse(["P", &server.public_key().to_hex()]).unwrap())
+                .tag(Tag::parse(["P", &server_hex]).unwrap())
+                .finalize(&Keys::generate())
+                .unwrap();
+            let uppercase_value = EventBuilder::new(Kind::GiftWrap, "upper-hex")
+                .tag(Tag::parse(["p", &server_hex.to_uppercase()]).unwrap())
+                .finalize(&Keys::generate())
+                .unwrap();
+            // `PublicKey::from_hex` (via faster-hex) accepts even-length strings
+            // longer than 64 hex chars by decoding only the first 32 bytes;
+            // intake must enforce exact canonical hex matching instead.
+            let overlong_prefix = EventBuilder::new(Kind::GiftWrap, "overlong")
+                .tag(Tag::parse(["p", &format!("{server_hex}deadbeef")]).unwrap())
                 .finalize(&Keys::generate())
                 .unwrap();
             let malformed_p = EventBuilder::new(Kind::GiftWrap, "malformed")
@@ -641,6 +655,8 @@ mod tests {
                 &missing_p,
                 &other_p,
                 &uppercase_p,
+                &uppercase_value,
+                &overlong_prefix,
                 &malformed_p,
                 &forged_same_id,
             ];
@@ -672,11 +688,24 @@ mod tests {
                 "missing",
                 "other",
                 "upper",
+                "upper-hex",
+                "overlong",
                 "malformed",
                 "not-a-valid-pubkey",
+                &server_hex,
                 &other.public_key().to_hex(),
             ] {
                 assert!(!logs.contains(sensitive), "{sensitive} leaked in:\n{logs}");
+            }
+            for event in rejected {
+                assert!(
+                    !logs.contains(&event.id.to_hex()),
+                    "event id leaked in:\n{logs}"
+                );
+                assert!(
+                    !logs.contains(&event.pubkey.to_hex()),
+                    "sender pubkey leaked in:\n{logs}"
+                );
             }
             blocker.release().await;
 
@@ -765,6 +794,16 @@ mod tests {
             );
             for sensitive in ["48h15m1s", "ancient", &server.public_key().to_hex()] {
                 assert!(!logs.contains(sensitive), "{sensitive} leaked in:\n{logs}");
+            }
+            for event in rejected {
+                assert!(
+                    !logs.contains(&event.id.to_hex()),
+                    "event id leaked in:\n{logs}"
+                );
+                assert!(
+                    !logs.contains(&event.pubkey.to_hex()),
+                    "sender pubkey leaked in:\n{logs}"
+                );
             }
             blocker.release().await;
 
