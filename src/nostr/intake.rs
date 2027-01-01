@@ -25,7 +25,7 @@ use tracing::debug;
 
 use super::client::{BoxedFuture, MAX_RELAY_MESSAGE_LEN};
 use super::relays::{Connection, Relays};
-use crate::defaults::MAX_INTAKE_VERIFY_CONCURRENCY;
+use crate::defaults::{MAX_INTAKE_VERIFY_CONCURRENCY, NIP59_TIMESTAMP_TWEAK_WINDOW_SECS};
 use crate::metrics::Metrics;
 
 /// Gift wraps waiting for the event loop. When the queue is full, relays are
@@ -47,6 +47,18 @@ const MAX_TAG_VALUES: usize = 2_000;
 /// once, before any unwrap work.
 const SEEN_EVENT_IDS: NonZeroUsize = NonZeroUsize::new(35_000).unwrap();
 
+/// Clock-skew and transit grace added to [`NIP59_TIMESTAMP_TWEAK_WINDOW_SECS`]
+/// when enforcing the outer gift-wrap `created_at` lower bound locally.
+///
+/// Senders legitimately randomize outer gift-wrap timestamps up to 48 hours
+/// back; this grace keeps boundary events from dropping across second ticks
+/// or minor clock drift while still rejecting stale replays.
+const GIFT_WRAP_TIMESTAMP_SKEW_SECS: u64 = 15 * 60;
+
+/// Oldest outer gift-wrap age accepted at relay intake.
+const MAX_GIFT_WRAP_AGE_SECS: u64 =
+    NIP59_TIMESTAMP_TWEAK_WINDOW_SECS + GIFT_WRAP_TIMESTAMP_SKEW_SECS;
+
 fn verify_concurrency() -> usize {
     std::thread::available_parallelism()
         .map(NonZeroUsize::get)
@@ -60,6 +72,7 @@ fn verify_concurrency() -> usize {
 pub(super) struct RelayIntake {
     transport: Arc<dyn WebSocketTransport>,
     server_pubkey: PublicKey,
+    server_pubkey_hex: Arc<str>,
     relays: Relays,
     seen: Arc<Mutex<LruCache<EventId, ()>>>,
     verify_permits: Arc<Semaphore>,
@@ -79,6 +92,7 @@ impl RelayIntake {
         let intake = Self {
             transport,
             server_pubkey,
+            server_pubkey_hex: Arc::from(server_pubkey.to_hex()),
             relays,
             seen: Arc::new(Mutex::new(LruCache::new(SEEN_EVENT_IDS))),
             verify_permits: Arc::new(Semaphore::new(verify_concurrency())),
@@ -182,6 +196,26 @@ impl RelayIntake {
         }
         // During shutdown the event loop stops before relays disconnect.
         if self.events.is_closed() {
+            return;
+        }
+        // Enforce the subscription filter's `since` lower bound and `#p`
+        // recipient locally so a misbehaving relay cannot spend blocking-pool
+        // verification or NIP-44 unwrap CPU on stale or off-recipient wraps.
+        let min_created_at = Timestamp::from_secs(
+            Timestamp::now()
+                .as_secs()
+                .saturating_sub(MAX_GIFT_WRAP_AGE_SECS),
+        );
+        if event.created_at < min_created_at {
+            debug!(relay = %connection.relay_url(), "Dropped stale gift wrap");
+            return;
+        }
+        if !event
+            .tags
+            .iter()
+            .any(|tag| tag.kind() == "p" && tag.content() == Some(self.server_pubkey_hex.as_ref()))
+        {
+            debug!(relay = %connection.relay_url(), "Dropped off-recipient gift wrap");
             return;
         }
         if self.seen().contains(&event.id) {
@@ -293,8 +327,9 @@ mod tests {
         RelayMessage::event(id.clone(), event.clone()).as_json()
     }
 
-    fn gift_wrap(content: &str) -> Event {
+    fn gift_wrap(recipient: PublicKey, content: &str) -> Event {
         EventBuilder::new(Kind::GiftWrap, content)
+            .tag(Tag::public_key(recipient))
             .finalize(&Keys::generate())
             .unwrap()
     }
@@ -329,7 +364,7 @@ mod tests {
         let (intake, mut events) = test_intake();
         let (starting, starting_id) = subscribe(&intake, "starting").await;
         let (live, live_id) = subscribe_live(&intake, "live").await;
-        let trigger = gift_wrap("trigger");
+        let trigger = gift_wrap(intake.server_pubkey, "trigger");
 
         intake
             .receive(&starting, &event_message(&starting_id, &trigger))
@@ -351,14 +386,14 @@ mod tests {
     async fn only_events_between_eose_and_closed_are_new() {
         let (intake, mut events) = test_intake();
         let (connection, id) = subscribe(&intake, "relay").await;
-        let live = gift_wrap("live");
+        let live = gift_wrap(intake.server_pubkey, "live");
 
         for message in [
-            event_message(&id, &gift_wrap("stored")),
+            event_message(&id, &gift_wrap(intake.server_pubkey, "stored")),
             eose(&id),
             event_message(&id, &live),
             RelayMessage::closed(id.clone(), "error: restarting").as_json(),
-            event_message(&id, &gift_wrap("late")),
+            event_message(&id, &gift_wrap(intake.server_pubkey, "late")),
         ] {
             intake.receive(&connection, &message).await;
         }
@@ -427,14 +462,14 @@ mod tests {
             let (connection, id) = subscribe_live(&intake, "relay").await;
             let mut sent = Vec::new();
             for index in 0..EVENT_QUEUE_SIZE {
-                let event = gift_wrap(&index.to_string());
+                let event = gift_wrap(intake.server_pubkey, &index.to_string());
                 intake
                     .receive(&connection, &event_message(&id, &event))
                     .await;
                 sent.push(event.id);
             }
 
-            let event = gift_wrap("one more");
+            let event = gift_wrap(intake.server_pubkey, "one more");
             let message = event_message(&id, &event);
             sent.push(event.id);
             let mut receiving = Box::pin(intake.receive(&connection, &message));
@@ -467,14 +502,14 @@ mod tests {
             let (lost, lost_id) = subscribe_live(&intake, "lost").await;
             let (healthy, healthy_id) = subscribe_live(&intake, "healthy").await;
             for index in 0..EVENT_QUEUE_SIZE {
-                let event = gift_wrap(&index.to_string());
+                let event = gift_wrap(intake.server_pubkey, &index.to_string());
                 intake
                     .receive(&healthy, &event_message(&healthy_id, &event))
                     .await;
             }
 
             // nostr-sdk drops the read loop when a relay disconnects.
-            let trigger = gift_wrap("trigger");
+            let trigger = gift_wrap(intake.server_pubkey, "trigger");
             let message = event_message(&lost_id, &trigger);
             let mut receiving = Box::pin(intake.receive(&lost, &message));
             // Advance past blocking signature verification deterministically so
@@ -506,7 +541,7 @@ mod tests {
             drop(events);
 
             let blocker = BlockingPoolBlocker::occupy().await;
-            let message = event_message(&id, &gift_wrap("late"));
+            let message = event_message(&id, &gift_wrap(intake.server_pubkey, "late"));
             let mut receiving = task::spawn(intake.receive(&connection, &message));
             assert!(!assert_ready!(receiving.poll()));
             blocker.release().await;
@@ -517,16 +552,17 @@ mod tests {
     async fn invalid_gift_wraps_are_dropped_and_do_not_hide_the_real_one() {
         let (intake, mut events) = test_intake();
         let (connection, id) = subscribe_live(&intake, "relay").await;
-        let trigger = gift_wrap("trigger");
+        let trigger = gift_wrap(intake.server_pubkey, "trigger");
         // Reuses the real event's ID, which must not mark that ID as seen.
         let mut forged = trigger.clone();
-        forged.sig = gift_wrap("other").sig;
+        forged.sig = gift_wrap(intake.server_pubkey, "other").sig;
         let expired = EventBuilder::new(Kind::GiftWrap, "expired")
+            .tag(Tag::public_key(intake.server_pubkey))
             .tag(Tag::expiration(Timestamp::from_secs(1)))
             .finalize(&Keys::generate())
             .unwrap();
         // The SDK's own limit (5 MiB) would let this one through.
-        let oversized = gift_wrap(&"a".repeat(MAX_RELAY_MESSAGE_LEN));
+        let oversized = gift_wrap(intake.server_pubkey, &"a".repeat(MAX_RELAY_MESSAGE_LEN));
         let log = LogCapture::start(tracing::Level::INFO);
 
         for event in [&forged, &expired, &oversized, &trigger] {
@@ -545,18 +581,25 @@ mod tests {
     async fn gift_wraps_with_too_many_tag_values_are_dropped() {
         let (intake, mut events) = test_intake();
         let (connection, id) = subscribe_live(&intake, "relay").await;
+        let server_p = Tag::public_key(intake.server_pubkey);
         let with_tags = |tags: usize, values: usize| {
             EventBuilder::new(Kind::GiftWrap, "")
+                .tag(server_p.clone())
                 .tags(vec![Tag::parse(vec!["a"; values]).unwrap(); tags])
                 .finalize(&Keys::generate())
                 .unwrap()
         };
-        let largest = with_tags(2, MAX_TAG_VALUES / 2);
+        // `server_p` accounts for 2 tag values, so `largest` sits right at the limit.
+        let largest = with_tags(2, (MAX_TAG_VALUES - 2) / 2);
+        assert_eq!(
+            largest.tags.iter().map(Tag::len).sum::<usize>(),
+            MAX_TAG_VALUES
+        );
 
         // One tag can hold them all, and many small tags add up.
         for event in [
-            &with_tags(1, MAX_TAG_VALUES + 1),
-            &with_tags(MAX_TAG_VALUES, 2),
+            &with_tags(1, MAX_TAG_VALUES - 1),
+            &with_tags(MAX_TAG_VALUES / 2, 2),
             &largest,
         ] {
             intake
@@ -564,6 +607,218 @@ mod tests {
                 .await;
         }
         assert_eq!(queued(&mut events), [largest.id]);
+    }
+
+    #[test]
+    fn gift_wraps_not_addressed_to_server_are_dropped_before_blocking_pool() {
+        let runtime = single_blocking_thread_runtime();
+
+        runtime.block_on(async {
+            let server = Keys::generate();
+            let other = Keys::generate();
+            let (intake, mut events) = test_intake_for(&server);
+            let (connection, id) = subscribe_live(&intake, "relay").await;
+            let log = LogCapture::start(tracing::Level::DEBUG);
+
+            let server_hex = server.public_key().to_hex();
+            let real_trigger = gift_wrap(server.public_key(), "real");
+            let missing_p = EventBuilder::new(Kind::GiftWrap, "missing")
+                .finalize(&Keys::generate())
+                .unwrap();
+            let other_p = gift_wrap(other.public_key(), "other");
+            let uppercase_p = EventBuilder::new(Kind::GiftWrap, "upper")
+                .tag(Tag::parse(["P", &server_hex]).unwrap())
+                .finalize(&Keys::generate())
+                .unwrap();
+            let uppercase_value = EventBuilder::new(Kind::GiftWrap, "upper-hex")
+                .tag(Tag::parse(["p", &server_hex.to_uppercase()]).unwrap())
+                .finalize(&Keys::generate())
+                .unwrap();
+            // `PublicKey::from_hex` (via faster-hex) accepts even-length strings
+            // longer than 64 hex chars by decoding only the first 32 bytes;
+            // intake must enforce exact canonical hex matching instead.
+            let overlong_prefix = EventBuilder::new(Kind::GiftWrap, "overlong")
+                .tag(Tag::parse(["p", &format!("{server_hex}deadbeef")]).unwrap())
+                .finalize(&Keys::generate())
+                .unwrap();
+            let malformed_p = EventBuilder::new(Kind::GiftWrap, "malformed")
+                .tag(Tag::parse(["p", "not-a-valid-pubkey"]).unwrap())
+                .finalize(&Keys::generate())
+                .unwrap();
+            // Reuses the real event's ID without the server's `#p` tag: must not
+            // enter `seen` and hide the genuine copy arriving later.
+            let mut forged_same_id = real_trigger.clone();
+            forged_same_id.tags = other_p.tags.clone();
+
+            let blocker = BlockingPoolBlocker::occupy().await;
+            let rejected = [
+                &missing_p,
+                &other_p,
+                &uppercase_p,
+                &uppercase_value,
+                &overlong_prefix,
+                &malformed_p,
+                &forged_same_id,
+            ];
+            for event in rejected {
+                let message = event_message(&id, event);
+                let mut receiving = task::spawn(intake.receive(&connection, &message));
+                assert!(
+                    !assert_ready!(receiving.poll()),
+                    "off-recipient gift wrap must drop synchronously before blocking pool"
+                );
+                assert!(
+                    !intake.seen().contains(&event.id),
+                    "off-recipient gift wrap must not consume a seen LRU slot"
+                );
+            }
+            assert!(intake.seen().is_empty());
+            assert_eq!(queued(&mut events), []);
+            let logs = log.text();
+            assert_eq!(
+                logs.matches("Dropped off-recipient gift wrap").count(),
+                rejected.len(),
+                "{logs}"
+            );
+            assert!(
+                logs.lines().all(|line| line.contains("DEBUG")),
+                "dropped gift wraps must log at debug at most:\n{logs}"
+            );
+            for sensitive in [
+                "missing",
+                "other",
+                "upper",
+                "upper-hex",
+                "overlong",
+                "malformed",
+                "not-a-valid-pubkey",
+                &server_hex,
+                &other.public_key().to_hex(),
+            ] {
+                assert!(!logs.contains(sensitive), "{sensitive} leaked in:\n{logs}");
+            }
+            for event in rejected {
+                assert!(
+                    !logs.contains(&event.id.to_hex()),
+                    "event id leaked in:\n{logs}"
+                );
+                assert!(
+                    !logs.contains(&event.pubkey.to_hex()),
+                    "sender pubkey leaked in:\n{logs}"
+                );
+            }
+            blocker.release().await;
+
+            // Both the real event whose ID was forged earlier and a gift wrap with
+            // multiple `p` tags (including a relay hint) must be accepted.
+            let with_relay_hint = EventBuilder::new(Kind::GiftWrap, "multi-p")
+                .tag(Tag::public_key(other.public_key()))
+                .tag(
+                    Tag::parse([
+                        "p",
+                        &server.public_key().to_hex(),
+                        "wss://relay.example.com",
+                    ])
+                    .unwrap(),
+                )
+                .finalize(&Keys::generate())
+                .unwrap();
+            for accepted in [&real_trigger, &with_relay_hint] {
+                assert!(
+                    !intake
+                        .receive(&connection, &event_message(&id, accepted))
+                        .await
+                );
+            }
+            assert_eq!(queued(&mut events), [real_trigger.id, with_relay_hint.id]);
+        });
+    }
+
+    #[test]
+    fn stale_gift_wraps_are_dropped_before_blocking_pool_and_window_boundary_is_accepted() {
+        let runtime = single_blocking_thread_runtime();
+
+        runtime.block_on(async {
+            let server = Keys::generate();
+            let (intake, mut events) = test_intake_for(&server);
+            let (connection, id) = subscribe_live(&intake, "relay").await;
+            let log = LogCapture::start(tracing::Level::DEBUG);
+            let now = Timestamp::now().as_secs();
+            let with_age = |age_secs: u64, content: &str| {
+                EventBuilder::new(Kind::GiftWrap, content)
+                    .tag(Tag::public_key(server.public_key()))
+                    .custom_created_at(Timestamp::from_secs(now.saturating_sub(age_secs)))
+                    .finalize(&Keys::generate())
+                    .unwrap()
+            };
+
+            let at_nip59_window = with_age(NIP59_TIMESTAMP_TWEAK_WINDOW_SECS, "48h");
+            let within_skew_grace = with_age(NIP59_TIMESTAMP_TWEAK_WINDOW_SECS + 14 * 60, "48h14m");
+            let just_past_cutoff =
+                with_age(NIP59_TIMESTAMP_TWEAK_WINDOW_SECS + 15 * 60 + 1, "48h15m1s");
+            let ancient = EventBuilder::new(Kind::GiftWrap, "ancient")
+                .tag(Tag::public_key(server.public_key()))
+                .custom_created_at(Timestamp::from_secs(1))
+                .finalize(&Keys::generate())
+                .unwrap();
+            // Reuses the 48h boundary event's ID with a stale timestamp: must not
+            // enter `seen` and hide the genuine event arriving later.
+            let mut forged_same_id = at_nip59_window.clone();
+            forged_same_id.created_at = just_past_cutoff.created_at;
+
+            let blocker = BlockingPoolBlocker::occupy().await;
+            let rejected = [&just_past_cutoff, &ancient, &forged_same_id];
+            for event in rejected {
+                let message = event_message(&id, event);
+                let mut receiving = task::spawn(intake.receive(&connection, &message));
+                assert!(
+                    !assert_ready!(receiving.poll()),
+                    "stale gift wrap must drop synchronously before blocking pool"
+                );
+                assert!(
+                    !intake.seen().contains(&event.id),
+                    "stale gift wrap must not consume a seen LRU slot"
+                );
+            }
+            assert!(intake.seen().is_empty());
+            assert_eq!(queued(&mut events), []);
+            let logs = log.text();
+            assert_eq!(
+                logs.matches("Dropped stale gift wrap").count(),
+                rejected.len(),
+                "{logs}"
+            );
+            assert!(
+                logs.lines().all(|line| line.contains("DEBUG")),
+                "dropped gift wraps must log at debug at most:\n{logs}"
+            );
+            for sensitive in ["48h15m1s", "ancient", &server.public_key().to_hex()] {
+                assert!(!logs.contains(sensitive), "{sensitive} leaked in:\n{logs}");
+            }
+            for event in rejected {
+                assert!(
+                    !logs.contains(&event.id.to_hex()),
+                    "event id leaked in:\n{logs}"
+                );
+                assert!(
+                    !logs.contains(&event.pubkey.to_hex()),
+                    "sender pubkey leaked in:\n{logs}"
+                );
+            }
+            blocker.release().await;
+
+            for accepted in [&at_nip59_window, &within_skew_grace] {
+                assert!(
+                    !intake
+                        .receive(&connection, &event_message(&id, accepted))
+                        .await
+                );
+            }
+            assert_eq!(
+                queued(&mut events),
+                [at_nip59_window.id, within_skew_grace.id]
+            );
+        });
     }
 
     #[test]
@@ -582,10 +837,12 @@ mod tests {
             // Cheap structural checks (expiry and tag limit) must reject without
             // waiting on the blocking pool.
             let expired = EventBuilder::new(Kind::GiftWrap, "expired")
+                .tag(Tag::public_key(server.public_key()))
                 .tag(Tag::expiration(Timestamp::from_secs(1)))
                 .finalize(&Keys::generate())
                 .unwrap();
             let too_many_tags = EventBuilder::new(Kind::GiftWrap, "")
+                .tag(Tag::public_key(server.public_key()))
                 .tag(Tag::parse(vec!["a"; MAX_TAG_VALUES + 1]).unwrap())
                 .finalize(&Keys::generate())
                 .unwrap();
@@ -599,7 +856,7 @@ mod tests {
 
             // Valid gift wrap and kind 10050 verification must wait for the
             // blocking pool instead of running Schnorr verification on the worker.
-            let valid_wrap = gift_wrap("live");
+            let valid_wrap = gift_wrap(server.public_key(), "live");
             let wrap_msg = event_message(&id, &valid_wrap);
             let inbox_list = EventBuilder::new(Kind::InboxRelays, "")
                 .finalize(&server)
@@ -661,7 +918,7 @@ mod tests {
 
         // It logs a message it rejects, and a relay picks the subscription ID
         // even when the server signed the event.
-        let trigger = gift_wrap("trigger");
+        let trigger = gift_wrap(server.public_key(), "trigger");
         let mut forged = inbox_list.clone();
         forged.content = "relay text".into();
         let expiring = |at| {
