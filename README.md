@@ -51,7 +51,7 @@ cp config/default.toml config/local.toml
 ./target/release/transponder --config config/local.toml
 ```
 
-Tor relay support is disabled in the default build. If you need `.onion` relays, build and run with `--features tor`. The server embeds Arti directly: no Tor daemon or SOCKS proxy is needed. ClearNet relays and APNs/FCM requests keep their existing transport.
+Tor relay support is disabled in the default build. If you need `.onion` relays, build and run with `--features tor`. The server embeds Arti directly: no Tor daemon or SOCKS proxy is needed. ClearNet relays connect directly without Tor, and APNs/FCM requests keep their existing transport.
 
 Configure `relays.tor_data_dir` (or `TRANSPONDER_RELAYS_TOR_DATA_DIR`) to choose a private writable root for Arti's `cache` and `state` directories; an empty value uses Arti's platform defaults. Arti stores Tor network state there, never notification data. Keep the state across restarts to preserve Tor guard selection. In read-only containers, mount a dedicated directory owned by UID/GID `65532:65532` with mode `0700`, for example at `/var/lib/transponder/tor`, and set the configuration to that path. A cold Tor bootstrap can take longer than a normal relay handshake; onion-only deployments may need to increase `relays.connection_timeout_secs` (up to 300).
 

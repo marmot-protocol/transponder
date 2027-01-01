@@ -93,6 +93,8 @@ src/
 ├── nostr/
 │   ├── mod.rs        # Module exports
 │   ├── client.rs     # Relay connections (ClearNet + Tor via nostr-sdk)
+│   ├── transport.rs  # Bounded ClearNet WebSocket transport, cached TLS config, and .onion host checks
+│   ├── tor_transport.rs # Optional embedded-Arti WebSocket transport (--features tor)
 │   ├── intake.rs     # Takes new gift wraps from relay messages, before nostr-sdk
 │   ├── relays.rs     # Which relays are connected, and which send new gift wraps
 │   └── events/       # Notification-trigger processing, replay protection, and admission

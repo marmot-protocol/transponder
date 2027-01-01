@@ -7460,6 +7460,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-happy-eyeballs",
  "tokio-test",
  "tokio-tungstenite",
  "tokio-util",
