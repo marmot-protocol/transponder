@@ -267,9 +267,8 @@ impl WebSocketTransport for TorTransport {
 
 #[cfg(test)]
 mod tests {
-    use super::super::transport::USER_AGENT;
+    use super::super::transport::{MAX_TRANSPORT_MESSAGE_LEN, USER_AGENT};
     use super::*;
-    use crate::nostr::client::MAX_RELAY_MESSAGE_LEN;
     use async_wsocket::Message;
     use futures::{SinkExt, StreamExt};
     use std::sync::Mutex;
@@ -365,7 +364,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (io, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(io).await.unwrap();
-            let oversized = "x".repeat(MAX_RELAY_MESSAGE_LEN + 1);
+            let oversized = "x".repeat(MAX_TRANSPORT_MESSAGE_LEN + 1);
             let _ = socket
                 .send(tungstenite::Message::Text(oversized.into()))
                 .await;

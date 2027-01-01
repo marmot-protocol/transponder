@@ -3,7 +3,8 @@
 //!
 //! `nostr-sdk`'s default transport leaves `tokio-tungstenite` at its 64 MiB
 //! message / 16 MiB frame defaults. [`ClearnetTransport`] enforces
-//! [`MAX_RELAY_MESSAGE_LEN`] while reading frames, caches a single `ring` +
+//! [`MAX_TRANSPORT_MESSAGE_LEN`] while reading frames, connects ClearNet hosts
+//! with Happy Eyeballs dual-stack fallback, caches a single `ring` +
 //! `webpki-roots` [`rustls::ClientConfig`] across `wss://` dials, skips TLS
 //! setup for `ws://`, and fails closed on `.onion` (including trailing-dot
 //! `.onion.`) hosts.
@@ -31,6 +32,18 @@ use crate::nostr::client::MAX_RELAY_MESSAGE_LEN;
 /// What `nostr-sdk`'s own transport sends, so relays see the same client
 /// header as the SDK's default transport.
 pub(super) const USER_AGENT: &str = "nostr-sdk/0.45.7";
+
+/// Hard upper bound on a single WebSocket frame or reassembled message from a
+/// relay (2 MiB).
+///
+/// This sits well below tungstenite's 64 MiB message / 16 MiB frame defaults to
+/// prevent memory amplification from a hostile relay, while staying above
+/// common honest Nostr relay event caps (typically 512 KiB–1 MiB) so a sender
+/// publishing a gift wrap just above [`MAX_RELAY_MESSAGE_LEN`] cannot force a
+/// relay disconnect and trigger loss. Messages between [`MAX_RELAY_MESSAGE_LEN`]
+/// and this transport cap are dropped without disconnecting by
+/// [`super::intake::RelayIntake`].
+pub(super) const MAX_TRANSPORT_MESSAGE_LEN: usize = 2 * 1024 * 1024;
 
 /// Classification of a URL's host with respect to the RFC 7686 `.onion`
 /// special-use namespace.
@@ -77,13 +90,14 @@ pub(super) fn transport_error(reason: &'static str) -> Error {
     Error::transport(io::Error::other(reason))
 }
 
-/// WebSocket limits sized to the relay message limit so an oversized frame or
-/// fragmented message is refused while being read rather than buffered up to
-/// tungstenite's 64 MiB default first.
+/// WebSocket limits sized to [`MAX_TRANSPORT_MESSAGE_LEN`] so a hostile relay's
+/// oversized frame or fragmented message is refused while being read rather
+/// than buffered up to tungstenite's 64 MiB default first.
 pub(super) fn websocket_config() -> tungstenite::protocol::WebSocketConfig {
+    const { assert!(MAX_TRANSPORT_MESSAGE_LEN > MAX_RELAY_MESSAGE_LEN) };
     tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(MAX_RELAY_MESSAGE_LEN))
-        .max_frame_size(Some(MAX_RELAY_MESSAGE_LEN))
+        .max_message_size(Some(MAX_TRANSPORT_MESSAGE_LEN))
+        .max_frame_size(Some(MAX_TRANSPORT_MESSAGE_LEN))
 }
 
 /// Build the shared `rustls` client configuration using the `ring` crypto
@@ -180,7 +194,11 @@ async fn connect_tcp(url: &Url) -> Result<TcpStream, Error> {
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
         return Err(transport_error("Invalid WebSocket relay URL"));
     };
-    TcpStream::connect(format!("{host}:{port}"))
+    connect_addrs(format!("{host}:{port}")).await
+}
+
+async fn connect_addrs(addrs: impl tokio::net::ToSocketAddrs) -> Result<TcpStream, Error> {
+    tokio_happy_eyeballs::connect(addrs)
         .await
         .map_err(|_| transport_error("WebSocket TCP connection failed"))
 }
@@ -258,10 +276,10 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     #[test]
-    fn websocket_limits_match_the_relay_message_limit() {
+    fn websocket_limits_match_the_transport_message_limit() {
         let config = websocket_config();
-        assert_eq!(config.max_message_size, Some(MAX_RELAY_MESSAGE_LEN));
-        assert_eq!(config.max_frame_size, Some(MAX_RELAY_MESSAGE_LEN));
+        assert_eq!(config.max_message_size, Some(MAX_TRANSPORT_MESSAGE_LEN));
+        assert_eq!(config.max_frame_size, Some(MAX_TRANSPORT_MESSAGE_LEN));
     }
 
     #[test]
@@ -357,28 +375,28 @@ mod tests {
             .unwrap();
             socket
                 .send(tungstenite::Message::Text(
-                    "a".repeat(MAX_RELAY_MESSAGE_LEN).into(),
+                    "a".repeat(MAX_TRANSPORT_MESSAGE_LEN).into(),
                 ))
                 .await
                 .unwrap();
             let _ = socket.next().await;
 
-            // Connection 2: single frame one byte over MAX_RELAY_MESSAGE_LEN.
+            // Connection 2: single frame one byte over MAX_TRANSPORT_MESSAGE_LEN.
             // Keep the server half open until the client rejects and drops it.
             let (io, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(io).await.unwrap();
             let _ = socket
                 .send(tungstenite::Message::Text(
-                    "b".repeat(MAX_RELAY_MESSAGE_LEN + 1).into(),
+                    "b".repeat(MAX_TRANSPORT_MESSAGE_LEN + 1).into(),
                 ))
                 .await;
             let _ = socket.next().await;
 
             // Connection 3: fragmented message whose individual frames fit
-            // but whose combined payload exceeds MAX_RELAY_MESSAGE_LEN.
+            // but whose combined payload exceeds MAX_TRANSPORT_MESSAGE_LEN.
             let (io, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(io).await.unwrap();
-            let half = MAX_RELAY_MESSAGE_LEN / 2 + 1;
+            let half = MAX_TRANSPORT_MESSAGE_LEN / 2 + 1;
             let first = tungstenite::protocol::frame::Frame::message(
                 vec![b'c'; half],
                 tungstenite::protocol::frame::coding::OpCode::Data(
@@ -401,10 +419,10 @@ mod tests {
             let _ = socket.next().await;
         });
 
-        // 1. Exact MAX_RELAY_MESSAGE_LEN succeeds.
+        // 1. Exact MAX_TRANSPORT_MESSAGE_LEN succeeds.
         let (mut tx, mut rx) = transport.connect(&url, None).await.unwrap();
         let exact = rx.next().await.unwrap().unwrap();
-        assert_eq!(exact, Message::Text("a".repeat(MAX_RELAY_MESSAGE_LEN)));
+        assert_eq!(exact, Message::Text("a".repeat(MAX_TRANSPORT_MESSAGE_LEN)));
         tx.close().await.unwrap();
         drop((tx, rx));
         // Plain ws:// never initialized TLS.
@@ -492,6 +510,24 @@ mod tests {
         drop(closed_listener);
         let unreachable = Url::parse(&format!("ws://{closed_addr}")).unwrap();
         let err = transport.connect(&unreachable, None).await.err().unwrap();
+        assert_eq!(err.to_string(), "WebSocket TCP connection failed");
+    }
+
+    #[tokio::test]
+    async fn connect_addrs_falls_back_past_an_unreachable_address() {
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { live_listener.accept().await.unwrap() });
+
+        let stream = connect_addrs(&[dead_addr, live_addr][..]).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+        accept.await.unwrap();
+
+        let err = connect_addrs(&[dead_addr][..]).await.unwrap_err();
         assert_eq!(err.to_string(), "WebSocket TCP connection failed");
     }
 

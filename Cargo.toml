@@ -24,6 +24,8 @@ nostr = { version = "0.45.5", features = ["nip59"] }
 async-wsocket = { version = "0.17", default-features = false }
 # Bounded WebSocket client for ClearNet and Tor relays (already in the tree via nostr-sdk).
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+# Dual-stack Happy Eyeballs TCP connect for ClearNet relays (already in the tree via async-wsocket).
+tokio-happy-eyeballs = "0.1"
 # Streams of such messages (already in the tree via nostr-sdk).
 futures = "0.3"
 

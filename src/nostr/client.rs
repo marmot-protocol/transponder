@@ -697,70 +697,114 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn clearnet_rejects_oversized_relay_messages_at_the_transport_layer() {
+    /// Accept one ClearNet WebSocket client, answer its initial REQ with EOSE,
+    /// send a `payload_len`-byte text message, and then send `follow_up` on the
+    /// same connection while keeping the server half open.
+    async fn serve_oversized_then_follow_up(
+        listener: tokio::net::TcpListener,
+        payload_len: usize,
+        follow_up: Event,
+        oversized_sent: Arc<tokio::sync::Notify>,
+    ) {
         use futures::{SinkExt, StreamExt};
 
+        let (io, _) = listener.accept().await.unwrap();
+        let mut socket = async_wsocket::native::accept_async(io).await.unwrap();
+        // Wait for the client's REQ (skipping nostr-sdk's initial Ping).
+        let req = loop {
+            match socket.next().await.unwrap().unwrap() {
+                async_wsocket::native::Message::Text(text) => break text,
+                async_wsocket::native::Message::Ping(payload) => {
+                    socket
+                        .send(async_wsocket::native::Message::Pong(payload))
+                        .await
+                        .unwrap();
+                }
+                other => panic!("unexpected frame before REQ: {other:?}"),
+            }
+        };
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&req).unwrap();
+        let sub_id = parsed[1].as_str().unwrap().to_owned();
+        socket
+            .send(async_wsocket::native::Message::Text(
+                format!(r#"["EOSE","{sub_id}"]"#).into(),
+            ))
+            .await
+            .unwrap();
+
+        let oversized = "x".repeat(payload_len);
+        let _ = socket
+            .send(async_wsocket::native::Message::Text(oversized.into()))
+            .await;
+        oversized_sent.notify_one();
+
+        let msg = RelayMessage::event(SubscriptionId::new(sub_id), follow_up).as_json();
+        let _ = socket
+            .send(async_wsocket::native::Message::Text(msg.into()))
+            .await;
+        // Keep the server half open until the client closes or times out.
+        let _ = timeout(Duration::from_secs(5), socket.next()).await;
+    }
+
+    #[tokio::test]
+    async fn clearnet_drops_policy_oversized_messages_without_disconnecting() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let mut config = test_relay_config(vec![url]);
         config.reconnect_interval_secs = 60;
         let (client, mut events) = test_client(config).await;
-        let server_pubkey = client.keys.public_key();
+        let follow_up = gift_wrap(client.keys.public_key(), Duration::ZERO);
+        let expected_id = follow_up.id;
+        let oversized_sent = Arc::new(tokio::sync::Notify::new());
+
+        // Exceeds RelayIntake's ~399 KiB policy limit, but stays within the
+        // 2 MiB WebSocket transport cap so the relay connection survives.
+        let server = tokio::spawn(serve_oversized_then_follow_up(
+            listener,
+            MAX_RELAY_MESSAGE_LEN + 1,
+            follow_up,
+            oversized_sent,
+        ));
+
+        let log = LogCapture::start(tracing::Level::DEBUG);
+        let received = while_subscribed(&client, events.recv())
+            .await
+            .expect("follow-up gift wrap should arrive on the surviving connection");
+
+        assert_eq!(received.id, expected_id);
+        assert!(client.is_receiving());
+        let logs = log.text();
+        assert!(
+            logs.contains("Dropped oversized relay message"),
+            "RelayIntake should drop policy-oversized messages at debug level:\n{logs}"
+        );
+        client.disconnect().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clearnet_rejects_oversized_relay_messages_at_the_transport_layer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut config = test_relay_config(vec![url]);
+        config.reconnect_interval_secs = 60;
+        let (client, mut events) = test_client(config).await;
+        let follow_up = gift_wrap(client.keys.public_key(), Duration::ZERO);
         let oversized_sent = Arc::new(tokio::sync::Notify::new());
         let wait_oversized = oversized_sent.clone();
 
-        let server = tokio::spawn(async move {
-            let (io, _) = listener.accept().await.unwrap();
-            let mut socket = async_wsocket::native::accept_async(io).await.unwrap();
-            // Wait for the client's REQ (skipping nostr-sdk's initial Ping).
-            let req = loop {
-                match socket.next().await.unwrap().unwrap() {
-                    async_wsocket::native::Message::Text(text) => break text,
-                    async_wsocket::native::Message::Ping(payload) => {
-                        socket
-                            .send(async_wsocket::native::Message::Pong(payload))
-                            .await
-                            .unwrap();
-                    }
-                    other => panic!("unexpected frame before REQ: {other:?}"),
-                }
-            };
-            let parsed: Vec<serde_json::Value> = serde_json::from_str(&req).unwrap();
-            let sub_id = parsed[1].as_str().unwrap().to_owned();
-            socket
-                .send(async_wsocket::native::Message::Text(
-                    format!(r#"["EOSE","{sub_id}"]"#).into(),
-                ))
-                .await
-                .unwrap();
-
-            // Send a frame one byte above MAX_RELAY_MESSAGE_LEN. A bounded
-            // WebSocket transport must reject it during read and drop the
-            // connection before RelayIntake ever sees the text.
-            let oversized = "x".repeat(MAX_RELAY_MESSAGE_LEN + 1);
-            let _ = socket
-                .send(async_wsocket::native::Message::Text(oversized.into()))
-                .await;
-            oversized_sent.notify_one();
-
-            // Also send a valid gift wrap on the same connection. If the
-            // transport did not reject the oversized frame, the connection
-            // stays alive and this event reaches `events`.
-            let follow_up = gift_wrap(server_pubkey, Duration::ZERO);
-            let msg = RelayMessage::event(SubscriptionId::new(sub_id), follow_up).as_json();
-            let _ = socket
-                .send(async_wsocket::native::Message::Text(msg.into()))
-                .await;
-            // Keep the server half open until the client closes or times out.
-            let _ = timeout(Duration::from_secs(5), socket.next()).await;
-        });
+        // Exceeds the 2 MiB WebSocket transport cap; ClearnetTransport must
+        // reject it during read before RelayIntake ever sees the text.
+        let server = tokio::spawn(serve_oversized_then_follow_up(
+            listener,
+            super::super::transport::MAX_TRANSPORT_MESSAGE_LEN + 1,
+            follow_up,
+            oversized_sent,
+        ));
 
         let log = LogCapture::start(tracing::Level::DEBUG);
         while_subscribed(&client, async {
             wait_oversized.notified().await;
-            // Either the connection drops (bounded transport rejected it) or
-            // the follow-up event arrives on the still-open connection.
             tokio::select! {
                 _ = client.relays.wait_for(|counts| counts.connected() == 0) => {}
                 event = events.recv() => {
