@@ -1,5 +1,6 @@
 //! Short-lived Marmot Push trigger-content deduplication.
 
+use std::hash::{BuildHasher, RandomState};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -143,7 +144,10 @@ enum Resident {
 /// Preserves the `ServerConfig::validate` invariant that
 /// `max_dedup_cache_size >= max_concurrent_event_processing` makes
 /// [`Reservation::AtCapacity`] unreachable even if every concurrent trigger
-/// hashes into the same shard.
+/// hashes into the same shard. Eviction runs per shard (for example, 6,250
+/// entries per shard at the default 100,000 total capacity across 16 shards),
+/// and shard assignment uses a per-process random hasher so a sender cannot
+/// grind padding to target one shard for early eviction.
 fn shard_count(cache_size: usize, max_concurrent: usize) -> usize {
     let min_per_shard = max_concurrent.max(1);
     let mut shards = 1;
@@ -312,10 +316,13 @@ impl Shard {
 ///
 /// Keys are [`TriggerKey`]s: a version plus the SHA-256 of decoded kind 446
 /// content, never Nostr event IDs. Operations acquire only the single
-/// `std::sync::Mutex` shard for the key's hash prefix and never hold a lock
-/// across an `.await`.
+/// `std::sync::Mutex` shard for the key's randomized shard index and never hold
+/// a lock across an `.await`.
 pub(crate) struct SeenEventStore {
     shards: Box<[Mutex<Shard>]>,
+    /// Per-process random hasher so a sender cannot craft trigger padding that
+    /// consistently lands in one shard to accelerate eviction there.
+    shard_hasher: RandomState,
     len: AtomicUsize,
     cleanup_cursor: AtomicUsize,
 }
@@ -336,6 +343,7 @@ impl SeenEventStore {
             .into_boxed_slice();
         Self {
             shards,
+            shard_hasher: RandomState::new(),
             len: AtomicUsize::new(0),
             cleanup_cursor: AtomicUsize::new(0),
         }
@@ -346,9 +354,8 @@ impl SeenEventStore {
     }
 
     fn shard_index(&self, key: &TriggerKey) -> usize {
-        // `shards.len()` is a power of two <= 16, and `content_hash` is a
-        // SHA-256 digest whose leading byte is uniformly distributed.
-        (key.content_hash[0] as usize) & (self.shards.len() - 1)
+        // `shards.len()` is a power of two <= 16.
+        (self.shard_hasher.hash_one(key) as usize) & (self.shards.len() - 1)
     }
 
     fn lock_shard(&self, index: usize) -> MutexGuard<'_, Shard> {
@@ -360,39 +367,36 @@ impl SeenEventStore {
     /// Atomically reserve `content_hash`, reading the timestamp under the
     /// shard lock so LRU order matches timestamp order.
     ///
-    /// Returns the reservation and, when the total entry count changed, the
-    /// updated total count across all shards.
+    /// Returns the reservation and whether the store's entry count changed.
     pub(crate) fn reserve(
         &self,
         content_hash: TriggerKey,
         retention: Duration,
-    ) -> (Reservation, Option<usize>) {
+    ) -> (Reservation, bool) {
         let mut shard = self.lock_shard(self.shard_index(&content_hash));
         let before = shard.entries.len();
         let reservation = shard.reserve(content_hash, Instant::now(), retention);
         let after = shard.entries.len();
-        let new_len = if after > before {
-            let delta = after - before;
-            Some(self.len.fetch_add(delta, Ordering::Relaxed) + delta)
-        } else {
-            None
-        };
-        (reservation, new_len)
+        let len_changed = after > before;
+        if len_changed {
+            self.len.fetch_add(after - before, Ordering::Relaxed);
+        }
+        (reservation, len_changed)
     }
 
     /// Give up a reservation without recording a terminal outcome, returning
-    /// the remaining total entry count across all shards.
+    /// whether an entry was removed.
     ///
     /// Only the reservation's own owner calls this, so the resident entry is
     /// its reservation. Waiters are woken by the owner dropping its
     /// [`ReservationGuard`], not here.
-    pub(crate) fn release(&self, content_hash: &TriggerKey) -> usize {
+    pub(crate) fn release(&self, content_hash: &TriggerKey) -> bool {
         let mut shard = self.lock_shard(self.shard_index(content_hash));
-        if shard.release(content_hash) {
-            self.len.fetch_sub(1, Ordering::Relaxed) - 1
-        } else {
-            self.len.load(Ordering::Relaxed)
+        let removed = shard.release(content_hash);
+        if removed {
+            self.len.fetch_sub(1, Ordering::Relaxed);
         }
+        removed
     }
 
     /// Complete a reservation, recording a terminal outcome for the hash.
@@ -481,11 +485,16 @@ mod tests {
         TriggerKey::v1([byte; 32])
     }
 
-    fn key_in_shard(shard: u8, n: usize) -> TriggerKey {
-        let mut bytes = [0u8; 32];
-        bytes[0] = shard;
-        bytes[1..9].copy_from_slice(&(n as u64).to_le_bytes());
-        TriggerKey::v1(bytes)
+    fn keys_in_shard(store: &SeenEventStore, shard: usize, count: usize) -> Vec<TriggerKey> {
+        (0u64..)
+            .map(|n| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&n.to_le_bytes());
+                TriggerKey::v1(bytes)
+            })
+            .filter(|key| store.shard_index(key) == shard)
+            .take(count)
+            .collect()
     }
 
     fn store(cache_size: usize, max_concurrent: usize) -> SeenEventStore {
@@ -512,7 +521,8 @@ mod tests {
         let owner = acquire(&store, key);
         let mut waiter = store.reserve(key, RETENTION).0.waiter();
 
-        assert_eq!(store.release(&key), 0);
+        assert!(store.release(&key));
+        assert_eq!(store.len(), 0);
         // The wake is the owner's guard dropping, not the release itself.
         assert!(
             waiter.has_changed().is_ok(),
@@ -584,13 +594,13 @@ mod tests {
         // At the retention boundary, reserve overwrites the expired terminal
         // entry in place without waiting for `remove_expired`.
         tokio::time::advance(Duration::from_millis(1)).await;
-        let (reservation, new_len) = store.reserve(key, RETENTION);
+        let (reservation, len_changed) = store.reserve(key, RETENTION);
         let (_guard, reclaimed) = reservation.acquired();
         assert!(
             !reclaimed,
             "an expired terminal entry is not an abandoned owner"
         );
-        assert_eq!(new_len, None, "overwriting in place keeps len unchanged");
+        assert!(!len_changed, "overwriting in place keeps len unchanged");
         assert_eq!(store.len(), 1);
         assert!(matches!(
             store.reserve(key, RETENTION).0,
@@ -699,15 +709,17 @@ mod tests {
     #[test]
     fn shard_count_preserves_at_capacity_invariant_and_exact_total_capacity() {
         // Equal cache_size and max_concurrent falls back to 1 shard so all 64
-        // concurrent reservations succeed even if they share a hash prefix.
+        // concurrent reservations succeed even if they share a shard.
         let tight = store(64, 64);
         assert_eq!(tight.shards.len(), 1);
-        let guards: Vec<_> = (0..64)
-            .map(|n| acquire(&tight, key_in_shard(0, n)))
+        let tight_keys = keys_in_shard(&tight, 0, 65);
+        let guards: Vec<_> = tight_keys[..64]
+            .iter()
+            .map(|&key| acquire(&tight, key))
             .collect();
         assert_eq!(tight.len(), 64);
         assert!(matches!(
-            tight.reserve(key_in_shard(0, 64), RETENTION).0,
+            tight.reserve(tight_keys[64], RETENTION).0,
             Reservation::AtCapacity
         ));
         drop(guards);
@@ -717,16 +729,19 @@ mod tests {
         // the exact same stripe still never trigger AtCapacity.
         let sharded = store(16 * 64, 64);
         assert_eq!(sharded.shards.len(), 16);
-        let same_shard_guards: Vec<_> = (0..64)
-            .map(|n| acquire(&sharded, key_in_shard(0, n)))
+        let shard0_keys = keys_in_shard(&sharded, 0, 65);
+        let same_shard_guards: Vec<_> = shard0_keys[..64]
+            .iter()
+            .map(|&key| acquire(&sharded, key))
             .collect();
         assert_eq!(sharded.len(), 64);
         assert!(matches!(
-            sharded.reserve(key_in_shard(0, 64), RETENTION).0,
+            sharded.reserve(shard0_keys[64], RETENTION).0,
             Reservation::AtCapacity
         ));
         // Another shard remains completely independent and available.
-        let _other_shard = acquire(&sharded, key_in_shard(1, 0));
+        let shard1_key = keys_in_shard(&sharded, 1, 1)[0];
+        let _other_shard = acquire(&sharded, shard1_key);
         assert_eq!(sharded.len(), 65);
         drop(same_shard_guards);
 
@@ -749,12 +764,12 @@ mod tests {
 
         // Flood shard 0 past CLEANUP_BATCH_SIZE while placing 10 entries in
         // every other shard.
-        for n in 0..(CLEANUP_BATCH_SIZE + 100) {
-            remember(&store, key_in_shard(0, n));
+        for key in keys_in_shard(&store, 0, CLEANUP_BATCH_SIZE + 100) {
+            remember(&store, key);
         }
-        for shard in 1u8..16 {
-            for n in 0..10 {
-                remember(&store, key_in_shard(shard, n));
+        for shard in 1..16 {
+            for key in keys_in_shard(&store, shard, 10) {
+                remember(&store, key);
             }
         }
         let initial_len = CLEANUP_BATCH_SIZE + 100 + 15 * 10;
@@ -799,8 +814,9 @@ mod tests {
             let store = Arc::clone(&store);
             handles.push(tokio::spawn(async move {
                 for i in 0..128usize {
-                    let shard = ((worker * 13 + i) % 16) as u8;
-                    let key = key_in_shard(shard, worker * 1000 + i);
+                    let mut bytes = [0u8; 32];
+                    bytes[..8].copy_from_slice(&((worker * 1000 + i) as u64).to_le_bytes());
+                    let key = TriggerKey::v1(bytes);
                     let _guard = acquire(&store, key);
                     if i % 2 == 0 {
                         store.mark_terminal(&key);

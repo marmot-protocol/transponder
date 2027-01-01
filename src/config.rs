@@ -200,8 +200,11 @@ pub struct ServerConfig {
 
     /// Maximum number of events processed concurrently.
     ///
-    /// Bounds the CPU cores that decrypting can take, since anyone can send
-    /// events. While this many are in progress, relays are read more slowly.
+    /// Bounds how many events are in flight at once; while this many are in
+    /// progress, relays are read more slowly. Blocking crypto work inside event
+    /// processing is additionally capped by
+    /// `available_parallelism().clamp(2, 32)` so high concurrency settings
+    /// cannot saturate the blocking thread pool or thrash small VMs.
     /// Default: 64.
     #[serde(default = "default_max_concurrent_event_processing")]
     pub max_concurrent_event_processing: usize,

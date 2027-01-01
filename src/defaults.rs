@@ -35,6 +35,36 @@ pub const DEFAULT_MAX_TOKENS_PER_EVENT: usize = MAX_TOKENS_PER_EVENT;
 /// Default maximum number of events processed concurrently.
 pub const DEFAULT_MAX_CONCURRENT_EVENT_PROCESSING: usize = 64;
 
+// === Runtime and blocking-crypto concurrency ===
+
+/// Upper bound on Tokio async worker threads for the server runtime.
+///
+/// Paired with [`MAX_RUNTIME_BLOCKING_THREADS`], this caps Tokio's total thread
+/// count at `32 + 64 = 96` on hosts of any CPU count, leaving ample headroom
+/// under Compose's `pids_limit: 256` for GlitchTip, optional Arti threads, and
+/// `healthcheck` probes.
+pub const MAX_RUNTIME_WORKER_THREADS: usize = 32;
+
+/// Upper bound on Tokio blocking-pool threads for the server runtime.
+///
+/// Tokio defaults to 512 blocking threads, which exceeds Compose's
+/// `pids_limit: 256`.
+pub const MAX_RUNTIME_BLOCKING_THREADS: usize = 64;
+
+/// Upper bound on concurrent blocking-pool crypto tasks in event processing.
+pub const MAX_EVENT_CRYPTO_CONCURRENCY: usize = 32;
+
+/// Upper bound on concurrent blocking-pool signature verifications at relay intake.
+pub const MAX_INTAKE_VERIFY_CONCURRENCY: usize = 16;
+
+// Keep worst-case Tokio threads well inside `pids_limit: 256` and reserve at
+// least 16 blocking threads for DNS and file `spawn_blocking` callers.
+const _: () = assert!(MAX_RUNTIME_WORKER_THREADS + MAX_RUNTIME_BLOCKING_THREADS <= 128);
+const _: () = assert!(
+    MAX_EVENT_CRYPTO_CONCURRENCY + MAX_INTAKE_VERIFY_CONCURRENCY + 16
+        <= MAX_RUNTIME_BLOCKING_THREADS
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

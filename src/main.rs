@@ -1,6 +1,6 @@
 //! Transponder binary entry point.
 
-use std::{env, path::PathBuf};
+use std::{env, num::NonZeroUsize, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -8,6 +8,7 @@ use tracing::{error, info, warn};
 
 use transponder::app::run;
 use transponder::config::{AppConfig, unused_env_vars};
+use transponder::defaults::{MAX_RUNTIME_BLOCKING_THREADS, MAX_RUNTIME_WORKER_THREADS};
 use transponder::keys::{generate_keys, generate_push_v2_key, show_push_v2_public_key};
 use transponder::server::health::run_healthcheck;
 use transponder::telemetry;
@@ -61,18 +62,15 @@ enum Command {
     },
 }
 
-/// Blocking-pool thread ceiling for the server Tokio runtime.
-///
-/// Tokio defaults to 512 blocking threads, which exceeds Compose's
-/// `pids_limit: 256`. Capping the blocking pool at 64 leaves headroom for async
-/// workers, GlitchTip's background worker, optional Arti threads, and
-/// `healthcheck` probes while keeping DNS and file `spawn_blocking` calls
-/// unstarved beside bounded crypto offload (`<= 32` event-processing + `<= 16`
-/// relay-intake permits).
-const MAX_BLOCKING_THREADS: usize = 64;
-
 /// Blocking-pool thread ceiling for the one-shot `healthcheck` CLI probe.
 const HEALTHCHECK_MAX_BLOCKING_THREADS: usize = 4;
+
+fn server_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, MAX_RUNTIME_WORKER_THREADS)
+}
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -128,7 +126,8 @@ fn main() -> Result<()> {
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .worker_threads(server_worker_threads())
+        .max_blocking_threads(MAX_RUNTIME_BLOCKING_THREADS)
         .build()
         .context("Failed to build Tokio runtime")?;
 

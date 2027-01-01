@@ -16,24 +16,17 @@ use super::dedup::{CLEANUP_BATCH_SIZE, Reservation, SeenEventStore, TriggerKey};
 use crate::config::ServerConfig;
 use crate::crypto::nip59::ParsedTrigger;
 use crate::crypto::{Nip59Handler, Platform, PushV2Keyring, PushVersion, TokenDecryptor};
+use crate::defaults::MAX_EVENT_CRYPTO_CONCURRENCY;
 use crate::error::{Error, Result};
 use crate::metrics::{EventOutcome, Metrics, OperationOutcome};
 use crate::push::PushDispatcher;
 use crate::rate_limiter::{Charge, RateLimitConfig, RateLimiter};
 
-/// Upper bound on concurrent blocking-pool crypto tasks in [`EventProcessor`].
-///
-/// Paired with relay intake's verification concurrency bound (`<= 16`), this
-/// keeps total crypto blocking threads `<= 48` inside the 64-thread blocking
-/// pool so DNS and file `spawn_blocking` calls stay unstarved and small VMs do
-/// not thrash OS threads.
-const MAX_CRYPTO_CONCURRENCY: usize = 32;
-
 fn crypto_concurrency() -> usize {
     std::thread::available_parallelism()
         .map(NonZeroUsize::get)
         .unwrap_or(4)
-        .clamp(2, MAX_CRYPTO_CONCURRENCY)
+        .clamp(2, MAX_EVENT_CRYPTO_CONCURRENCY)
 }
 
 /// Event processor for handling incoming gift-wrapped notifications.
@@ -64,26 +57,6 @@ pub struct EventProcessor {
     /// Maximum encrypted tokens accepted in a single event.
     max_tokens_per_event: usize,
     metrics: Metrics,
-}
-
-/// Result returned from the blocking NIP-59 unwrap + trigger-parse task.
-enum ParseOutcome {
-    UnwrapFailed {
-        error: Error,
-        unwrap_secs: f64,
-    },
-    ParseFailed {
-        error: Error,
-        unwrap_secs: f64,
-        parse_secs: f64,
-    },
-    Parsed {
-        content_hash: TriggerKey,
-        trigger: ParsedTrigger,
-        content_len: usize,
-        unwrap_secs: f64,
-        parse_secs: f64,
-    },
 }
 
 /// Owned decryptor handle moved into the blocking batch-decrypt task.
@@ -290,87 +263,36 @@ impl EventProcessor {
         let event = event.clone();
         let max_tokens = self.max_tokens_per_event;
         let enabled = self.enabled_versions();
+        let metrics = self.metrics.clone();
 
-        let outcome = self
-            .run_blocking_crypto(move || {
-                let unwrap_started = Instant::now();
-                let notification = nip59_handler.unwrap_sync(&event);
-                let unwrap_secs = unwrap_started.elapsed().as_secs_f64();
-                let notification = match notification {
-                    Ok(notification) => notification,
-                    Err(error) => return ParseOutcome::UnwrapFailed { error, unwrap_secs },
-                };
+        self.run_blocking_crypto(move || {
+            let started_at = Instant::now();
+            let notification = nip59_handler.unwrap_sync(&event);
+            metrics.observe_gift_wrap_unwrap_duration(
+                OperationOutcome::of(&notification),
+                started_at.elapsed().as_secs_f64(),
+            );
+            let notification = notification?;
+            debug!("Unwrapped notification request");
 
-                let parse_started = Instant::now();
-                let trigger = notification.parse_trigger(max_tokens, enabled);
-                let parse_secs = parse_started.elapsed().as_secs_f64();
-                let trigger = match trigger {
-                    Ok(trigger) => trigger,
-                    Err(error) => {
-                        return ParseOutcome::ParseFailed {
-                            error,
-                            unwrap_secs,
-                            parse_secs,
-                        };
-                    }
-                };
+            let started_at = Instant::now();
+            let trigger = notification.parse_trigger(max_tokens, enabled);
+            metrics.observe_notification_parse_duration(
+                OperationOutcome::of(&trigger),
+                started_at.elapsed().as_secs_f64(),
+            );
+            let trigger = trigger?;
+            metrics.observe_tokens_per_event(trigger.chunks().len());
+            metrics.observe_notification_content_size_bytes(notification.content.len());
+            metrics.record_trigger_version(trigger.version.metric_label());
 
-                let content_len = notification.content.len();
-                drop(notification);
-                // Dedup key `(v, SHA-256(decoded content))`, padding included.
-                let content_hash =
-                    TriggerKey::new(trigger.version, Self::hash_bytes(&trigger.content));
+            // Dedup key `(v, SHA-256(decoded content))`, padding included.
+            let content_hash = TriggerKey::new(trigger.version, Self::hash_bytes(&trigger.content));
 
-                ParseOutcome::Parsed {
-                    content_hash,
-                    trigger,
-                    content_len,
-                    unwrap_secs,
-                    parse_secs,
-                }
-            })
-            .await
-            .map_err(|()| Error::Crypto("Trigger parsing task failed".to_string()))?;
-
-        match outcome {
-            ParseOutcome::UnwrapFailed { error, unwrap_secs } => {
-                self.metrics
-                    .observe_gift_wrap_unwrap_duration(OperationOutcome::Failed, unwrap_secs);
-                Err(error)
-            }
-            ParseOutcome::ParseFailed {
-                error,
-                unwrap_secs,
-                parse_secs,
-            } => {
-                self.metrics
-                    .observe_gift_wrap_unwrap_duration(OperationOutcome::Success, unwrap_secs);
-                debug!("Unwrapped notification request");
-                self.metrics
-                    .observe_notification_parse_duration(OperationOutcome::Failed, parse_secs);
-                Err(error)
-            }
-            ParseOutcome::Parsed {
-                content_hash,
-                trigger,
-                content_len,
-                unwrap_secs,
-                parse_secs,
-            } => {
-                self.metrics
-                    .observe_gift_wrap_unwrap_duration(OperationOutcome::Success, unwrap_secs);
-                debug!("Unwrapped notification request");
-                self.metrics
-                    .observe_notification_parse_duration(OperationOutcome::Success, parse_secs);
-                self.metrics
-                    .observe_tokens_per_event(trigger.chunks().len());
-                self.metrics
-                    .observe_notification_content_size_bytes(content_len);
-                self.metrics
-                    .record_trigger_version(trigger.version.metric_label());
-                Ok((content_hash, trigger))
-            }
-        }
+            Ok((content_hash, trigger))
+        })
+        .await
+        .map_err(|()| Error::Crypto("Trigger parsing task failed".to_string()))?
     }
 
     /// Decrypt the tokens of a trigger, and queue a push for each that can be
@@ -572,9 +494,10 @@ impl EventProcessor {
     async fn try_reserve(&self, content_hash: TriggerKey) -> Reservation {
         #[cfg(test)]
         let _gate = self.test_dedup_gate.read().await;
-        let (reservation, new_len) = self.seen_events.reserve(content_hash, self.dedup_retention);
-        if let Some(len) = new_len {
-            self.metrics.set_dedup_cache_size(len);
+        let (reservation, len_changed) =
+            self.seen_events.reserve(content_hash, self.dedup_retention);
+        if len_changed {
+            self.metrics.set_dedup_cache_size(self.seen_events.len());
         }
         reservation
     }
@@ -591,10 +514,10 @@ impl EventProcessor {
     async fn release_reservation(&self, content_hash: &TriggerKey) {
         #[cfg(test)]
         let _gate = self.test_dedup_gate.read().await;
-        let remaining = self.seen_events.release(content_hash);
+        self.seen_events.release(content_hash);
 
-        // Update cache size metric
-        self.metrics.set_dedup_cache_size(remaining);
+        // Update cache size metric from the live atomic counter.
+        self.metrics.set_dedup_cache_size(self.seen_events.len());
     }
 
     /// Remember a reserved trigger as processed, from now on.
@@ -896,44 +819,88 @@ mod tests {
         (std::pin::Pin::new(fut).poll(&mut cx), waker)
     }
 
+    fn single_blocking_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    /// Occupies the single blocking thread on [`single_blocking_thread_runtime`]
+    /// so newly spawned `spawn_blocking` work cannot finish before its
+    /// `JoinHandle` is polled and registered with a waker.
+    struct BlockingPoolBlocker {
+        release_tx: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl BlockingPoolBlocker {
+        async fn occupy() -> Self {
+            let started = Arc::new(tokio::sync::Notify::new());
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let started_clone = Arc::clone(&started);
+            let task = tokio::task::spawn_blocking(move || {
+                started_clone.notify_one();
+                let _ = release_rx.blocking_recv();
+            });
+            started.notified().await;
+            Self { release_tx, task }
+        }
+
+        async fn release(self) {
+            self.release_tx.send(()).unwrap();
+            self.task.await.unwrap();
+        }
+    }
+
     /// A copy that comes in between must wait, or its pushes would be sent too.
-    #[tokio::test]
-    async fn a_trigger_stays_reserved_until_it_is_recorded() {
-        let server_keys = Keys::generate();
-        let event = apns_trigger(&server_keys, DEVICE).await;
-        let (processor, metrics) = processor(&server_keys);
-        let (content_hash, _) = processor.parse_trigger(&event).await.unwrap();
+    #[test]
+    fn a_trigger_stays_reserved_until_it_is_recorded() {
+        let runtime = single_blocking_thread_runtime();
+        runtime.block_on(async {
+            let server_keys = Keys::generate();
+            let event = apns_trigger(&server_keys, DEVICE).await;
+            let (processor, metrics) = processor(&server_keys);
+            let (content_hash, _) = processor.parse_trigger(&event).await.unwrap();
 
-        // Hold the dedup pause gate so `delivery` stops right after
-        // `parse_trigger`, before acquiring its reservation.
-        let lock = processor.seen_events().await;
-        let mut delivery = Box::pin(processor.process(&event));
-        // Poll 1: starts blocking `parse_trigger`.
-        let (poll, wake) = poll_once(&mut delivery);
-        assert_pending!(poll);
-        wake.0.notified().await;
-        // Poll 2: `parse_trigger` finishes and `try_reserve` parks on `lock`.
-        assert_pending!(poll_once(&mut delivery).0);
+            // Hold the dedup pause gate so `delivery` stops right after
+            // `parse_trigger`, before acquiring its reservation.
+            let lock = processor.seen_events().await;
+            let mut delivery = Box::pin(processor.process(&event));
+            // Poll 1: block the blocking pool so `parse_trigger` cannot finish
+            // before its `JoinHandle` registers `wake`.
+            let blocker = BlockingPoolBlocker::occupy().await;
+            let (poll, wake) = poll_once(&mut delivery);
+            assert_pending!(poll);
+            blocker.release().await;
+            wake.0.notified().await;
+            // Poll 2: `parse_trigger` finishes and `try_reserve` parks on `lock`.
+            assert_pending!(poll_once(&mut delivery).0);
 
-        // Queue a second write lock behind `delivery`'s `try_reserve` read.
-        let mut next_lock = tokio_test::task::spawn(processor.seen_events());
-        assert!(next_lock.poll().is_pending());
-        drop(lock);
+            // Queue a second write lock behind `delivery`'s `try_reserve` read.
+            let mut next_lock = tokio_test::task::spawn(processor.seen_events());
+            assert!(next_lock.poll().is_pending());
+            drop(lock);
 
-        // Poll 3: `try_reserve` completes and releases its read guard (waking
-        // `next_lock`), then `queue_pushes` spawns its blocking decrypt task.
-        let (poll, wake) = poll_once(&mut delivery);
-        assert_pending!(poll);
-        let seen_events = assert_ready!(next_lock.poll());
+            // Poll 3: `try_reserve` completes and releases its read guard (waking
+            // `next_lock`), then `queue_pushes` queues its blocking decrypt task
+            // behind `blocker` so `wake` is guaranteed to fire after release.
+            let blocker = BlockingPoolBlocker::occupy().await;
+            let (poll, wake) = poll_once(&mut delivery);
+            assert_pending!(poll);
+            let seen_events = assert_ready!(next_lock.poll());
 
-        // Poll 4: blocking token decryption completes, pushes are dispatched,
-        // and `mark_seen` parks on `seen_events`.
-        wake.0.notified().await;
-        assert_pending!(poll_once(&mut delivery).0);
+            // Poll 4: blocking token decryption completes, pushes are dispatched,
+            // and `mark_seen` parks on `seen_events`.
+            blocker.release().await;
+            wake.0.notified().await;
+            assert_pending!(poll_once(&mut delivery).0);
 
-        assert_eq!(queued(&metrics, "apns"), 1.0);
-        let copy = seen_events.reserve(content_hash);
-        assert!(matches!(copy, Reservation::Wait(_)));
+            assert_eq!(queued(&metrics, "apns"), 1.0);
+            let copy = seen_events.reserve(content_hash);
+            assert!(matches!(copy, Reservation::Wait(_)));
+        });
     }
 
     #[tokio::test]
@@ -1032,11 +999,7 @@ mod tests {
     /// Tokio's blocking pool so async I/O worker threads stay responsive.
     #[test]
     fn parse_trigger_and_token_decryption_run_on_the_blocking_pool() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
+        let runtime = single_blocking_thread_runtime();
 
         runtime.block_on(async {
             let server_keys = Keys::generate();
@@ -1047,14 +1010,7 @@ mod tests {
             // Occupy the runtime's only blocking thread so any work offloaded to
             // `spawn_blocking` must wait until we release it, while the single
             // async worker thread remains free to run other async tasks.
-            let started = Arc::new(tokio::sync::Notify::new());
-            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-            let started_clone = Arc::clone(&started);
-            let blocker = tokio::task::spawn_blocking(move || {
-                started_clone.notify_one();
-                let _ = release_rx.blocking_recv();
-            });
-            started.notified().await;
+            let blocker = BlockingPoolBlocker::occupy().await;
 
             let parse_processor = Arc::clone(&processor);
             let parse_event = event.clone();
@@ -1070,20 +1026,12 @@ mod tests {
                 "parse_trigger must offload crypto to the blocking pool"
             );
 
-            release_tx.send(()).unwrap();
-            blocker.await.unwrap();
+            blocker.release().await;
             let (_, parsed_trigger) = parse_task.await.unwrap().unwrap();
 
             // Verify token decryption in `queue_pushes` also offloads to the
             // blocking pool rather than running synchronously on the worker.
-            let started = Arc::new(tokio::sync::Notify::new());
-            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-            let started_clone = Arc::clone(&started);
-            let blocker = tokio::task::spawn_blocking(move || {
-                started_clone.notify_one();
-                let _ = release_rx.blocking_recv();
-            });
-            started.notified().await;
+            let blocker = BlockingPoolBlocker::occupy().await;
 
             let decrypt_processor = Arc::clone(&processor);
             let decrypt_task =
@@ -1096,8 +1044,7 @@ mod tests {
                 "queue_pushes must offload token decryption to the blocking pool"
             );
 
-            release_tx.send(()).unwrap();
-            blocker.await.unwrap();
+            blocker.release().await;
             assert_eq!(decrypt_task.await.unwrap(), Processed);
             assert_eq!(queued(&metrics, "apns"), 1.0);
         });
@@ -1105,11 +1052,7 @@ mod tests {
 
     #[test]
     fn cancelling_queue_pushes_during_blocking_decrypt_refunds_encrypted_charges() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
+        let runtime = single_blocking_thread_runtime();
 
         runtime.block_on(async {
             let server_keys = Keys::generate();
@@ -1122,14 +1065,7 @@ mod tests {
 
             // Occupy the single blocking thread so `queue_pushes` charges the
             // encrypted-token limiter and then waits on `spawn_blocking`.
-            let started = Arc::new(tokio::sync::Notify::new());
-            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-            let started_clone = Arc::clone(&started);
-            let blocker = tokio::task::spawn_blocking(move || {
-                started_clone.notify_one();
-                let _ = release_rx.blocking_recv();
-            });
-            started.notified().await;
+            let blocker = BlockingPoolBlocker::occupy().await;
 
             {
                 let mut pending = Box::pin(processor.queue_pushes(parsed_trigger));
@@ -1139,9 +1075,9 @@ mod tests {
                 // Dropping the future simulates cancellation mid-await.
             }
 
-            // Cancellation must refund the charge immediately.
-            release_tx.send(()).unwrap();
-            blocker.await.unwrap();
+            // Cancellation must refund the pending charge immediately.
+            assert!(processor.encrypted_token_limiter.stored_keys().is_empty());
+            blocker.release().await;
             assert_eq!(processor.process(&event).await, Processed);
             assert_eq!(queued(&metrics, "apns"), 1.0);
         });
@@ -1267,7 +1203,7 @@ mod tests {
     /// again, it is processed (#370).
     #[test]
     fn a_panic_is_counted_and_gives_up_the_trigger() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = single_blocking_thread_runtime();
         let server_keys = Keys::generate();
         let event = runtime.block_on(apns_trigger(&server_keys, DEVICE));
         let (processor, metrics) = processor(&server_keys);
@@ -1277,8 +1213,10 @@ mod tests {
         let lock = runtime.block_on(processor.seen_events());
         let mut delivery = Box::pin(processor.process(&event));
         runtime.block_on(async {
+            let blocker = BlockingPoolBlocker::occupy().await;
             let (poll, wake) = poll_once(&mut delivery);
             assert_pending!(poll);
+            blocker.release().await;
             wake.0.notified().await;
             assert_pending!(poll_once(&mut delivery).0);
         });
@@ -1288,7 +1226,7 @@ mod tests {
         // `queue_pushes` charges the encrypted-token limiter, and then
         // `spawn_blocking` panics without a runtime. Unwinding must drop the
         // reservation guard (abandoning it so a retry reclaims it), refund the
-        // limiter charge, decrement in-flight, and count the panic.
+        // pending limiter charge, decrement in-flight, and count the panic.
         let panic = catch_unwind(AssertUnwindSafe(|| {
             let _ = poll_once(&mut delivery);
         }));
@@ -1298,7 +1236,10 @@ mod tests {
             1,
             "the reservation must have been acquired before the panic"
         );
-        assert_eq!(processor.encrypted_token_limiter.tracked_keys(), 0);
+        assert!(
+            processor.encrypted_token_limiter.stored_keys().is_empty(),
+            "unwinding must refund pending encrypted-token charges"
+        );
         let panics = "transponder_event_processing_panicked_total";
         assert_eq!(counter_value(&metrics, panics, &[]), 1.0);
         let in_flight = gauge_value(&metrics, "transponder_events_in_flight", &[]);
@@ -1310,28 +1251,34 @@ mod tests {
 
     /// Otherwise it would wait forever, and take up one of the places for events
     /// in progress (#370).
-    #[tokio::test]
-    async fn a_duplicate_takes_over_when_the_first_delivery_vanishes() {
-        let server_keys = Keys::generate();
-        let event = apns_trigger(&server_keys, DEVICE).await;
-        let (processor, metrics) = processor(&server_keys);
-        let (content_hash, _) = processor.parse_trigger(&event).await.unwrap();
-        let first_delivery = processor.try_reserve(content_hash).await.acquired();
+    #[test]
+    fn a_duplicate_takes_over_when_the_first_delivery_vanishes() {
+        let runtime = single_blocking_thread_runtime();
+        runtime.block_on(async {
+            let server_keys = Keys::generate();
+            let event = apns_trigger(&server_keys, DEVICE).await;
+            let (processor, metrics) = processor(&server_keys);
+            let (content_hash, _) = processor.parse_trigger(&event).await.unwrap();
+            let first_delivery = processor.try_reserve(content_hash).await.acquired();
 
-        let mut duplicate = Box::pin(processor.process(&event));
-        // Poll 1: starts blocking `parse_trigger`.
-        let (poll, wake) = poll_once(&mut duplicate);
-        assert_pending!(poll);
-        wake.0.notified().await;
-        // Poll 2: `parse_trigger` finishes and `try_reserve` gets `Wait(_)`.
-        let (poll, wake) = poll_once(&mut duplicate);
-        assert_pending!(poll);
-        let in_flight = gauge_value(&metrics, "transponder_events_in_flight", &[]);
-        assert_eq!(in_flight, 1.0);
+            let mut duplicate = Box::pin(processor.process(&event));
+            // Poll 1: occupy the blocking pool so `parse_trigger` cannot finish
+            // before its `JoinHandle` registers `wake`.
+            let blocker = BlockingPoolBlocker::occupy().await;
+            let (poll, wake) = poll_once(&mut duplicate);
+            assert_pending!(poll);
+            blocker.release().await;
+            wake.0.notified().await;
+            // Poll 2: `parse_trigger` finishes and `try_reserve` gets `Wait(_)`.
+            let (poll, wake) = poll_once(&mut duplicate);
+            assert_pending!(poll);
+            let in_flight = gauge_value(&metrics, "transponder_events_in_flight", &[]);
+            assert_eq!(in_flight, 1.0);
 
-        drop(first_delivery);
-        wake.0.notified().await;
-        assert_eq!(duplicate.await, Processed);
+            drop(first_delivery);
+            wake.0.notified().await;
+            assert_eq!(duplicate.await, Processed);
+        });
     }
 
     // === Limits ===
@@ -2014,11 +1961,7 @@ mod tests {
 
         #[test]
         fn v2_padding_only_trigger_skips_blocking_pool() {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .max_blocking_threads(1)
-                .build()
-                .unwrap();
+            let runtime = single_blocking_thread_runtime();
 
             runtime.block_on(async {
                 let server_keys = Keys::generate();
@@ -2035,14 +1978,7 @@ mod tests {
                 // Occupy the only blocking thread. A padding-only v2 trigger
                 // fails header prechecks synchronously and must not touch the
                 // blocking pool.
-                let started = Arc::new(tokio::sync::Notify::new());
-                let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-                let started_clone = Arc::clone(&started);
-                let blocker = tokio::task::spawn_blocking(move || {
-                    started_clone.notify_one();
-                    let _ = release_rx.blocking_recv();
-                });
-                started.notified().await;
+                let blocker = BlockingPoolBlocker::occupy().await;
 
                 assert_eq!(processor.queue_pushes(parsed_trigger).await, Processed);
                 assert_eq!(
@@ -2050,8 +1986,7 @@ mod tests {
                     2.0
                 );
 
-                release_tx.send(()).unwrap();
-                blocker.await.unwrap();
+                blocker.release().await;
             });
         }
     }
