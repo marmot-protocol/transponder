@@ -6,14 +6,17 @@
 //! `/metrics` availability is governed by `metrics.enabled`, independent of
 //! `health.enabled`: disabling the health endpoints does not silence the
 //! metrics endpoint (both share the `health.bind_address` listener). The
-//! listener bounds total accepted TCP connections, enforces per-connection
-//! request-header/slow-drip, keep-alive idle, and response-write deadlines,
-//! caps request bodies and handler execution time, enforces separate
+//! listener bounds total accepted TCP connections across all routes, enforces
+//! per-connection request-header/slow-drip, keep-alive idle, and response-write
+//! deadlines, caps request bodies and handler execution time, enforces separate
 //! concurrency caps for health probes (`/health` + `/ready`) and `/metrics`
-//! scrapes so metrics bursts cannot starve liveness/readiness probes, and
-//! coalesces concurrent `/metrics` scrapes into a single blocking render.
-//! Non-loopback deployments should still sit behind an access-controlled proxy
-//! because all routes are unauthenticated.
+//! scrapes, sheds excess concurrent `/metrics` scrapes immediately with
+//! `503 Service Unavailable` and `Connection: close`, closes `/metrics`
+//! connections after each response so scrapers do not hold shared connection
+//! permits while idle, and coalesces simultaneous `/metrics` scrapes into a
+//! single blocking render. Non-loopback deployments should still sit behind an
+//! access-controlled proxy because all routes are unauthenticated and raw
+//! pre-header TCP floods still share the listener's connection pool.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -66,21 +69,29 @@ const MAX_CONNECTIONS: usize = 128;
 /// Maximum concurrently processed `/health` and `/ready` requests.
 ///
 /// Kept separate from [`MAX_CONCURRENT_METRICS_REQUESTS`] so `/metrics` scrape
-/// bursts cannot starve liveness/readiness probes and trigger restarts.
+/// bursts cannot consume health-probe request permits.
 const MAX_CONCURRENT_HEALTH_REQUESTS: usize = 32;
 
 /// Maximum concurrently processed `/metrics` requests.
 ///
-/// Kept separate from [`MAX_CONCURRENT_HEALTH_REQUESTS`] so health probes
-/// remain isolated from metrics scrape concurrency.
+/// Scrapes beyond this cap fail fast with `503 Service Unavailable` and
+/// `Connection: close` instead of queuing on shared TCP connection permits,
+/// keeping listener connection headroom open for `/health` and `/ready`.
 const MAX_CONCURRENT_METRICS_REQUESTS: usize = 32;
+
+const _: () = assert!(
+    MAX_CONCURRENT_HEALTH_REQUESTS + MAX_CONCURRENT_METRICS_REQUESTS < MAX_CONNECTIONS,
+    "health and metrics concurrency caps must leave TCP connection headroom"
+);
 
 /// Maximum time an accepted connection has to finish sending request headers
 /// (and any body) before a response is flushed.
 ///
-/// Does not reset on partial or slow-drip reads, and exceeds
-/// [`REQUEST_TIMEOUT`] so valid requests waiting inside the router/concurrency
-/// cap still return `408 Request Timeout` cleanly while hyper polls for EOF.
+/// Starts at accept (or on the first byte of a subsequent request on a reused
+/// keep-alive connection) and does not reset on partial or slow-drip reads.
+/// Set to `2 * REQUEST_TIMEOUT` so requests whose headers arrive within the
+/// first 5 seconds still receive a clean `408 Request Timeout` if queued past
+/// [`REQUEST_TIMEOUT`] while hyper polls for EOF.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum time a keep-alive connection may sit idle between requests after a
@@ -458,11 +469,10 @@ impl HealthServer {
                 .route("/ready", get(ready_handler).layer(health_limit));
         }
         if let Some(metrics) = self.metrics.clone() {
+            let metrics_permits = limits.metrics_permits;
             router = router.route(
                 "/metrics",
-                get(move |server| metrics_handler(server, metrics)).layer(
-                    GlobalConcurrencyLimitLayer::with_semaphore(limits.metrics_permits),
-                ),
+                get(move |server| metrics_handler(server, metrics, Arc::clone(&metrics_permits))),
             );
         }
 
@@ -564,10 +574,24 @@ fn render_metrics(server: &HealthServer, metrics: &Metrics) -> ScrapeOutcome {
 }
 
 /// Prometheus metrics handler.
+///
+/// Fails fast with `503 Service Unavailable` when all metrics concurrency
+/// permits are busy, and sends `Connection: close` on every response so
+/// completed or shed scrapes release shared TCP connection permits immediately
+/// instead of occupying them through the keep-alive idle window.
 async fn metrics_handler(
     State(server): State<Arc<HealthServer>>,
     metrics: Metrics,
+    permits: Arc<Semaphore>,
 ) -> impl IntoResponse {
+    let Ok(_permit) = permits.try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("content-type", "text/plain"), ("connection", "close")],
+            Bytes::from_static(b"Too many concurrent metrics scrapes"),
+        );
+    };
+
     let render_server = Arc::clone(&server);
     let rendered = server
         .metrics_scrape
@@ -577,12 +601,15 @@ async fn metrics_handler(
     match rendered {
         Some(body) => (
             StatusCode::OK,
-            [("content-type", "text/plain; version=0.0.4")],
+            [
+                ("content-type", "text/plain; version=0.0.4"),
+                ("connection", "close"),
+            ],
             body,
         ),
         None => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            [("content-type", "text/plain")],
+            [("content-type", "text/plain"), ("connection", "close")],
             Bytes::from_static(b"Failed to encode metrics"),
         ),
     }
@@ -922,6 +949,41 @@ mod tests {
         server.abort();
     }
 
+    /// Read a complete HTTP/1.1 response (headers + declared `Content-Length` body)
+    /// from a raw TCP socket so fragmented responses cannot poison keep-alive tests.
+    async fn read_http_response(stream: &mut TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF while reading HTTP response headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+
+        let headers = std::str::from_utf8(&buf[..header_end]).unwrap();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF while reading HTTP response body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        String::from_utf8(buf).unwrap()
+    }
+
     #[tokio::test]
     async fn health_and_ready_concurrency_cap_is_isolated_from_metrics() {
         let mut server = test_server().await;
@@ -938,14 +1000,21 @@ mod tests {
         let client = reqwest::Client::new();
 
         // Exhausting /metrics permits must not starve /health or /ready, while
-        // a /metrics scrape itself waits and times out with 408.
+        // excess /metrics scrapes shed immediately with 503 + Connection: close.
         let held_metrics = metrics_permits.acquire_many(2).await.unwrap();
         let health = client.get(format!("{url}/health")).send().await.unwrap();
         assert_eq!(health.status(), StatusCode::OK);
         let ready = client.get(format!("{url}/ready")).send().await.unwrap();
         assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let metrics_timeout = client.get(format!("{url}/metrics")).send().await.unwrap();
-        assert_eq!(metrics_timeout.status(), StatusCode::REQUEST_TIMEOUT);
+        let metrics_shed = client.get(format!("{url}/metrics")).send().await.unwrap();
+        assert_eq!(metrics_shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            metrics_shed
+                .headers()
+                .get("connection")
+                .and_then(|v| v.to_str().ok()),
+            Some("close")
+        );
         drop(held_metrics);
 
         // Exhausting /health+/ready permits must not starve /metrics, while
@@ -966,8 +1035,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metrics_burst_and_coalescing_preserve_connection_headroom_for_probes() {
+        let mut server = test_server().await;
+        server.metrics = Some(Metrics::new());
+        let scrape_slot = Arc::clone(&server.metrics_scrape.in_flight);
+        let metrics_permits = Arc::new(Semaphore::new(2));
+        let limits = ServerLimits {
+            max_connections: 6,
+            metrics_permits: Arc::clone(&metrics_permits),
+            connection_timeouts: ConnectionTimeouts {
+                header_read: Duration::from_secs(5),
+                idle: Duration::from_secs(5),
+                write: Duration::from_secs(5),
+            },
+            ..ServerLimits::default()
+        };
+        let (url, handle) = start_with_limits(server, limits).await;
+
+        // 1. More metrics clients than max_connections scrape and keep their
+        // clients alive; Connection: close must release every TCP permit
+        // immediately so a fresh /health probe succeeds well before the 5 s
+        // keep-alive idle window.
+        let mut clients = Vec::new();
+        for _ in 0..12 {
+            let client = reqwest::Client::new();
+            let resp = client.get(format!("{url}/metrics")).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get("connection")
+                    .and_then(|v| v.to_str().ok()),
+                Some("close")
+            );
+            let _ = resp.text().await.unwrap();
+            clients.push(client);
+        }
+        let probe = tokio::time::timeout(
+            Duration::from_millis(500),
+            reqwest::Client::new().get(format!("{url}/health")).send(),
+        )
+        .await
+        .expect("health probe must not be blocked by completed metrics clients")
+        .unwrap();
+        assert_eq!(probe.status(), StatusCode::OK);
+        drop(clients);
+
+        // 2. While metrics_permits are full on a parked in-flight scrape,
+        // excess /metrics scrapes shed immediately with 503 + Connection: close,
+        // /health and /ready succeed immediately on fresh connections, and both
+        // waiting /metrics requests receive the coalesced snapshot.
+        let (tx, rx) = watch::channel(None);
+        *scrape_slot.lock().unwrap() = Some(rx);
+
+        let mut parked = Vec::new();
+        for _ in 0..2 {
+            let url = url.clone();
+            parked.push(tokio::spawn(async move {
+                let resp = reqwest::Client::new()
+                    .get(format!("{url}/metrics"))
+                    .send()
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let connection = resp
+                    .headers()
+                    .get("connection")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let body = resp.text().await.unwrap();
+                (status, connection, body)
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while metrics_permits.available_permits() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both parked metrics scrapes should acquire permits");
+
+        let mut excess = Vec::new();
+        for _ in 0..8 {
+            let url = url.clone();
+            excess.push(tokio::spawn(async move {
+                let resp = reqwest::Client::new()
+                    .get(format!("{url}/metrics"))
+                    .send()
+                    .await
+                    .unwrap();
+                (
+                    resp.status(),
+                    resp.headers()
+                        .get("connection")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                )
+            }));
+        }
+        for task in excess {
+            let (status, connection) = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("excess metrics scrapes must shed immediately")
+                .unwrap();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(connection.as_deref(), Some("close"));
+        }
+
+        // Fresh health and readiness probes must still succeed immediately.
+        let probe = tokio::time::timeout(
+            Duration::from_millis(500),
+            reqwest::Client::new().get(format!("{url}/health")).send(),
+        )
+        .await
+        .expect("health probe must succeed during a metrics burst")
+        .unwrap();
+        assert_eq!(probe.status(), StatusCode::OK);
+
+        // Publish a sentinel snapshot to prove /metrics HTTP requests coalesce
+        // onto server.metrics_scrape.
+        *scrape_slot.lock().unwrap() = None;
+        tx.send(Some(Some(Bytes::from_static(b"# coalesced-sentinel\n"))))
+            .unwrap();
+        for task in parked {
+            let (status, connection, body) = task.await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(connection.as_deref(), Some("close"));
+            assert_eq!(body, "# coalesced-sentinel\n");
+        }
+
+        // 3. A failed render surfaces as 500 with Connection: close.
+        let (tx, rx) = watch::channel(None);
+        *scrape_slot.lock().unwrap() = Some(rx);
+        let failed_scrape = tokio::spawn({
+            let url = url.clone();
+            async move {
+                reqwest::Client::new()
+                    .get(format!("{url}/metrics"))
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while metrics_permits.available_permits() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        *scrape_slot.lock().unwrap() = None;
+        tx.send(Some(None)).unwrap();
+        let failed = failed_scrape.await.unwrap();
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            failed
+                .headers()
+                .get("connection")
+                .and_then(|v| v.to_str().ok()),
+            Some("close")
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn connection_cap_backpressures_excess_connections_until_a_slot_frees() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         let server = test_server().await;
         let limits = ServerLimits {
@@ -985,9 +1218,7 @@ mod tests {
         for _ in 0..2 {
             let mut stream = TcpStream::connect(addr).await.unwrap();
             stream.write_all(req).await.unwrap();
-            let mut resp = [0u8; 512];
-            let n = stream.read(&mut resp).await.unwrap();
-            let text = std::str::from_utf8(&resp[..n]).unwrap();
+            let text = read_http_response(&mut stream).await;
             assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
             active.push(stream);
         }
@@ -1124,11 +1355,16 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let server = test_server().await;
+        // Shorter header_read (100 ms) than idle (400 ms) distinguishes both
+        // phase transitions:
+        // - Reading -> Idle lets a reused socket stay open past header_read.
+        // - Idle -> Reading closes a partial follow-up request at header_read
+        //   instead of waiting for the longer idle window.
         let limits = ServerLimits {
             max_connections: 1,
             connection_timeouts: ConnectionTimeouts {
-                header_read: Duration::from_millis(500),
-                idle: Duration::from_millis(120),
+                header_read: Duration::from_millis(100),
+                idle: Duration::from_millis(400),
                 write: Duration::from_millis(200),
             },
             ..ServerLimits::default()
@@ -1140,24 +1376,46 @@ mod tests {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let req = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
-        // Two consecutive requests reuse the same keep-alive connection.
-        for _ in 0..2 {
-            stream.write_all(req).await.unwrap();
-            let mut resp = [0u8; 512];
-            let n = stream.read(&mut resp).await.unwrap();
-            let text = std::str::from_utf8(&resp[..n]).unwrap();
-            assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
-        }
+        stream.write_all(req).await.unwrap();
+        let text = read_http_response(&mut stream).await;
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
 
-        // Going idle past the keep-alive timeout closes the socket and
-        // releases its connection permit.
+        // Wait past header_read (100 ms) while still inside idle (400 ms), then
+        // send a second request on the same socket. This fails if poll_flush
+        // did not transition from Reading to Idle.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        stream.write_all(req).await.unwrap();
+        let text = read_http_response(&mut stream).await;
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+
+        // Starting a partial third request on the reused socket must switch
+        // back to Reading and time out at header_read (100 ms), well before
+        // idle (400 ms).
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
         let mut eof_buf = [0u8; 16];
-        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut eof_buf))
+        let n = tokio::time::timeout(Duration::from_millis(280), stream.read(&mut eof_buf))
+            .await
+            .expect("partial follow-up request must close at header_read, not idle")
+            .unwrap();
+        assert_eq!(n, 0, "expected EOF on timed-out partial follow-up request");
+        drop(stream);
+
+        // A second keep-alive connection that stays completely idle after a
+        // response closes at the idle timeout and releases its permit.
+        let mut idle_stream = TcpStream::connect(addr).await.unwrap();
+        idle_stream.write_all(req).await.unwrap();
+        let text = read_http_response(&mut idle_stream).await;
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+
+        let n = tokio::time::timeout(Duration::from_secs(2), idle_stream.read(&mut eof_buf))
             .await
             .expect("idle keep-alive connection must time out")
             .unwrap();
         assert_eq!(n, 0, "expected EOF on idle keep-alive socket");
-        drop(stream);
+        drop(idle_stream);
 
         // max_connections=1 proves the idle keep-alive socket released its permit.
         let resp = tokio::time::timeout(

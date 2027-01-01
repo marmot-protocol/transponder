@@ -36,8 +36,12 @@ If you need to run on a smaller VM, lower the cache sizes in `config/production.
 - Keep SSH key-only and disable password auth
 - Use a host firewall; do not expose the health or metrics port publicly. If it
   must be reachable beyond loopback, place it behind an access-controlled proxy:
-  the listener enforces connection, header-read, idle, write, body, and
-  per-route-group concurrency limits, but all routes are unauthenticated.
+  the listener enforces connection, header-read, idle (15 s keep-alive on health
+  probes; `/metrics` closes after each response), write, body, and
+  per-route-group concurrency limits, but all routes are unauthenticated. If the
+  proxy keeps upstream connections open to `/health` or `/ready`, set its
+  upstream idle timeout below 15 s (or enable idempotent GET retries) so it does
+  not reuse a socket as Transponder closes it.
 - Keep Transponder bound to localhost unless an external health endpoint is genuinely required
 - Put APNs and FCM credential files in a directory readable only by your deploy user
 

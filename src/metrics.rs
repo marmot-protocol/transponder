@@ -15,7 +15,7 @@ use std::fmt::Debug;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use prometheus::core::Collector;
+use prometheus::core::{Collector, MetricVec, MetricVecBuilder};
 use prometheus::{
     Gauge, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
     IntGaugeVec, Opts, Registry,
@@ -32,32 +32,21 @@ const RATE_LIMIT_PAIR_LABELS: [[&str; 2]; 4] = [
 ];
 const RELAY_TYPE_LABELS: [&str; 2] = ["clearnet", "onion"];
 
-/// Abstraction over single- and multi-label Prometheus vector types so hot-path
-/// child handles can be lazily cached behind `OnceLock`.
+/// Connects concrete Prometheus vector aliases (`IntCounterVec`, `IntGaugeVec`,
+/// `HistogramVec`) to their child metric type while `prometheus` keeps its
+/// `*VecBuilder` types private.
 trait LabelVec: Debug {
     type Child: Debug;
 
     fn child(&self, labels: &[&str]) -> Self::Child;
 }
 
-impl LabelVec for IntCounterVec {
-    type Child = IntCounter;
-
-    fn child(&self, labels: &[&str]) -> Self::Child {
-        self.with_label_values(labels)
-    }
-}
-
-impl LabelVec for IntGaugeVec {
-    type Child = IntGauge;
-
-    fn child(&self, labels: &[&str]) -> Self::Child {
-        self.with_label_values(labels)
-    }
-}
-
-impl LabelVec for HistogramVec {
-    type Child = Histogram;
+impl<T: MetricVecBuilder> LabelVec for MetricVec<T>
+where
+    MetricVec<T>: Debug,
+    T::M: Debug,
+{
+    type Child = T::M;
 
     fn child(&self, labels: &[&str]) -> Self::Child {
         self.with_label_values(labels)
@@ -1026,18 +1015,52 @@ mod tests {
             );
         }
 
-        // Known static labels hit the OnceLock init on first call and cached
-        // fast path on subsequent calls; unknown labels fall back cleanly.
+        // All cached OnceLock slots start empty before first observation.
+        assert!(metrics.inner.push_dispatched_total.slots[0].get().is_none());
+        assert!(metrics.inner.push_dispatched_total.slots[1].get().is_none());
+        assert!(metrics.inner.push_response_status_ok[0].get().is_none());
+        assert!(
+            metrics.inner.tokens_rate_limited_total.slots[0]
+                .get()
+                .is_none()
+        );
+        assert!(
+            metrics.inner.event_processing_duration_seconds.slots[EventOutcome::Processed.index()]
+                .get()
+                .is_none()
+        );
+        assert!(
+            metrics.inner.token_decrypt_duration_seconds.slots[OperationOutcome::Success.index()]
+                .get()
+                .is_none()
+        );
+
+        // An unknown fallback label must work without populating any cached slot.
+        metrics.record_push_dispatched("custom");
+        assert!(metrics.inner.push_dispatched_total.slots[0].get().is_none());
+        assert!(metrics.inner.push_dispatched_total.slots[1].get().is_none());
+        metrics.record_push_response_status("custom", 200);
+        metrics.record_push_response_status("apns", 410);
+        assert!(metrics.inner.push_response_status_ok[0].get().is_none());
+        assert!(metrics.inner.push_response_status_ok[1].get().is_none());
+        metrics.record_rate_limited("custom_cache", "custom_reason");
+        assert!(
+            metrics
+                .inner
+                .tokens_rate_limited_total
+                .slots
+                .iter()
+                .all(|slot| slot.get().is_none())
+        );
+
+        // Known static labels populate their OnceLock slot on first call and
+        // reuse the cached handle on subsequent calls.
         for _ in 0..2 {
             metrics.record_push_dispatched("apns");
             metrics.record_push_dispatched("fcm");
-            metrics.record_push_dispatched("custom");
             metrics.record_push_response_status("apns", 200);
             metrics.record_push_response_status("fcm", 200);
-            metrics.record_push_response_status("apns", 410);
-            metrics.record_push_response_status("custom", 200);
             metrics.record_rate_limited("encrypted_token", "minute");
-            metrics.record_rate_limited("custom_cache", "custom_reason");
             metrics.record_trigger_version("v1");
             metrics.record_trigger_version("v2");
             metrics.record_event_outcome(EventOutcome::Processed, 0.01);
@@ -1045,6 +1068,44 @@ mod tests {
             metrics.observe_push_duration("apns", 0.05);
             metrics.set_relays_connected("clearnet", 3);
         }
+        metrics.record_push_dispatched("custom");
+        metrics.record_push_response_status("apns", 410);
+        metrics.record_push_response_status("custom", 200);
+        metrics.record_rate_limited("custom_cache", "custom_reason");
+
+        assert!(metrics.inner.push_dispatched_total.slots[0].get().is_some());
+        assert!(metrics.inner.push_dispatched_total.slots[1].get().is_some());
+        assert!(metrics.inner.push_response_status_ok[0].get().is_some());
+        assert!(metrics.inner.push_response_status_ok[1].get().is_some());
+        assert!(
+            metrics.inner.tokens_rate_limited_total.slots[0]
+                .get()
+                .is_some()
+        );
+        assert!(
+            metrics.inner.tokens_rate_limited_total.slots[1]
+                .get()
+                .is_none()
+        );
+        assert!(metrics.inner.triggers_parsed_total.slots[0].get().is_some());
+        assert!(metrics.inner.triggers_parsed_total.slots[1].get().is_some());
+        assert!(
+            metrics.inner.event_processing_duration_seconds.slots[EventOutcome::Processed.index()]
+                .get()
+                .is_some()
+        );
+        assert!(
+            metrics.inner.token_decrypt_duration_seconds.slots[OperationOutcome::Success.index()]
+                .get()
+                .is_some()
+        );
+        assert!(
+            metrics.inner.push_request_duration_seconds.slots[0]
+                .get()
+                .is_some()
+        );
+        assert!(metrics.inner.relays_connected.slots[0].get().is_some());
+        assert!(metrics.inner.relays_connected.slots[1].get().is_none());
 
         assert_eq!(
             counter_value(
