@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use sentry::integrations::tracing::EventFilter;
 use sentry::protocol::{
     Breadcrumb, Context as SentryContext, Envelope, EnvelopeItem, ItemContainer, Log, Request,
-    Span, Transaction, Value,
+    Span, Stacktrace, Transaction, Value,
 };
 use sentry::{Transport, TransportFactory, TransportOptions};
 use tracing::{Level, Subscriber};
@@ -184,10 +184,13 @@ fn is_first_party_target(target: &str) -> bool {
 /// Scrub every outgoing event immediately before it is sent.
 ///
 /// This runs for both tracing-captured errors and panic events, so it is the one
-/// choke point that sees everything leaving the process. It drops the hostname
-/// (which can reveal deployment topology) and mechanically redacts secret-shaped
-/// substrings (see [`crate::redaction`]) from the event message, log-entry
-/// fields, exception values, tags, generic contexts, and extra values.
+/// choke point that sees everything leaving the process. It drops host- and
+/// identity-bearing metadata (`server_name`, `user`, and non-allowlisted typed
+/// contexts such as `Os`/`Device`/`Runtime`) and mechanically redacts
+/// secret-shaped substrings (see [`crate::redaction`]) from the event culprit,
+/// transaction, message, log-entry fields, exception types and values, thread
+/// names, stack-frame locals, breadcrumbs, request fields, tags, allowlisted
+/// contexts (`Other` and `Trace`), and extra values.
 ///
 /// The redaction is a backstop, not the primary guarantee: first-party sites
 /// still must never put secrets in `error!`/`panic!`/`expect`/`unwrap` messages
@@ -203,6 +206,11 @@ fn scrub_event(
 
 fn scrub_event_fields(event: &mut sentry::protocol::Event<'static>) {
     event.server_name = None;
+    event.user = None;
+
+    if let Some(culprit) = event.culprit.as_mut() {
+        redaction::redact_in_place(culprit);
+    }
 
     if let Some(transaction) = event.transaction.as_mut() {
         redaction::redact_in_place(transaction);
@@ -220,8 +228,31 @@ fn scrub_event_fields(event: &mut sentry::protocol::Event<'static>) {
     }
 
     for exception in &mut event.exception.values {
+        redaction::redact_in_place(&mut exception.ty);
         if let Some(value) = exception.value.as_mut() {
             redaction::redact_in_place(value);
+        }
+        if let Some(stacktrace) = exception.stacktrace.as_mut() {
+            scrub_stacktrace(stacktrace);
+        }
+        if let Some(raw_stacktrace) = exception.raw_stacktrace.as_mut() {
+            scrub_stacktrace(raw_stacktrace);
+        }
+    }
+
+    if let Some(stacktrace) = event.stacktrace.as_mut() {
+        scrub_stacktrace(stacktrace);
+    }
+
+    for thread in &mut event.threads.values {
+        if let Some(name) = thread.name.as_mut() {
+            redaction::redact_in_place(name);
+        }
+        if let Some(stacktrace) = thread.stacktrace.as_mut() {
+            scrub_stacktrace(stacktrace);
+        }
+        if let Some(raw_stacktrace) = thread.raw_stacktrace.as_mut() {
+            scrub_stacktrace(raw_stacktrace);
         }
     }
 
@@ -277,6 +308,7 @@ fn scrub_envelope_item(item: EnvelopeItem) -> Option<EnvelopeItem> {
 
 fn scrub_transaction(transaction: &mut Transaction<'static>) {
     transaction.server_name = None;
+    transaction.user = None;
 
     if let Some(name) = transaction.name.as_mut() {
         redaction::redact_in_place(name);
@@ -358,23 +390,44 @@ fn scrub_tags(tags: &mut sentry::protocol::Map<String, String>) {
     }
 }
 
-fn scrub_contexts(contexts: &mut sentry::protocol::Map<String, SentryContext>) {
-    for context in contexts.values_mut() {
-        redact_context(context);
+fn scrub_stacktrace(stacktrace: &mut Stacktrace) {
+    for frame in &mut stacktrace.frames {
+        scrub_values(&mut frame.vars);
     }
+}
+
+fn scrub_contexts(contexts: &mut sentry::protocol::Map<String, SentryContext>) {
+    contexts.retain(|_, context| match context {
+        SentryContext::Other(fields) => {
+            scrub_values(fields);
+            true
+        }
+        SentryContext::Trace(trace) => {
+            if let Some(op) = trace.op.as_mut() {
+                redaction::redact_in_place(op);
+            }
+            if let Some(description) = trace.description.as_mut() {
+                redaction::redact_in_place(description);
+            }
+            if let Some(origin) = trace.origin.as_mut() {
+                redaction::redact_in_place(origin);
+            }
+            scrub_values(&mut trace.data);
+            true
+        }
+        // Drop host- and environment-identifying contexts (`Os`, `Device`,
+        // `Runtime`, `Gpu`, `Browser`, `App`, `Otel`, `Response`) as well as
+        // any future `#[non_exhaustive]` variant. `ContextIntegration` injects
+        // `Os`/`Device`/`Runtime` by default; dropping non-allowlisted contexts
+        // keeps host topology out of reports (matching `server_name = None`)
+        // and fails closed against future typed contexts.
+        _ => false,
+    });
 }
 
 fn scrub_values(values: &mut sentry::protocol::Map<String, Value>) {
     for value in values.values_mut() {
         redact_value(value);
-    }
-}
-
-fn redact_context(context: &mut SentryContext) {
-    if let SentryContext::Other(fields) = context {
-        for value in fields.values_mut() {
-            redact_value(value);
-        }
     }
 }
 
@@ -809,10 +862,32 @@ mod tests {
                 ),
             )]),
             spans: vec![span],
-            contexts: sentry::protocol::Map::from_iter([(
-                "Rust Tracing Fields".to_string(),
-                sentry::protocol::Context::Other(context_fields),
-            )]),
+            contexts: sentry::protocol::Map::from_iter([
+                (
+                    "Rust Tracing Fields".to_string(),
+                    sentry::protocol::Context::Other(context_fields),
+                ),
+                (
+                    "os".to_string(),
+                    sentry::protocol::OsContext {
+                        name: Some("Linux".into()),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+                (
+                    "trace".to_string(),
+                    sentry::protocol::TraceContext {
+                        description: Some("wss://tx-trace23456789.onion".into()),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+            ]),
+            user: Some(sentry::protocol::User {
+                id: Some("tx-user".into()),
+                ..Default::default()
+            }),
             server_name: Some("internal-host-01".into()),
             ..Default::default()
         };
@@ -825,6 +900,16 @@ mod tests {
         assert!(items.next().is_none());
 
         assert!(transaction.server_name.is_none());
+        assert!(transaction.user.is_none());
+        assert!(!transaction.contexts.contains_key("os"));
+        let sentry::protocol::Context::Trace(trace) = transaction
+            .contexts
+            .get("trace")
+            .expect("the trace context is kept")
+        else {
+            panic!("trace context should stay a Trace variant");
+        };
+        assert_eq!(trace.description.as_deref(), Some("[REDACTED-RELAY-URL]"));
         assert_eq!(
             transaction.name.as_deref(),
             Some("publish [REDACTED-RELAY-URL]")
@@ -895,6 +980,241 @@ mod tests {
         assert_eq!(
             scrubbed.exception.values[0].value.as_deref(),
             Some("index out of bounds: the len is 3")
+        );
+    }
+
+    #[test]
+    fn scrub_event_strips_user_and_redacts_culprit_exception_ty_and_stacktrace_vars() {
+        let frame_with_secret = |secret: &str| sentry::protocol::Frame {
+            function: Some("transponder::push::send".into()),
+            vars: sentry::protocol::Map::from_iter([(
+                "token".to_string(),
+                sentry::protocol::Value::String(secret.into()),
+            )]),
+            ..Default::default()
+        };
+
+        let event = sentry::protocol::Event {
+            culprit: Some("relay wss://culprit23456789.onion".into()),
+            user: Some(sentry::protocol::User {
+                id: Some("user-42".into()),
+                email: Some("alice@example.com".into()),
+                username: Some("alice".into()),
+                ..Default::default()
+            }),
+            exception: sentry::protocol::Values {
+                values: vec![sentry::protocol::Exception {
+                    ty: "Panic(nsec1exceptiontypesecret)".into(),
+                    value: Some("failed".into()),
+                    stacktrace: Some(sentry::protocol::Stacktrace {
+                        frames: vec![frame_with_secret(
+                            "https://api.push.apple.com/3/device/0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+                        )],
+                        ..Default::default()
+                    }),
+                    raw_stacktrace: Some(sentry::protocol::Stacktrace {
+                        frames: vec![frame_with_secret("nsec1rawexcsecret")],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            },
+            stacktrace: Some(sentry::protocol::Stacktrace {
+                frames: vec![frame_with_secret("wss://topstack23456789.onion")],
+                ..Default::default()
+            }),
+            threads: sentry::protocol::Values {
+                values: vec![sentry::protocol::Thread {
+                    name: Some("worker wss://threadname23456789.onion".into()),
+                    stacktrace: Some(sentry::protocol::Stacktrace {
+                        frames: vec![frame_with_secret("cZx1AbC-dEf:APA91bThreadLocalSecret")],
+                        ..Default::default()
+                    }),
+                    raw_stacktrace: Some(sentry::protocol::Stacktrace {
+                        frames: vec![frame_with_secret("nsec1rawthreadsecret")],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        };
+
+        let scrubbed = scrub_event(event).expect("the scrubber keeps the event");
+
+        assert!(scrubbed.user.is_none());
+        assert_eq!(
+            scrubbed.culprit.as_deref(),
+            Some("relay [REDACTED-RELAY-URL]")
+        );
+
+        let exc = &scrubbed.exception.values[0];
+        assert_eq!(exc.ty, "Panic([REDACTED-NSEC])");
+        assert_eq!(
+            exc.stacktrace.as_ref().unwrap().frames[0].vars.get("token"),
+            Some(&sentry::protocol::Value::String(
+                "https://api.push.apple.com/3/device/[REDACTED]".into()
+            ))
+        );
+        assert_eq!(
+            exc.raw_stacktrace.as_ref().unwrap().frames[0]
+                .vars
+                .get("token"),
+            Some(&sentry::protocol::Value::String("[REDACTED-NSEC]".into()))
+        );
+        assert_eq!(
+            scrubbed.stacktrace.as_ref().unwrap().frames[0]
+                .vars
+                .get("token"),
+            Some(&sentry::protocol::Value::String(
+                "[REDACTED-RELAY-URL]".into()
+            ))
+        );
+
+        let thread = &scrubbed.threads.values[0];
+        assert_eq!(thread.name.as_deref(), Some("worker [REDACTED-RELAY-URL]"));
+        assert_eq!(
+            thread.stacktrace.as_ref().unwrap().frames[0]
+                .vars
+                .get("token"),
+            Some(&sentry::protocol::Value::String("[REDACTED-FCM]".into()))
+        );
+        assert_eq!(
+            thread.raw_stacktrace.as_ref().unwrap().frames[0]
+                .vars
+                .get("token"),
+            Some(&sentry::protocol::Value::String("[REDACTED-NSEC]".into()))
+        );
+    }
+
+    #[test]
+    fn scrub_contexts_drops_host_and_unallowlisted_contexts_and_scrubs_trace() {
+        let mut contexts = sentry::protocol::Map::new();
+        contexts.insert(
+            "os".to_string(),
+            sentry::protocol::OsContext {
+                name: Some("Linux".into()),
+                version: Some("6.8.0-45-generic".into()),
+                kernel_version: Some("#45-Ubuntu SMP".into()),
+                ..Default::default()
+            }
+            .into(),
+        );
+        contexts.insert(
+            "device".to_string(),
+            sentry::protocol::DeviceContext {
+                name: Some("prod-host-01".into()),
+                model: Some("Mac15,6".into()),
+                arch: Some("aarch64".into()),
+                ..Default::default()
+            }
+            .into(),
+        );
+        contexts.insert(
+            "rust".to_string(),
+            sentry::protocol::RuntimeContext {
+                name: Some("rustc".into()),
+                version: Some("1.95.0".into()),
+                ..Default::default()
+            }
+            .into(),
+        );
+        contexts.insert(
+            "response".to_string(),
+            sentry::protocol::ResponseContext {
+                cookies: Some("session=nsec1cookiesecret".into()),
+                headers: sentry::protocol::Map::from_iter([(
+                    "authorization".to_string(),
+                    "Bearer ya29.secret_header_value_1234567890".to_string(),
+                )]),
+                ..Default::default()
+            }
+            .into(),
+        );
+        contexts.insert(
+            "app".to_string(),
+            sentry::protocol::AppContext {
+                device_app_hash: Some("secret-host-hash".into()),
+                ..Default::default()
+            }
+            .into(),
+        );
+        contexts.insert(
+            "gpu".to_string(),
+            sentry::protocol::GpuContext {
+                name: "Apple M3".into(),
+                ..Default::default()
+            }
+            .into(),
+        );
+        contexts.insert(
+            "browser".to_string(),
+            sentry::protocol::BrowserContext {
+                name: Some("Chrome".into()),
+                ..Default::default()
+            }
+            .into(),
+        );
+        contexts.insert(
+            "otel".to_string(),
+            sentry::protocol::OtelContext {
+                resource: sentry::protocol::Map::from_iter([(
+                    "host.name".to_string(),
+                    sentry::protocol::Value::String("internal-node-01".into()),
+                )]),
+                ..Default::default()
+            }
+            .into(),
+        );
+        contexts.insert(
+            "trace".to_string(),
+            sentry::protocol::TraceContext {
+                op: Some("relay wss://trace-op23456789.onion".into()),
+                description: Some(
+                    "dsn https://a1b2c3d4e5f60718293a4b5c6d7e8f90@gt.example/1".into(),
+                ),
+                origin: Some("nsec1traceorigin".into()),
+                data: sentry::protocol::Map::from_iter([(
+                    "token".to_string(),
+                    sentry::protocol::Value::String("cZx1AbC-dEf:APA91bTraceDataSecret".into()),
+                )]),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        let event = sentry::protocol::Event {
+            contexts,
+            ..Default::default()
+        };
+
+        let scrubbed = scrub_event(event).expect("the scrubber keeps the event");
+
+        for dropped in [
+            "os", "device", "rust", "response", "app", "gpu", "browser", "otel",
+        ] {
+            assert!(
+                !scrubbed.contexts.contains_key(dropped),
+                "context `{dropped}` should be dropped"
+            );
+        }
+
+        let sentry::protocol::Context::Trace(trace) = scrubbed
+            .contexts
+            .get("trace")
+            .expect("the trace context is retained")
+        else {
+            panic!("trace context should stay a Trace variant");
+        };
+        assert_eq!(trace.op.as_deref(), Some("relay [REDACTED-RELAY-URL]"));
+        assert_eq!(
+            trace.description.as_deref(),
+            Some("dsn https://[REDACTED]@gt.example/1")
+        );
+        assert_eq!(trace.origin.as_deref(), Some("[REDACTED-NSEC]"));
+        assert_eq!(
+            trace.data.get("token"),
+            Some(&sentry::protocol::Value::String("[REDACTED-FCM]".into()))
         );
     }
 

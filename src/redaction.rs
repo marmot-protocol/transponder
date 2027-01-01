@@ -11,11 +11,12 @@
 //! leaking — and cover the secret shapes transponder handles:
 //!
 //! - APNs device-token URL paths (`/3/device/<hex>`)
-//! - FCM registration tokens (`<app-instance>:<opaque-token>`)
+//! - FCM registration tokens (`<app-instance>:<opaque-token>` and `<id>:APA91…`)
 //! - Provider auth JWTs and opaque bearer credentials
 //! - PEM-encoded private keys
 //! - Nostr bech32 secret keys (`nsec1…`)
 //! - `ws://` / `wss://` relay URLs (the host can identify a private relay)
+//! - `http://` / `https://` URL credentials (`http(s)://<userinfo>@`)
 //! - `.onion` hostnames
 //! - Long hex runs (64+ chars: device tokens, keys, event ids)
 
@@ -24,15 +25,20 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// Replacement patterns, applied in order.
+/// Patterns applied before [`redact_fcm_registration_tokens`].
 ///
-/// Order matters: the APNs path pattern runs before the generic hex-run
-/// pattern so device tokens shorter than 64 hex chars are still caught when
-/// they appear in a request URL. Relay URLs run before bearer credentials,
-/// nsec keys, and FCM tokens so a greedy credential pattern cannot consume an
-/// adjacent `ws(s)://` scheme and expose the host. URLs also run before `.onion`
-/// so an onion relay URL is redacted as a whole.
-static REDACTIONS: LazyLock<[(Regex, &'static str); 8]> = LazyLock::new(|| {
+/// Order matters:
+/// - The APNs path pattern runs before the generic hex-run pattern so device
+///   tokens shorter than 64 hex chars are still caught in request URLs.
+/// - Relay URLs and authenticated HTTP(S) URLs run before FCM tokens, bearer
+///   credentials, and `nsec` keys so a greedy token pattern cannot consume an
+///   adjacent `ws(s)://` or `http(s)://` scheme and expose a relay host or
+///   HTTP(S) credentials. Relay URLs also run before `.onion` so an onion relay
+///   URL is redacted as a whole.
+/// - Every pattern here requires at least one character outside
+///   `[A-Za-z0-9_.:-]` (`/`, whitespace, or `@`), so none of them can match
+///   inside and fracture an FCM registration token.
+static PRE_FCM_REDACTIONS: LazyLock<[(Regex, &'static str); 4]> = LazyLock::new(|| {
     [
         (
             Regex::new(r"(?i)/3/device/[0-9a-f]+").expect("static redaction regex is valid"),
@@ -48,6 +54,42 @@ static REDACTIONS: LazyLock<[(Regex, &'static str); 8]> = LazyLock::new(|| {
         (
             Regex::new(r#"(?i)(wss?)://[^\s"']+"#).expect("static redaction regex is valid"),
             "[REDACTED-RELAY-URL]",
+        ),
+        (
+            // Keep apostrophes (valid unencoded URL userinfo per RFC 3986 /
+            // WHATWG) and allow greedy matching through any unescaped `@` in
+            // raw passwords up to the final authority `@`.
+            Regex::new(r#"(?i)(https?)://[^\s/?#"\\]+@"#).expect("static redaction regex is valid"),
+            "$1://[REDACTED]@",
+        ),
+    ]
+});
+
+/// Candidate FCM registration tokens.
+///
+/// FCM tokens are opaque, but the registration-token shape accepted by the push
+/// client is ASCII token punctuation with a colon separator. Keep the expensive
+/// "contains a colon" check outside the regex because Rust regexes deliberately
+/// do not support look-ahead.
+static FCM_REGISTRATION_TOKEN_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[A-Za-z0-9_.:-]{100,}").expect("static redaction regex is valid")
+});
+
+/// Patterns applied after [`redact_fcm_registration_tokens`].
+///
+/// These patterns either match shorter `<instance>:APA91…` FCM tokens or use
+/// characters wholly inside `[A-Za-z0-9_.:-]` (`nsec1`, JWT, `.onion`, 64+ hex
+/// runs). Running them after the `>= 100`-char FCM pass — and placing the
+/// shorter `:APA91` pattern first here — ensures an inner hex run or `nsec1`
+/// substring cannot insert `[REDACTED-…]` brackets that fracture an enclosing
+/// FCM token and leak its `<app-instance-id>:` prefix. `Bearer` stays ahead of
+/// bare JWTs so `Authorization: Bearer <jwt>` redacts as a single credential.
+static POST_FCM_REDACTIONS: LazyLock<[(Regex, &'static str); 6]> = LazyLock::new(|| {
+    [
+        (
+            Regex::new(r"[A-Za-z0-9_.-]+:APA91[A-Za-z0-9_.-]+")
+                .expect("static redaction regex is valid"),
+            "[REDACTED-FCM]",
         ),
         (
             Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}")
@@ -74,42 +116,30 @@ static REDACTIONS: LazyLock<[(Regex, &'static str); 8]> = LazyLock::new(|| {
     ]
 });
 
-/// Candidate FCM registration tokens.
-///
-/// FCM tokens are opaque, but the registration-token shape accepted by the push
-/// client is ASCII token punctuation with a colon separator. Keep the expensive
-/// "contains a colon" check outside the regex because Rust regexes deliberately
-/// do not support look-ahead.
-static FCM_REGISTRATION_TOKEN_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[A-Za-z0-9_.:-]{100,}").expect("static redaction regex is valid")
-});
-
 /// Redact secret-shaped substrings from `input`.
 ///
 /// Returns the input untouched (borrowed, no allocation) when no pattern
 /// matches — the common case for ordinary error and panic messages.
 pub(crate) fn redact(input: &str) -> Cow<'_, str> {
-    let has_simple_redaction = REDACTIONS
-        .iter()
-        .any(|(pattern, _)| pattern.is_match(input));
-    let has_fcm_token = contains_fcm_registration_token(input);
-    if !has_simple_redaction && !has_fcm_token {
-        return Cow::Borrowed(input);
+    let mut output = Cow::Borrowed(input);
+    apply_patterns(&mut output, PRE_FCM_REDACTIONS.as_slice());
+    if contains_fcm_registration_token(&output) {
+        output = Cow::Owned(redact_fcm_registration_tokens(&output));
     }
+    apply_patterns(&mut output, POST_FCM_REDACTIONS.as_slice());
+    output
+}
 
-    let mut output = input.to_owned();
-    for (pattern, replacement) in REDACTIONS.iter() {
-        if let Cow::Owned(redacted) = pattern.replace_all(&output, *replacement) {
-            output = redacted;
+fn apply_patterns(output: &mut Cow<'_, str>, patterns: &[(Regex, &'static str)]) {
+    for (pattern, replacement) in patterns {
+        // Gate `replace_all` behind `is_match`: replacements that expand
+        // captures (`$1`) allocate capture slots inside `captures_iter` even
+        // when the pattern does not match, which would break zero-allocation
+        // passthrough on clean strings.
+        if pattern.is_match(output) {
+            *output = Cow::Owned(pattern.replace_all(output, *replacement).into_owned());
         }
     }
-    // Run the broad FCM-token candidate last. In particular, redact relay URLs
-    // first so a token immediately followed by `wss://` cannot consume the URL
-    // scheme and expose its host.
-    if has_fcm_token {
-        output = redact_fcm_registration_tokens(&output);
-    }
-    Cow::Owned(output)
 }
 
 fn contains_fcm_registration_token(input: &str) -> bool {
@@ -201,6 +231,107 @@ mod tests {
 
         assert!(!output.contains(&token));
         assert_eq!(output, "panic while sending to FCM token [REDACTED-FCM]");
+    }
+
+    #[test]
+    fn fcm_token_containing_hex_or_nsec_substrings_is_not_fractured() {
+        // Use a non-APA91 opaque suffix so these prove the >=100-char FCM pass
+        // itself runs before hex/nsec redaction rather than relying on `:APA91`.
+        let hex_run = "a1b2c3d4".repeat(8); // 64 hex chars
+        let token_with_hex = format!("appInstanceId01:opaque_{hex_run}_tail0123456789");
+        assert!(token_with_hex.len() >= 100);
+        let hex_input = format!("FCM failure for {token_with_hex}");
+        let hex_output = redact(&hex_input);
+        assert_eq!(hex_output, "FCM failure for [REDACTED-FCM]");
+        assert!(!hex_output.contains("appInstanceId01"));
+
+        let nsec_like = format!("nsec1{}", "q".repeat(60));
+        let token_with_nsec = format!("appInstanceId02:opaque_{nsec_like}_tail0123456789");
+        assert!(token_with_nsec.len() >= 100);
+        let nsec_input = format!("FCM failure for {token_with_nsec}");
+        let nsec_output = redact(&nsec_input);
+        assert_eq!(nsec_output, "FCM failure for [REDACTED-FCM]");
+        assert!(!nsec_output.contains("appInstanceId02"));
+    }
+
+    #[test]
+    fn short_apa91_fcm_tokens_are_redacted() {
+        let short_token = "cZx1AbC-dEf:APA91bH-Token_value.with-allowed_chars0123456789";
+        assert!(short_token.len() < 100);
+        let input = format!("FCM rejected token {short_token}");
+        let output = redact(&input);
+        assert_eq!(output, "FCM rejected token [REDACTED-FCM]");
+        assert!(!output.contains("cZx1AbC-dEf"));
+
+        // Adjacent relay URL still stays redacted too.
+        let adjacent = format!("{short_token}wss://relay.secret.example/path");
+        assert_eq!(redact(&adjacent), "[REDACTED-FCM][REDACTED-RELAY-URL]");
+
+        // A short (<100 char) APA91 token containing a 64-hex run must not fracture.
+        let short_with_hex = format!("inst1:APA91b{}", "ab".repeat(32));
+        assert!(short_with_hex.len() < 100);
+        assert_eq!(redact(&short_with_hex), "[REDACTED-FCM]");
+    }
+
+    #[test]
+    fn http_url_credentials_are_redacted_without_matching_clean_urls() {
+        let dsn_key = "a1b2c3d4e5f60718293a4b5c6d7e8f90"; // 32 hex chars (< 64)
+        let dsn = format!("failed sending to https://{dsn_key}@glitchtip.example/1");
+        let output = redact(&dsn);
+        assert!(!output.contains(dsn_key));
+        assert_eq!(
+            output,
+            "failed sending to https://[REDACTED]@glitchtip.example/1"
+        );
+
+        let basic_auth = "proxy http://user:s3cr3t@proxy.internal:8080/path refused";
+        let output = redact(basic_auth);
+        assert!(!output.contains("s3cr3t"));
+        assert!(!output.contains("user:"));
+        assert_eq!(
+            output,
+            "proxy http://[REDACTED]@proxy.internal:8080/path refused"
+        );
+
+        // Apostrophes are valid unencoded URL userinfo and must not bypass redaction.
+        let apostrophe_auth = "https://alice:don'tshare@proxy.example/";
+        let output = redact(apostrophe_auth);
+        assert!(!output.contains("don'tshare"));
+        assert_eq!(output, "https://[REDACTED]@proxy.example/");
+
+        // Unescaped `@` inside a raw password must be consumed up to the final `@`.
+        let at_in_password = "proxy http://user:p@ss@proxy.internal refused";
+        let output = redact(at_in_password);
+        assert!(!output.contains("p@ss"));
+        assert!(!output.contains("ss@"));
+        assert_eq!(output, "proxy http://[REDACTED]@proxy.internal refused");
+
+        // An adjacent FCM token must not consume `https:` and leave credentials exposed.
+        let fcm = format!("{}:APA91{}", "fzd".repeat(12), "AbC_-.123".repeat(8));
+        let adjacent_http = format!("{fcm}https://user:s3cr3t@proxy.example/");
+        let output = redact(&adjacent_http);
+        assert!(!output.contains("s3cr3t"));
+        assert!(!output.contains(&fcm));
+        assert_eq!(output, "[REDACTED-FCM]//[REDACTED]@proxy.example/");
+
+        // Onion host behind authenticated HTTPS URL is also redacted.
+        let onion_auth = "GET https://user:s3cr3t@vwxyz234abcdefgh.onion/path failed";
+        let output = redact(onion_auth);
+        assert!(!output.contains("s3cr3t"));
+        assert!(!output.contains("vwxyz234abcdefgh"));
+        assert_eq!(output, "GET https://[REDACTED].onion/path failed");
+
+        // Clean URLs followed by email addresses or query params with `@` pass through borrowed.
+        for clean in [
+            "https://api.example.com/v1/notify?email=alice@example.com",
+            "https://api.example.com?email=alice@example.com",
+            "https://api.example.com#alice@example.com",
+            r#"{"url":"https://api.example.com","email":"alice@example.com"}"#,
+        ] {
+            let output = redact(clean);
+            assert!(matches!(output, Cow::Borrowed(_)), "{clean} -> {output}");
+            assert_eq!(output, clean);
+        }
     }
 
     #[test]
