@@ -154,12 +154,24 @@ impl EventProcessor {
 
     /// Process an incoming event, and record how that ended.
     pub async fn process(&self, event: &Event) -> EventOutcome {
+        self.process_with_now(event, Timestamp::now()).await
+    }
+
+    /// Process an incoming event evaluated against an explicit wall-clock
+    /// timestamp (used to exercise frozen historical interop fixtures without
+    /// rewrapping them).
+    #[cfg(test)]
+    pub(crate) async fn process_at(&self, event: &Event, now: Timestamp) -> EventOutcome {
+        self.process_with_now(event, now).await
+    }
+
+    async fn process_with_now(&self, event: &Event, now: Timestamp) -> EventOutcome {
         let _in_flight = InFlightEvent::new(&self.metrics);
         let started_at = Instant::now();
         self.metrics.record_event_received();
         trace!("Received Nostr notification event");
 
-        let outcome = self.process_once(event).await;
+        let outcome = self.process_once(event, now).await;
 
         let duration = started_at.elapsed().as_secs_f64();
         self.metrics.record_event_outcome(outcome, duration);
@@ -173,8 +185,8 @@ impl EventProcessor {
     }
 
     /// Queue the pushes of an event, unless its trigger was processed before.
-    async fn process_once(&self, event: &Event) -> EventOutcome {
-        let (content_hash, trigger) = match self.parse_trigger(event).await {
+    async fn process_once(&self, event: &Event, now: Timestamp) -> EventOutcome {
+        let (content_hash, trigger) = match self.parse_trigger(event, now).await {
             Ok(parsed) => parsed,
             Err(error) => {
                 // Not a warning: anyone can send such events, and would decide
@@ -258,7 +270,11 @@ impl EventProcessor {
     }
 
     /// Unwrap, validate, and parse a trigger before it can enter the content-hash cache.
-    async fn parse_trigger(&self, event: &Event) -> Result<(TriggerKey, ParsedTrigger)> {
+    async fn parse_trigger(
+        &self,
+        event: &Event,
+        now: Timestamp,
+    ) -> Result<(TriggerKey, ParsedTrigger)> {
         let nip59_handler = Arc::clone(&self.nip59_handler);
         let event = event.clone();
         let max_tokens = self.max_tokens_per_event;
@@ -267,7 +283,7 @@ impl EventProcessor {
 
         self.run_blocking_crypto(move || {
             let started_at = Instant::now();
-            let notification = nip59_handler.unwrap_sync(&event);
+            let notification = nip59_handler.unwrap_sync_at(&event, now);
             metrics.observe_gift_wrap_unwrap_duration(
                 OperationOutcome::of(&notification),
                 started_at.elapsed().as_secs_f64(),
@@ -748,6 +764,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_and_future_rumors_fail_without_dispatch_or_dedup_entry() {
+        let server_keys = Keys::generate();
+        let (processor, metrics) = processor(&server_keys);
+        let content = trigger_content(&[encrypt(&server_keys, &TestToken::apns(DEVICE))]);
+        let now = Timestamp::now().as_secs();
+
+        let wrap_at = |created_at: Timestamp| {
+            let sender = Keys::generate();
+            let rumor = EventBuilder::new(
+                Kind::Custom(crate::crypto::nip59::KIND_NOTIFICATION_REQUEST),
+                &content,
+            )
+            .tag(Tag::parse(["v", "marmot-push-v1"]).unwrap())
+            .custom_created_at(created_at)
+            .finalize_unsigned(sender.public_key());
+            nostr_sdk::prelude::GiftWrapBuilder::new(server_keys.public_key(), rumor)
+                .finalize(&sender)
+                .unwrap()
+        };
+
+        let stale = wrap_at(Timestamp::from_secs(now.saturating_sub(3600 + 60)));
+        let future = wrap_at(Timestamp::from_secs(now.saturating_add(600 + 60)));
+
+        let log = LogCapture::start(tracing::Level::DEBUG);
+        assert_eq!(processor.process(&stale).await, Failed);
+        assert_eq!(processor.process(&future).await, Failed);
+
+        assert_eq!(processor.seen_events().await.len(), 0);
+        assert_eq!(queued(&metrics, "apns"), 0.0);
+        assert_eq!(timed(&metrics, "gift_wrap_unwrap", "failed"), 2);
+        let logs = log.text();
+        assert!(
+            logs.contains("Notification rumor timestamp is stale"),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("Notification rumor timestamp is too far in the future"),
+            "{logs}"
+        );
+        assert!(!logs.contains(DEVICE), "{logs}");
+    }
+
+    #[tokio::test]
     async fn a_trigger_with_more_tokens_than_allowed_is_rejected() {
         let server_keys = Keys::generate();
         let (processor, _) = processor_with(&server_keys, |server| server.max_tokens_per_event = 1);
@@ -862,7 +921,10 @@ mod tests {
             let server_keys = Keys::generate();
             let event = apns_trigger(&server_keys, DEVICE).await;
             let (processor, metrics) = processor(&server_keys);
-            let (content_hash, _) = processor.parse_trigger(&event).await.unwrap();
+            let (content_hash, _) = processor
+                .parse_trigger(&event, Timestamp::now())
+                .await
+                .unwrap();
 
             // Hold the dedup pause gate so `delivery` stops right after
             // `parse_trigger`, before acquiring its reservation.
@@ -1014,8 +1076,11 @@ mod tests {
 
             let parse_processor = Arc::clone(&processor);
             let parse_event = event.clone();
-            let parse_task =
-                tokio::spawn(async move { parse_processor.parse_trigger(&parse_event).await });
+            let parse_task = tokio::spawn(async move {
+                parse_processor
+                    .parse_trigger(&parse_event, Timestamp::now())
+                    .await
+            });
 
             // Yield to let `parse_task` start and hit `spawn_blocking`; a sibling
             // async task still makes progress on the single worker thread.
@@ -1061,7 +1126,10 @@ mod tests {
             let (processor, metrics) = processor_with(&server_keys, |server| {
                 server.encrypted_token_rate_limit_per_minute = 1;
             });
-            let (_, parsed_trigger) = processor.parse_trigger(&event).await.unwrap();
+            let (_, parsed_trigger) = processor
+                .parse_trigger(&event, Timestamp::now())
+                .await
+                .unwrap();
 
             // Occupy the single blocking thread so `queue_pushes` charges the
             // encrypted-token limiter and then waits on `spawn_blocking`.
@@ -1258,7 +1326,10 @@ mod tests {
             let server_keys = Keys::generate();
             let event = apns_trigger(&server_keys, DEVICE).await;
             let (processor, metrics) = processor(&server_keys);
-            let (content_hash, _) = processor.parse_trigger(&event).await.unwrap();
+            let (content_hash, _) = processor
+                .parse_trigger(&event, Timestamp::now())
+                .await
+                .unwrap();
             let first_delivery = processor.try_reserve(content_hash).await.acquired();
 
             let mut duplicate = Box::pin(processor.process(&event));
@@ -1871,10 +1942,27 @@ mod tests {
             assert_eq!(*fcm.device_token, field("fcm_token").into_bytes());
 
             let event = Event::from_json(fixture["gift_wrap"].to_string()).unwrap();
+            // Fixture generated at 2026-12-12T09:00:03Z (1h47m before commit
+            // `d2476045` froze it). Its outer gift-wrap `created_at` (1796997025)
+            // is NIP-59 randomized ~19h earlier, while the inner MDK-built
+            // rumor carries the real send time and must pass the production
+            // freshness window when evaluated at a fixed receive timestamp.
+            const FIXTURE_RECEIVED_AT: u64 = 1_797_066_008;
+            assert!(
+                FIXTURE_RECEIVED_AT >= event.created_at.as_secs()
+                    && FIXTURE_RECEIVED_AT
+                        <= event.created_at.as_secs()
+                            + crate::defaults::NIP59_TIMESTAMP_TWEAK_WINDOW_SECS
+            );
             let provider = provider_server(Duration::ZERO).await;
             let dispatcher = dispatcher_sending_to(&provider, &provider, metrics.clone()).await;
             processor.push_dispatcher = Arc::new(dispatcher);
-            assert_eq!(processor.process(&event).await, Processed);
+            assert_eq!(
+                processor
+                    .process_at(&event, Timestamp::from_secs(FIXTURE_RECEIVED_AT))
+                    .await,
+                Processed
+            );
             processor.push_dispatcher.wait_for_completion().await;
             assert_eq!(
                 devices_asked_for(&provider).await,
@@ -1973,7 +2061,10 @@ mod tests {
                         random_v2_padding_chunk(),
                     ]))
                     .await;
-                let (_, parsed_trigger) = processor.parse_trigger(&event).await.unwrap();
+                let (_, parsed_trigger) = processor
+                    .parse_trigger(&event, Timestamp::now())
+                    .await
+                    .unwrap();
 
                 // Occupy the only blocking thread. A padding-only v2 trigger
                 // fails header prechecks synchronously and must not touch the

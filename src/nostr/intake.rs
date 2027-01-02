@@ -25,6 +25,7 @@ use tracing::debug;
 
 use super::client::{BoxedFuture, MAX_RELAY_MESSAGE_LEN};
 use super::relays::{Connection, Relays};
+use super::transport::redact_onion_relay;
 use crate::defaults::{MAX_INTAKE_VERIFY_CONCURRENCY, NIP59_TIMESTAMP_TWEAK_WINDOW_SECS};
 use crate::metrics::Metrics;
 
@@ -135,14 +136,14 @@ impl RelayIntake {
 
     /// Handle one relay message. Returns whether nostr-sdk should see it too.
     async fn receive(&self, connection: &Connection, text: &str) -> bool {
-        let relay_url = connection.relay_url();
+        let relay = redact_onion_relay(connection.relay_url());
         // Log sizes only: a relay controls the text.
         if text.len() > MAX_RELAY_MESSAGE_LEN {
-            debug!(relay = %relay_url, size = text.len(), "Dropped oversized relay message");
+            debug!(%relay, size = text.len(), "Dropped oversized relay message");
             return false;
         }
         let Ok(message) = RelayMessage::from_json(text) else {
-            debug!(relay = %relay_url, size = text.len(), "Dropped unreadable relay message");
+            debug!(%relay, size = text.len(), "Dropped unreadable relay message");
             return false;
         };
 
@@ -165,7 +166,7 @@ impl RelayIntake {
                     || event.tags.expiration().is_some()
                     || self.verify_event(event.into_owned()).await.is_none()
                 {
-                    debug!(relay = %relay_url, "Dropped unexpected relay event");
+                    debug!(%relay, "Dropped unexpected relay event");
                     return false;
                 }
             }
@@ -206,8 +207,9 @@ impl RelayIntake {
                 .as_secs()
                 .saturating_sub(MAX_GIFT_WRAP_AGE_SECS),
         );
+        let relay = redact_onion_relay(connection.relay_url());
         if event.created_at < min_created_at {
-            debug!(relay = %connection.relay_url(), "Dropped stale gift wrap");
+            debug!(%relay, "Dropped stale gift wrap");
             return;
         }
         if !event
@@ -215,14 +217,14 @@ impl RelayIntake {
             .iter()
             .any(|tag| tag.kind() == "p" && tag.content() == Some(self.server_pubkey_hex.as_ref()))
         {
-            debug!(relay = %connection.relay_url(), "Dropped off-recipient gift wrap");
+            debug!(%relay, "Dropped off-recipient gift wrap");
             return;
         }
         if self.seen().contains(&event.id) {
             return;
         }
         let Some(event) = self.verify_event(event).await else {
-            debug!(relay = %connection.relay_url(), "Dropped invalid or expired gift wrap");
+            debug!(%relay, "Dropped invalid or expired gift wrap");
             return;
         };
 
@@ -958,5 +960,71 @@ mod tests {
         assert_eq!(seen, passed_on);
         assert_eq!(queued(&mut events), [trigger.id]);
         assert_eq!(intake.relays.counts().connected(), 0);
+    }
+
+    #[tokio::test]
+    async fn debug_logs_redact_onion_relays_and_preserve_clearnet_urls() {
+        let server = Keys::generate();
+        let (intake, _events) = test_intake_for(&server);
+        let onion = RelayUrl::parse("ws://secretintake123456.onion:8080/relay").unwrap();
+        let clearnet = relay("visible");
+
+        let oversized = "x".repeat(MAX_RELAY_MESSAGE_LEN + 1);
+        let unreadable = "not json";
+        let unexpected = EventBuilder::new(Kind::TextNote, "note")
+            .finalize(&Keys::generate())
+            .unwrap();
+        let stale = EventBuilder::new(Kind::GiftWrap, "stale")
+            .tag(Tag::public_key(server.public_key()))
+            .custom_created_at(Timestamp::from_secs(1))
+            .finalize(&Keys::generate())
+            .unwrap();
+        let off_recipient = EventBuilder::new(Kind::GiftWrap, "off-recipient")
+            .finalize(&Keys::generate())
+            .unwrap();
+        let expired = EventBuilder::new(Kind::GiftWrap, "expired")
+            .tag(Tag::public_key(server.public_key()))
+            .tag(Tag::expiration(Timestamp::from_secs(1)))
+            .finalize(&Keys::generate())
+            .unwrap();
+
+        let log = LogCapture::start(tracing::Level::DEBUG);
+
+        for target in [&onion, &clearnet] {
+            let conn = intake.relays.connected(target.clone());
+            let (_, id) = intake.relays.next_request().await;
+            assert!(intake.receive(&conn, &eose(&id)).await);
+
+            for msg in [
+                oversized.clone(),
+                unreadable.to_string(),
+                event_message(&id, &unexpected),
+                event_message(&id, &stale),
+                event_message(&id, &off_recipient),
+                event_message(&id, &expired),
+            ] {
+                assert!(!intake.receive(&conn, &msg).await);
+            }
+        }
+
+        let logs = log.text();
+        assert!(
+            !logs.contains("secretintake123456"),
+            "onion host leaked in logs:\n{logs}"
+        );
+        assert!(
+            !logs.contains(".onion"),
+            ".onion suffix leaked in logs:\n{logs}"
+        );
+        assert_eq!(
+            logs.matches("ws://[REDACTED-ONION]").count(),
+            6,
+            "all 6 intake debug log sites must emit redacted onion placeholder:\n{logs}"
+        );
+        assert_eq!(
+            logs.matches("wss://visible.example.com").count(),
+            6,
+            "all 6 intake debug log sites must preserve ClearNet relay URL:\n{logs}"
+        );
     }
 }

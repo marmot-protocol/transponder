@@ -12,6 +12,8 @@ use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, warn};
 
+use super::transport::redact_onion_relay;
+
 /// Wait before asking a relay again after it closes the subscription or times
 /// out waiting for `EOSE`. After `auth-required`, this lets the answer to the
 /// relay's NIP-42 challenge land first. After `rate-limited` and the like, it
@@ -190,7 +192,7 @@ impl Relays {
         });
         if failed == self.max_reconnect_attempts.saturating_add(1) {
             warn!(
-                relay = %relay_url,
+                relay = %redact_onion_relay(relay_url),
                 attempts = failed,
                 "Relay remains unavailable after the configured reconnect-attempt threshold; retrying indefinitely"
             );
@@ -294,6 +296,7 @@ impl Relays {
             false
         });
         if let Some((relay, attempt)) = timed_out {
+            let relay = redact_onion_relay(&relay);
             let timeout_secs = EOSE_TIMEOUT.as_secs();
             match attempt {
                 1 => {
@@ -405,7 +408,10 @@ impl Connection {
                 *subscription = Subscription::Due(Instant::now() + resubscribe_delay(attempt));
             });
 
-        let (relay, reason) = (&self.relay_url, relay_reason_prefix(message));
+        let (relay, reason) = (
+            redact_onion_relay(&self.relay_url),
+            relay_reason_prefix(message),
+        );
         match attempt {
             // It was replaced before, or the relay says so twice.
             0 => {}
@@ -798,5 +804,66 @@ mod tests {
         ] {
             assert_eq!(relay_reason_prefix(message), reason);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn console_logs_redact_onion_relays_and_preserve_clearnet_urls() {
+        let onion = RelayUrl::parse("wss://secretrelays123456.onion:443/v1").unwrap();
+        let clearnet = url("visible");
+        let relays = Relays::new([onion.clone(), clearnet.clone()], 1);
+        let log = LogCapture::start(tracing::Level::DEBUG);
+
+        // 1. Reconnect-threshold warning (`connecting`).
+        for target in [&onion, &clearnet] {
+            for _ in 0..3 {
+                relays.connecting(target);
+            }
+        }
+
+        // 2. EOSE timeouts (attempt 1 = WARN, attempt 2 = DEBUG).
+        for target in [&onion, &clearnet] {
+            let conn = relays.connected(target.clone());
+            let _sub1 = relays.next_action().await;
+            assert!(matches!(
+                relays.next_action().await,
+                SubscriptionAction::Close { .. }
+            ));
+            let _sub2 = relays.next_action().await;
+            assert!(matches!(
+                relays.next_action().await,
+                SubscriptionAction::Close { .. }
+            ));
+            drop(conn);
+        }
+
+        // 3. Relay-initiated CLOSED (attempt 1 = WARN, attempt 2 = DEBUG).
+        for target in [&onion, &clearnet] {
+            let conn = relays.connected(target.clone());
+            let (_, _, id1) = next_request(&relays).await;
+            conn.closed(&id1, "rate-limited: slow down");
+            let (_, _, id2) = next_request(&relays).await;
+            conn.closed(&id2, "rate-limited: slow down");
+            drop(conn);
+        }
+
+        let logs = log.text();
+        assert!(
+            !logs.contains("secretrelays123456"),
+            "onion host leaked in logs:\n{logs}"
+        );
+        assert!(
+            !logs.contains(".onion"),
+            ".onion suffix leaked in logs:\n{logs}"
+        );
+        assert_eq!(
+            logs.matches("wss://[REDACTED-ONION]").count(),
+            5,
+            "all 5 relay log sites must emit redacted onion placeholder:\n{logs}"
+        );
+        assert_eq!(
+            logs.matches("wss://visible.example.com").count(),
+            5,
+            "all 5 relay log sites must preserve ClearNet relay URL:\n{logs}"
+        );
     }
 }

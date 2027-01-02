@@ -17,6 +17,7 @@ use crate::keys::{load_push_v2_keyring, load_server_keys};
 use crate::metrics::Metrics;
 use crate::nostr::client::RelayClient;
 use crate::nostr::events::EventProcessor;
+use crate::nostr::redact_onion_relay;
 use crate::push::PushDispatcher;
 use crate::server::HealthServer;
 use crate::shutdown::{force_quit_on_next_signal, stop_signal};
@@ -160,7 +161,7 @@ async fn publish_inbox_relays_to_relay(
                     // Omit the relay URL from ERROR logs (forwarded to GlitchTip).
                     error!(error = %error, "Failed to publish inbox relay list; retrying");
                 } else {
-                    let (relay, attempt) = (&relay_url, attempts);
+                    let (relay, attempt) = (redact_onion_relay(&relay_url), attempts);
                     warn!(%relay, %error, attempt, "Failed to publish inbox relay list; retrying");
                 }
             }
@@ -639,6 +640,60 @@ mod tests {
         assert!(
             warn_lines.len() >= 2,
             "retries after the first failure must log WARN:\n{captured}"
+        );
+        assert!(
+            warn_lines.iter().all(|line| line.contains(&url)),
+            "ClearNet retry WARN logs must retain the relay URL:\n{captured}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inbox_relay_retry_warn_logs_redact_onion_relays() {
+        let onion = RelayUrl::parse("ws://secretapp123456.onion:8080/relay").unwrap();
+        let metrics = Metrics::new();
+        let (relay_client, _events) =
+            RelayClient::new(Keys::generate(), test_relay_config(vec![]), metrics.clone())
+                .await
+                .unwrap();
+        let relay_client = Arc::new(relay_client);
+        let _conn = relay_client.connect_test_relay(onion.clone());
+
+        let log = LogCapture::start(tracing::Level::WARN);
+        let _ = timeout(
+            Duration::from_millis(35),
+            publish_inbox_relays_to_relay(relay_client, onion, Duration::from_millis(10)),
+        )
+        .await;
+
+        let captured = log.text();
+        let error_lines: Vec<&str> = captured
+            .lines()
+            .filter(|line| line.contains("ERROR"))
+            .collect();
+        let warn_lines: Vec<&str> = captured
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .collect();
+        assert_eq!(error_lines.len(), 1, "{captured}");
+        assert!(warn_lines.len() >= 2, "{captured}");
+        assert!(
+            !captured.contains("secretapp123456"),
+            "onion host leaked in logs:\n{captured}"
+        );
+        assert!(
+            !captured.contains(".onion"),
+            ".onion suffix leaked in logs:\n{captured}"
+        );
+        assert!(
+            !error_lines[0].contains("[REDACTED-ONION]"),
+            "ERROR log must omit relay URL altogether:\n{}",
+            error_lines[0]
+        );
+        assert!(
+            warn_lines
+                .iter()
+                .all(|line| line.contains("ws://[REDACTED-ONION]")),
+            "retry WARN logs must redact onion relay URL:\n{captured}"
         );
     }
 

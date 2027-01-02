@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 
 use super::intake::RelayIntake;
 use super::relays::{Relays, SubscriptionAction, relay_reason_prefix};
-use super::transport::{ClearnetTransport, OnionHost, classify_onion_host};
+use super::transport::{ClearnetTransport, OnionHost, classify_onion_host, redact_onion_relay};
 use crate::config::RelayConfig;
 use crate::defaults::NIP59_TIMESTAMP_TWEAK_WINDOW_SECS;
 use crate::error::{Error, Result};
@@ -192,7 +192,9 @@ impl RelayClient {
     async fn send_relay_msg(&self, relay_url: &RelayUrl, msg: ClientMessage<'_>) -> Option<String> {
         match self.client.send_msg(msg).to([relay_url]).await {
             Ok(mut output) => output.failed.remove(relay_url),
-            Err(error) => Some(error.to_string()),
+            // Pool errors such as `RelayNotFound` embed the raw relay URL in
+            // their display string, so keep only the bounded error kind.
+            Err(error) => Some(error.kind().to_string()),
         }
     }
 
@@ -205,14 +207,22 @@ impl RelayClient {
                     let filter = new_gift_wraps(self.keys.public_key(), Timestamp::now().as_secs());
                     let request = ClientMessage::req(id.clone(), filter);
                     if let Some(error) = self.send_relay_msg(&relay_url, request).await {
-                        warn!(relay = %relay_url, error, "Failed to subscribe; trying again");
+                        warn!(
+                            relay = %redact_onion_relay(&relay_url),
+                            error,
+                            "Failed to subscribe; trying again"
+                        );
                         self.relays.request_failed(&relay_url, &id);
                     }
                 }
                 SubscriptionAction::Close { relay_url, id } => {
                     let close = ClientMessage::close(id);
                     if let Some(error) = self.send_relay_msg(&relay_url, close).await {
-                        debug!(relay = %relay_url, error, "Failed to close timed-out subscription");
+                        debug!(
+                            relay = %redact_onion_relay(&relay_url),
+                            error,
+                            "Failed to close timed-out subscription"
+                        );
                     }
                 }
             }
@@ -259,6 +269,12 @@ impl RelayClient {
     /// Wait until `relay_url` is connected.
     pub(crate) async fn wait_for_relay_connected(&self, relay_url: &RelayUrl) {
         self.relays.wait_for_connected(relay_url).await;
+    }
+
+    /// Mark `relay_url` as connected until the returned guard is dropped.
+    #[cfg(test)]
+    pub(crate) fn connect_test_relay(&self, relay_url: RelayUrl) -> impl Drop + use<> {
+        self.relays.connected(relay_url)
     }
 
     /// Publish the relays of this server as its inbox relays (kind 10050) to
@@ -322,7 +338,10 @@ impl RelayClient {
             .await
             .map_err(|error| format_inbox_relay_error("fetch", &error))?;
         if existing == self.relay_urls {
-            info!(relay = %relay_url, "Skipping kind 10050 publish; inbox relay list unchanged");
+            info!(
+                relay = %redact_onion_relay(relay_url),
+                "Skipping kind 10050 publish; inbox relay list unchanged"
+            );
             return Ok(());
         }
 
@@ -343,7 +362,10 @@ impl RelayClient {
             .await
             .map_err(|error| format_inbox_relay_error("publish", &error))?;
 
-        info!(relay = %relay_url, "Published kind 10050 inbox relay list");
+        info!(
+            relay = %redact_onion_relay(relay_url),
+            "Published kind 10050 inbox relay list"
+        );
         Ok(())
     }
 
@@ -427,7 +449,7 @@ fn parse_clearnet_relay_url(
             return Err("must use wss://; set relays.allow_unencrypted_clearnet_relays=true only for local development".into());
         }
         warn!(
-            relay = %relay_url,
+            relay = %redact_onion_relay(&relay_url),
             "Unencrypted ClearNet relay URL explicitly allowed; use only for local development"
         );
     }
@@ -456,8 +478,15 @@ fn parse_relay_url(url: &str) -> std::result::Result<RelayUrl, String> {
     let relay_url = RelayUrl::parse(url)
         .map_err(|error| format!("is not a valid ws:// or wss:// URL: {error}"))?;
     let url = <&Url>::from(&relay_url);
-    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
-        return Err("must not have a user name, password or fragment, because it is public".into());
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "must not have a user name, password, query string, or fragment, because it is public"
+                .into(),
+        );
     }
     Ok(relay_url)
 }
@@ -605,6 +634,64 @@ mod tests {
         assert!(log.contains("error"), "it should say why: {log}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stay_subscribed_redacts_onion_relays_and_preserves_clearnet_urls() {
+        let clearnet = RelayUrl::parse("wss://visible.example.com").unwrap();
+        let onion = RelayUrl::parse("ws://secretclient123456.onion:8080/relay").unwrap();
+        let (client, _events) = test_client(test_relay_config(vec![clearnet.to_string()])).await;
+
+        let _clearnet_conn = client.relays.connected(clearnet.clone());
+        let _onion_conn = client.relays.connected(onion.clone());
+        // Consume both initial Subscribe actions so both relays sit in
+        // `Requested` and hit EOSE timeout (`Close` -> `debug!`), then retry
+        // (`Subscribe` -> `warn!`) inside `stay_subscribed`.
+        assert!(matches!(
+            client.relays.next_action().await,
+            SubscriptionAction::Subscribe { .. }
+        ));
+        assert!(matches!(
+            client.relays.next_action().await,
+            SubscriptionAction::Subscribe { .. }
+        ));
+
+        let log = LogCapture::start(tracing::Level::DEBUG);
+        let _ = timeout(Duration::from_secs(33), client.stay_subscribed()).await;
+
+        let logs = log.text();
+        let close_lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("Failed to close timed-out subscription"))
+            .collect();
+        let subscribe_lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("Failed to subscribe; trying again"))
+            .collect();
+        assert_eq!(close_lines.len(), 2, "{logs}");
+        assert_eq!(subscribe_lines.len(), 2, "{logs}");
+        assert!(
+            !logs.contains("secretclient123456"),
+            "onion host leaked in logs:\n{logs}"
+        );
+        assert!(
+            !logs.contains(".onion"),
+            ".onion suffix leaked in logs:\n{logs}"
+        );
+        for lines in [&close_lines, &subscribe_lines] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("ws://[REDACTED-ONION]")),
+                "expected redacted onion relay:\n{logs}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("wss://visible.example.com")),
+                "expected ClearNet relay URL:\n{logs}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_metrics_show_the_state_of_the_relays() {
         let relay = MockRelay::run().await.unwrap();
@@ -729,6 +816,100 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tor")]
+    #[tokio::test]
+    async fn sdk_logs_for_configured_onion_relay_are_redacted_by_console_layer() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        // Point Arti's data dir at a regular file so initialization fails
+        // locally and deterministically without opening any network sockets,
+        // exercising nostr-sdk's Connecting / Connection failed / Disconnected
+        // console logs end-to-end in both JSON and pretty formats.
+        let data = tempfile::tempdir().unwrap();
+        let blocked_dir = data.path().join("arti");
+        std::fs::write(&blocked_dir, b"not a directory").unwrap();
+
+        for format in [
+            crate::config::LogFormat::Json,
+            crate::config::LogFormat::Pretty,
+        ] {
+            let mut config = test_relay_config(vec![]);
+            config.onion = vec!["ws://secretrealclient123456.onion:8080/relay".into()];
+            config.tor_data_dir = blocked_dir.to_string_lossy().into_owned();
+            config.connection_timeout_secs = 0;
+
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let writer = Arc::new(file.reopen().unwrap());
+            let filter = tracing_subscriber::EnvFilter::try_new("debug").unwrap();
+            let subscriber = tracing_subscriber::registry().with(crate::telemetry::console_layer(
+                format,
+                filter,
+                writer,
+                &config.onion,
+            ));
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let (client, _events) = test_client(config).await;
+            let _ = client.connect().await;
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let text = std::fs::read_to_string(file.path()).unwrap();
+                    if text.contains("Connection failed.") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("nostr-sdk must log the failed onion connection");
+            client.disconnect().await;
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let text = std::fs::read_to_string(file.path()).unwrap();
+                    if text.contains("Auto connect loop terminated.") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("nostr-sdk must finish relay shutdown");
+
+            drop(_guard);
+            let output = std::fs::read_to_string(file.path()).unwrap();
+            assert!(
+                output.contains("nostr_sdk::relay::inner"),
+                "{format:?}: expected nostr-sdk to emit relay lifecycle logs:\n{output}"
+            );
+            assert!(
+                output.contains("Connection failed."),
+                "{format:?}: expected SDK ERROR log:\n{output}"
+            );
+            assert!(
+                output.contains("Completely disconnected from"),
+                "{format:?}: expected SDK INFO disconnect log:\n{output}"
+            );
+            assert!(
+                !output.contains("secretrealclient123456"),
+                "{format:?}: onion host leaked via SDK logs:\n{output}"
+            );
+            assert!(
+                !output.contains(".onion"),
+                "{format:?}: .onion suffix leaked via SDK logs:\n{output}"
+            );
+            assert!(
+                output.contains("ws://[REDACTED-ONION]"),
+                "{format:?}: expected redacted onion placeholder in SDK logs:\n{output}"
+            );
+            if format == crate::config::LogFormat::Json {
+                for line in output.lines() {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .unwrap_or_else(|e| panic!("invalid JSON log line ({e}): {line}"));
+                }
+            }
+        }
+    }
+
     #[cfg(not(feature = "tor"))]
     #[tokio::test]
     async fn tor_relays_need_a_build_with_tor() {
@@ -758,13 +939,82 @@ mod tests {
             ("wss://private@relay.example.com", "must not have a user"),
             ("wss://:private@relay.example.com", "must not have a user"),
             ("wss://relay.example.com/#private", "must not have a user"),
+            ("wss://relay.example.com/?token=private", "query"),
+            ("wss://relay.example.com?", "query"),
+            ("wss://relay.example.com/?", "query"),
         ] {
             let mut config = test_relay_config(vec!["wss://relay.example.com".into(), url.into()]);
             config.allow_unencrypted_clearnet_relays = false;
             let error = parse_relay_urls(&config).unwrap_err().to_string();
-            let expected = format!("Nostr error: Entry 2 of relays.clearnet {problem}");
-            assert!(error.starts_with(&expected), "{url}: {error}");
+            let prefix = "Nostr error: Entry 2 of relays.clearnet ";
+            assert!(error.starts_with(prefix), "{url}: {error}");
+            assert!(error.contains(problem), "{url}: {error}");
             assert!(!error.to_ascii_lowercase().contains("private"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn query_strings_in_relay_urls_are_rejected_without_echoing_secrets() {
+        for raw in [
+            "wss://relay.example.com/?token=secret",
+            "wss://relay.example.com?",
+            "wss://relay.example.com/?",
+            "ws://secret123456.onion/?k=v",
+            "ws://secret123456.onion?",
+        ] {
+            let err = parse_relay_url(raw).unwrap_err();
+            assert!(err.contains("query"), "{raw}: {err}");
+            for forbidden in [
+                "secret",
+                "token",
+                "k=v",
+                "example.com",
+                "example.onion",
+                ".onion",
+            ] {
+                assert!(
+                    !err.to_ascii_lowercase().contains(forbidden),
+                    "{raw} leaked {forbidden} in {err}"
+                );
+            }
+        }
+
+        // Also verify rejection through `RelayClient::new` for ClearNet URLs
+        // and through `parse_onion_relay_url` for `.onion` URLs.
+        for raw in [
+            "wss://relay.example.com/?token=secret",
+            "wss://relay.example.com?",
+        ] {
+            let config = test_relay_config(vec![raw.into()]);
+            let err = RelayClient::new(Keys::generate(), config, Metrics::new())
+                .await
+                .err()
+                .expect("query string relay URL must fail RelayClient::new")
+                .to_string();
+            assert!(err.contains("query"), "{raw}: {err}");
+            assert!(!err.contains("secret"), "{raw}: {err}");
+            assert!(!err.contains("relay.example.com"), "{raw}: {err}");
+        }
+
+        for raw in ["ws://secret123456.onion/?k=v", "ws://secret123456.onion?"] {
+            let err = parse_onion_relay_url(raw).unwrap_err();
+            assert!(err.contains("query"), "{raw}: {err}");
+            assert!(!err.contains("secret123456"), "{raw}: {err}");
+            assert!(!err.contains("k=v"), "{raw}: {err}");
+
+            #[cfg(feature = "tor")]
+            {
+                let mut config = test_relay_config(vec![]);
+                config.onion = vec![raw.into()];
+                let err = RelayClient::new(Keys::generate(), config, Metrics::new())
+                    .await
+                    .err()
+                    .expect("query string onion relay URL must fail RelayClient::new")
+                    .to_string();
+                assert!(err.contains("query"), "{raw}: {err}");
+                assert!(!err.contains("secret123456"), "{raw}: {err}");
+                assert!(!err.contains("k=v"), "{raw}: {err}");
+            }
         }
     }
 
@@ -941,12 +1191,15 @@ mod tests {
                 "must have a canonical .onion host without a trailing dot",
             ),
             ("ws://user:private@example.onion", "must not have a user"),
+            ("ws://example.onion/?token=private", "query"),
+            ("ws://example.onion?", "query"),
         ] {
             let mut config = test_relay_config(vec!["wss://relay.example.com".into()]);
             config.onion = vec!["ws://example.onion:8080".into(), url.into()];
             let error = parse_relay_urls(&config).unwrap_err().to_string();
-            let expected = format!("Nostr error: Entry 2 of relays.onion {problem}");
-            assert!(error.starts_with(&expected), "{url}: {error}");
+            let prefix = "Nostr error: Entry 2 of relays.onion ";
+            assert!(error.starts_with(prefix), "{url}: {error}");
+            assert!(error.contains(problem), "{url}: {error}");
             assert!(!error.to_ascii_lowercase().contains("private"), "{error}");
         }
     }
@@ -1006,7 +1259,22 @@ mod tests {
         let (client, _events) = test_client(config).await;
         client.connect().await.unwrap();
 
+        let log = LogCapture::start(tracing::Level::INFO);
         client.publish_inbox_relays().await.unwrap();
+        client.publish_inbox_relays().await.unwrap();
+        let logs = log.text();
+        assert!(
+            logs.lines().any(
+                |line| line.contains("Published kind 10050 inbox relay list")
+                    && line.contains(&url)
+            ),
+            "ClearNet publish INFO log should retain relay URL:\n{logs}"
+        );
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("Skipping kind 10050 publish") && line.contains(&url)),
+            "ClearNet skip INFO log should retain relay URL:\n{logs}"
+        );
 
         let list = newest_inbox_relay_list_on(&client, &relay_url).await;
         // Not `r` as in NIP-65.

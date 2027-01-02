@@ -106,7 +106,7 @@ fn main() -> Result<()> {
     // it outlives `run` and flushes GlitchTip events after the runtime drops.
     let _glitchtip_guard = telemetry::init(&config.glitchtip)?;
 
-    telemetry::init_logging(&config.logging)?;
+    telemetry::init_logging(&config.logging, &config.relays.onion)?;
 
     for name in unused_env_vars(env::vars_os()) {
         warn!(
