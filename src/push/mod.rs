@@ -606,10 +606,15 @@ mod tests {
         });
         assert_eq!(first_resp.unwrap().status(), reqwest::StatusCode::OK);
 
-        // Simulate a silent NAT/firewall drop on the idle connection: read frames
-        // from conn1 without ever sending a PING ACK.
+        // Simulate a silent NAT/firewall drop on the idle connection: advance
+        // virtual time past the keep-alive interval while paused, then resume
+        // real time before reading the loopback socket so paused-clock
+        // auto-advance cannot race OS socket readiness against the timeout.
         tokio::time::pause();
-        let ping_seen = timeout(HTTP2_KEEP_ALIVE_INTERVAL + Duration::from_secs(5), async {
+        tokio::time::sleep(HTTP2_KEEP_ALIVE_INTERVAL + Duration::from_secs(1)).await;
+        tokio::time::resume();
+
+        let ping_seen = timeout(Duration::from_secs(5), async {
             loop {
                 let (frame_type, flags, stream_id) = read_h2_frame(&mut conn1).await.unwrap();
                 if frame_type == 6 && flags == 0 && stream_id == 0 {
@@ -620,8 +625,14 @@ mod tests {
         .await;
         assert!(ping_seen.is_ok(), "idle HTTP/2 connection must send a PING");
 
-        // Wait until the unanswered PING times out and hyper closes conn1.
-        let closed = timeout(HTTP2_KEEP_ALIVE_TIMEOUT + Duration::from_secs(5), async {
+        // Never send a PING ACK. Advance virtual time past the keep-alive
+        // timeout so hyper closes conn1, then resume real time before awaiting
+        // the loopback FIN.
+        tokio::time::pause();
+        tokio::time::sleep(HTTP2_KEEP_ALIVE_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+
+        let closed = timeout(Duration::from_secs(5), async {
             let mut buf = [0u8; 64];
             while conn1.read(&mut buf).await.unwrap_or(0) > 0 {}
         })
@@ -630,7 +641,6 @@ mod tests {
             closed.is_ok(),
             "unanswered HTTP/2 keep-alive PING must close the dead connection"
         );
-        tokio::time::resume();
 
         // Next request must open a fresh TCP connection rather than stalling on conn1.
         let (second_resp, _conn2) = timeout(Duration::from_secs(5), async {
