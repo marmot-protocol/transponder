@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 #[cfg(test)]
 use super::health::DELIVERY_FAILURE_STREAK_THRESHOLD;
 use super::health::DeliveryHealth;
+use super::invalid_tokens::InvalidTokenCache;
 use crate::crypto::Platform;
 use crate::metrics::Metrics;
 use crate::push::Provider;
@@ -72,6 +73,8 @@ pub(super) struct Lane {
 struct LaneState {
     platform: Platform,
     health: DeliveryHealth,
+    /// Short-lived negative cache of tokens recently rejected by this provider.
+    invalid_tokens: InvalidTokenCache,
     /// Limits the pushes, each of which holds a permit until it ends.
     places: Arc<Semaphore>,
     /// Limits the requests in progress.
@@ -100,6 +103,7 @@ impl Lane {
         let state = Arc::new(LaneState {
             platform: P::PLATFORM,
             health: DeliveryHealth::default(),
+            invalid_tokens: InvalidTokenCache::new(),
             places: Arc::new(Semaphore::new(MAX_PUSHES)),
             requests: Semaphore::new(MAX_CONCURRENT_PUSHES),
             metrics: metrics.clone(),
@@ -139,6 +143,12 @@ impl Lane {
     #[must_use]
     pub(super) fn encode_token(&self, device_token: &[u8]) -> Option<Zeroizing<String>> {
         (self.encode_token)(device_token)
+    }
+
+    /// Whether this lane's provider recently rejected `token` as invalid.
+    #[must_use]
+    pub(super) fn is_recently_invalid(&self, token: &str) -> bool {
+        self.state.invalid_tokens.contains(token)
     }
 
     /// Queue a push to each of `tokens`, or none if there is no room for all.
@@ -259,12 +269,17 @@ impl LaneState {
                 request = self.requests.acquire() => request,
             };
             let request = request.expect("the semaphore is never closed");
+            // Suppress queued copies of a token rejected while waiting for a
+            // permit or retrying, without contacting the provider or decaying
+            // delivery health (only real provider responses prove liveness).
+            if self.invalid_tokens.contains(token) {
+                return Err("invalid_token");
+            }
             if let Some(kind) = failed_by {
                 self.metrics.record_push_retry(platform, kind);
             }
             // Boxed, because thousands of pushes may wait for their turn.
             let result = Box::pin(provider.send(token, expires_at)).await;
-            drop(request);
 
             let failure = match result {
                 SendAttemptResult::Sent => {
@@ -272,12 +287,16 @@ impl LaneState {
                     return Ok(());
                 }
                 // The provider let the server in and looked at the push.
+                // Record the rejection before releasing `request` so any queued
+                // copy woken by the permit handoff skips `provider.send`.
                 SendAttemptResult::InvalidToken => {
+                    self.invalid_tokens.insert(token);
                     self.health.record_processed();
                     return Err("invalid_token");
                 }
                 // There is nothing to wait for (#85).
                 SendAttemptResult::AuthRejected(error) if !signed_in_again => {
+                    drop(request);
                     self.log_failure(&error.to_string());
                     failed_by = Some("provider");
                     signed_in_again = true;
@@ -285,6 +304,7 @@ impl LaneState {
                 }
                 // This includes credentials the provider does not accept.
                 SendAttemptResult::AuthRejected(error) | SendAttemptResult::Permanent(error) => {
+                    drop(request);
                     self.health.record_hard_failure();
                     // The URL of an APNs request contains the device token
                     // (#172). The client has removed it already. This makes sure
@@ -292,7 +312,10 @@ impl LaneState {
                     self.log_failure(&error.redact_transport_url().to_string());
                     return Err("error");
                 }
-                SendAttemptResult::Retriable(failure) => failure,
+                SendAttemptResult::Retriable(failure) => {
+                    drop(request);
+                    failure
+                }
             };
 
             self.log_failure(&failure.error);
@@ -373,6 +396,8 @@ impl Lane {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+
     use reqwest::{ResponseBuilderExt, StatusCode};
     use tokio::sync::{mpsc, oneshot};
 
@@ -380,7 +405,7 @@ mod tests {
     use crate::error::Error;
     use crate::push::retry::TemporaryFailure;
     use crate::test_metrics::{
-        counter_value, gauge_value, histogram_sample_count, histogram_sample_sum,
+        counter_value, gauge_value, has_family, histogram_sample_count, histogram_sample_sum,
     };
     use crate::test_support::LogCapture;
 
@@ -388,6 +413,7 @@ mod tests {
     struct FakeProvider(mpsc::UnboundedSender<Request>);
 
     struct Request {
+        device_token: String,
         expires_at: Instant,
         answer: oneshot::Sender<SendAttemptResult>,
     }
@@ -399,9 +425,15 @@ mod tests {
             Some(Zeroizing::new(hex::encode(device_token)))
         }
 
-        async fn send(&self, _device_token: &str, expires_at: Instant) -> SendAttemptResult {
+        async fn send(&self, device_token: &str, expires_at: Instant) -> SendAttemptResult {
             let (answer, result) = oneshot::channel();
-            self.0.send(Request { expires_at, answer }).unwrap();
+            self.0
+                .send(Request {
+                    device_token: device_token.to_string(),
+                    expires_at,
+                    answer,
+                })
+                .unwrap();
             result.await.expect("the test dropped the request")
         }
     }
@@ -472,6 +504,7 @@ mod tests {
         metrics: Metrics,
         tasks: TaskTracker,
         shutdown: CancellationToken,
+        next_token: AtomicU64,
     }
 
     impl TestLane {
@@ -485,6 +518,7 @@ mod tests {
                 metrics,
                 tasks,
                 shutdown,
+                next_token: AtomicU64::new(0),
             }
         }
 
@@ -493,9 +527,19 @@ mod tests {
         }
 
         fn try_queue(&self, pushes: usize) -> bool {
-            let token = || self.lane.encode_token(b"device").unwrap();
-            let tokens = std::iter::repeat_with(token).take(pushes);
+            let tokens = std::iter::repeat_with(|| {
+                let id = self.next_token.fetch_add(1, Ordering::Relaxed);
+                self.lane.encode_token(&id.to_be_bytes()).unwrap()
+            })
+            .take(pushes);
             self.lane.queue(tokens.collect())
+        }
+
+        /// Queue `count` pushes targeting the exact same `device_token`.
+        fn queue_token(&self, device_token: &[u8], count: usize) {
+            let encoded = self.lane.encode_token(device_token).unwrap();
+            let tokens = std::iter::repeat_n(encoded, count).collect();
+            assert!(self.lane.queue(tokens), "the queue has no room");
         }
 
         /// The requests that came until every task waits for something.
@@ -979,5 +1023,76 @@ mod tests {
 
         lane.queue(1);
         assert_eq!(lane.answer(sent).await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_burst_of_rejected_token_is_suppressed_without_healing_health() {
+        let mut lane = TestLane::open();
+        lane.lane.fail_provider_for_test();
+        assert!(!lane.lane.is_delivering());
+
+        // Fill all request permits: one copy of the bad token and unrelated
+        // tokens occupying the remaining permits.
+        let bad_token = b"bad-burst-token";
+        let encoded_bad = lane.lane.encode_token(bad_token).unwrap();
+        lane.queue_token(bad_token, 1);
+        lane.queue(MAX_CONCURRENT_PUSHES - 1);
+
+        // Queue enough copies of the same bad token behind the full semaphore
+        // that calling `record_processed()` on cache hits would heal health.
+        let queued_duplicates = DELIVERY_FAILURE_STREAK_THRESHOLD as usize + 10;
+        lane.queue_token(bad_token, queued_duplicates);
+
+        let mut in_flight = lane.requests().await;
+        assert_eq!(in_flight.len(), MAX_CONCURRENT_PUSHES);
+        let bad_idx = in_flight
+            .iter()
+            .position(|req| req.device_token == *encoded_bad)
+            .expect("the first bad token must be in flight");
+        in_flight
+            .remove(bad_idx)
+            .answer
+            .send(invalid_token())
+            .unwrap();
+
+        // All queued copies of `bad_token` must be suppressed without calling
+        // `provider.send` and without healing `DeliveryHealth`.
+        assert!(
+            lane.requests().await.is_empty(),
+            "queued copies of a rejected token must not contact the provider"
+        );
+        assert_eq!(lane.failed("invalid_token"), (1 + queued_duplicates) as f64);
+        assert!(
+            !lane.lane.is_delivering(),
+            "negative-cache hits must not heal DeliveryHealth"
+        );
+
+        for req in in_flight {
+            req.answer.send(sent()).unwrap();
+        }
+        assert!(lane.requests().await.is_empty());
+        assert!(lane.tasks.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retrying_push_for_newly_rejected_token_is_suppressed_without_counting_retry() {
+        let mut lane = TestLane::open();
+        let bad_token = b"retry-then-invalid";
+
+        // Copy 1 fails transiently and enters retry backoff.
+        lane.queue_token(bad_token, 1);
+        assert_eq!(lane.answer(try_again_in_a_minute).await, 1);
+
+        // Copy 2 reaches the provider and gets rejected as invalid.
+        lane.queue_token(bad_token, 1);
+        assert_eq!(lane.answer(invalid_token).await, 1);
+
+        // When copy 1 wakes from backoff, it must be suppressed without
+        // contacting the provider or recording a retry attempt.
+        sleep(Duration::from_secs(120)).await;
+        assert!(lane.requests().await.is_empty());
+        assert!(lane.tasks.is_empty());
+        assert!(!has_family(&lane.metrics, "transponder_push_retries_total"));
+        assert_eq!(lane.failed("invalid_token"), 2.0);
     }
 }
