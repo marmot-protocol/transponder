@@ -15,13 +15,15 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, trace, warn};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
 use super::health::DELIVERY_FAILURE_STREAK_THRESHOLD;
 use super::health::DeliveryHealth;
+#[cfg(test)]
+use super::invalid_tokens::INVALID_TOKEN_TTL;
 use super::invalid_tokens::InvalidTokenCache;
 use crate::crypto::Platform;
 use crate::metrics::Metrics;
@@ -56,6 +58,10 @@ const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long the log is quiet about a failing provider after a warning.
 const WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How often a lane sweeps expired entries from its negative cache so idle
+/// rejections do not linger in memory past their TTL.
+const INVALID_TOKEN_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+
 /// One provider's part of the dispatcher.
 pub(super) struct Lane {
     state: Arc<LaneState>,
@@ -64,6 +70,9 @@ pub(super) struct Lane {
     start: Box<dyn Fn(Zeroizing<String>, OwnedSemaphorePermit) + Send + Sync>,
     /// The tasks of all lanes, closed by shutdown.
     tasks: TaskTracker,
+    /// Periodic sweeper for [`LaneState::invalid_tokens`]; stops on shutdown or
+    /// when the lane is dropped.
+    _cleanup: Option<AbortOnDropHandle<()>>,
     /// Whether a warning about the full queue was logged since the queue was
     /// last empty. Anyone can fill it, and would decide how much is logged.
     warned_full: AtomicBool,
@@ -119,11 +128,34 @@ impl Lane {
                 tasks.spawn(send(provider, state, token, place, accepted, shutdown));
             }
         };
+        let cleanup = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            let state = Arc::clone(&state);
+            let shutdown = shutdown.clone();
+            AbortOnDropHandle::new(handle.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => break,
+                        () = sleep(INVALID_TOKEN_CLEANUP_INTERVAL) => {
+                            let removed = state.invalid_tokens.cleanup();
+                            if removed > 0 {
+                                debug!(
+                                    platform = state.platform.label(),
+                                    removed,
+                                    "Cleaned up invalid-token negative cache"
+                                );
+                            }
+                        }
+                    }
+                }
+            }))
+        });
         Self {
             state,
             encode_token: P::encode_token,
             start: Box::new(start),
             tasks: tasks.clone(),
+            _cleanup: cleanup,
             warned_full: AtomicBool::new(false),
         }
     }
@@ -1031,20 +1063,21 @@ mod tests {
         lane.lane.fail_provider_for_test();
         assert!(!lane.lane.is_delivering());
 
-        // Fill all request permits: one copy of the bad token and unrelated
-        // tokens occupying the remaining permits.
+        // Fill all request permits first and confirm they are in flight before
+        // queueing duplicates, so scheduling order cannot admit a duplicate
+        // ahead of the unrelated pushes.
         let bad_token = b"bad-burst-token";
         let encoded_bad = lane.lane.encode_token(bad_token).unwrap();
         lane.queue_token(bad_token, 1);
         lane.queue(MAX_CONCURRENT_PUSHES - 1);
 
+        let mut in_flight = lane.requests().await;
+        assert_eq!(in_flight.len(), MAX_CONCURRENT_PUSHES);
+
         // Queue enough copies of the same bad token behind the full semaphore
         // that calling `record_processed()` on cache hits would heal health.
         let queued_duplicates = DELIVERY_FAILURE_STREAK_THRESHOLD as usize + 10;
         lane.queue_token(bad_token, queued_duplicates);
-
-        let mut in_flight = lane.requests().await;
-        assert_eq!(in_flight.len(), MAX_CONCURRENT_PUSHES);
         let bad_idx = in_flight
             .iter()
             .position(|req| req.device_token == *encoded_bad)
@@ -1094,5 +1127,18 @@ mod tests {
         assert!(lane.tasks.is_empty());
         assert!(!has_family(&lane.metrics, "transponder_push_retries_total"));
         assert_eq!(lane.failed("invalid_token"), 2.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lane_cleanup_sweeps_expired_invalid_tokens_without_lookup() {
+        let mut lane = TestLane::open();
+        lane.queue_token(b"uninstalled-device", 1);
+        assert_eq!(lane.answer(invalid_token).await, 1);
+        assert_eq!(lane.lane.state.invalid_tokens.len(), 1);
+
+        // Without any further lookup, the lane's periodic sweeper removes the
+        // expired rejection once TTL + one cleanup interval have elapsed.
+        sleep(INVALID_TOKEN_TTL + INVALID_TOKEN_CLEANUP_INTERVAL).await;
+        assert_eq!(lane.lane.state.invalid_tokens.len(), 0);
     }
 }
