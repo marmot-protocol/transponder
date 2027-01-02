@@ -816,6 +816,92 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tor")]
+    #[tokio::test]
+    async fn sdk_logs_for_configured_onion_relay_are_redacted_by_console_layer() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        // Point Arti's data dir at a regular file so initialization fails
+        // locally and deterministically without opening any network sockets,
+        // exercising nostr-sdk's Connecting / Connection failed / Disconnected
+        // console logs end-to-end.
+        let data = tempfile::tempdir().unwrap();
+        let blocked_dir = data.path().join("arti");
+        std::fs::write(&blocked_dir, b"not a directory").unwrap();
+
+        let mut config = test_relay_config(vec![]);
+        config.onion = vec!["ws://secretrealclient123456.onion:8080/relay".into()];
+        config.tor_data_dir = blocked_dir.to_string_lossy().into_owned();
+        config.connection_timeout_secs = 0;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let writer = Arc::new(file.reopen().unwrap());
+        let filter = tracing_subscriber::EnvFilter::try_new("debug").unwrap();
+        let subscriber = tracing_subscriber::registry().with(crate::telemetry::console_layer(
+            crate::config::LogFormat::Json,
+            filter,
+            writer,
+        ));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (client, _events) = test_client(config).await;
+        let _ = client.connect().await;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let text = std::fs::read_to_string(file.path()).unwrap();
+                if text.contains("Connection failed.") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("nostr-sdk must log the failed onion connection");
+        client.disconnect().await;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let text = std::fs::read_to_string(file.path()).unwrap();
+                if text.contains("Auto connect loop terminated.") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("nostr-sdk must finish relay shutdown");
+
+        drop(_guard);
+        let output = std::fs::read_to_string(file.path()).unwrap();
+        assert!(
+            output.contains("nostr_sdk::relay::inner"),
+            "expected nostr-sdk to emit relay lifecycle logs:\n{output}"
+        );
+        assert!(
+            output.contains("Connection failed."),
+            "expected SDK ERROR log:\n{output}"
+        );
+        assert!(
+            output.contains("Completely disconnected from"),
+            "expected SDK INFO disconnect log:\n{output}"
+        );
+        assert!(
+            !output.contains("secretrealclient123456"),
+            "onion host leaked via SDK logs:\n{output}"
+        );
+        assert!(
+            !output.contains(".onion"),
+            ".onion suffix leaked via SDK logs:\n{output}"
+        );
+        assert!(
+            output.contains("ws://[REDACTED-ONION]"),
+            "expected redacted onion placeholder in SDK logs:\n{output}"
+        );
+        for line in output.lines() {
+            serde_json::from_str::<serde_json::Value>(line)
+                .unwrap_or_else(|e| panic!("invalid JSON log line ({e}): {line}"));
+        }
+    }
+
     #[cfg(not(feature = "tor"))]
     #[tokio::test]
     async fn tor_relays_need_a_build_with_tor() {
@@ -1165,7 +1251,22 @@ mod tests {
         let (client, _events) = test_client(config).await;
         client.connect().await.unwrap();
 
+        let log = LogCapture::start(tracing::Level::INFO);
         client.publish_inbox_relays().await.unwrap();
+        client.publish_inbox_relays().await.unwrap();
+        let logs = log.text();
+        assert!(
+            logs.lines().any(
+                |line| line.contains("Published kind 10050 inbox relay list")
+                    && line.contains(&url)
+            ),
+            "ClearNet publish INFO log should retain relay URL:\n{logs}"
+        );
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("Skipping kind 10050 publish") && line.contains(&url)),
+            "ClearNet skip INFO log should retain relay URL:\n{logs}"
+        );
 
         let list = newest_inbox_relay_list_on(&client, &relay_url).await;
         // Not `r` as in NIP-65.

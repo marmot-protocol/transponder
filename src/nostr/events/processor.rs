@@ -1942,15 +1942,25 @@ mod tests {
             assert_eq!(*fcm.device_token, field("fcm_token").into_bytes());
 
             let event = Event::from_json(fixture["gift_wrap"].to_string()).unwrap();
-            let rumor_created_at = UnwrappedGift::from_gift_wrap(&server_keys, &event)
-                .unwrap()
-                .rumor
-                .created_at;
+            // Fixture generated at 2026-12-12T09:00:03Z (1h47m before commit
+            // `d2476045` froze it). Its outer gift-wrap `created_at` (1796997025)
+            // is NIP-59 randomized ~19h earlier, while the inner MDK-built
+            // rumor carries the real send time and must pass the production
+            // freshness window when evaluated at a fixed receive timestamp.
+            const FIXTURE_RECEIVED_AT: u64 = 1_797_066_008;
+            assert!(
+                FIXTURE_RECEIVED_AT >= event.created_at.as_secs()
+                    && FIXTURE_RECEIVED_AT
+                        <= event.created_at.as_secs()
+                            + crate::defaults::NIP59_TIMESTAMP_TWEAK_WINDOW_SECS
+            );
             let provider = provider_server(Duration::ZERO).await;
             let dispatcher = dispatcher_sending_to(&provider, &provider, metrics.clone()).await;
             processor.push_dispatcher = Arc::new(dispatcher);
             assert_eq!(
-                processor.process_at(&event, rumor_created_at).await,
+                processor
+                    .process_at(&event, Timestamp::from_secs(FIXTURE_RECEIVED_AT))
+                    .await,
                 Processed
             );
             processor.push_dispatcher.wait_for_completion().await;

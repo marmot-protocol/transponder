@@ -8,6 +8,7 @@
 //! not target-scoped, every outgoing event additionally passes through the
 //! mechanical redaction backstop in `scrub_event` (see [`crate::redaction`]).
 
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use sentry::protocol::{
 use sentry::{Transport, TransportFactory, TransportOptions};
 use tracing::{Level, Subscriber};
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -460,11 +462,7 @@ pub fn init_logging(config: &crate::config::LoggingConfig) -> Result<()> {
     // verbosity — a tightened `RUST_LOG` or `level = "off"` does not silence
     // it. The GlitchTip layer carries its own ERROR-level filter (see
     // `telemetry`).
-    let console_layer: Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync> =
-        match config.format {
-            crate::config::LogFormat::Json => fmt::layer().json().with_filter(filter).boxed(),
-            crate::config::LogFormat::Pretty => fmt::layer().pretty().with_filter(filter).boxed(),
-        };
+    let console_layer = console_layer(config.format, filter, std::io::stdout);
 
     tracing_subscriber::registry()
         .with(console_layer)
@@ -472,6 +470,90 @@ pub fn init_logging(config: &crate::config::LoggingConfig) -> Result<()> {
         .init();
 
     Ok(())
+}
+
+/// `MakeWriter` adapter that buffers each rendered console log event and
+/// redacts `.onion` URLs/hostnames before flushing to the underlying writer.
+///
+/// Covers every crate writing to the console subscriber — including
+/// `nostr_sdk` and Arti — regardless of `RUST_LOG` overrides, while preserving
+/// ClearNet relay URLs for operations debugging.
+struct OnionRedactingMakeWriter<M>(M);
+
+impl<'a, M> MakeWriter<'a> for OnionRedactingMakeWriter<M>
+where
+    M: MakeWriter<'a>,
+{
+    type Writer = OnionRedactingWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        OnionRedactingWriter {
+            inner: self.0.make_writer(),
+            buf: Vec::new(),
+        }
+    }
+}
+
+struct OnionRedactingWriter<W: io::Write> {
+    inner: W,
+    buf: Vec<u8>,
+}
+
+impl<W: io::Write> OnionRedactingWriter<W> {
+    fn flush_redacted(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&self.buf);
+        let redacted = redaction::redact_onion_in_text(&text);
+        let result = self.inner.write_all(redacted.as_bytes());
+        self.buf.clear();
+        result
+    }
+}
+
+impl<W: io::Write> io::Write for OnionRedactingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_redacted()?;
+        self.inner.flush()
+    }
+}
+
+impl<W: io::Write> Drop for OnionRedactingWriter<W> {
+    fn drop(&mut self) {
+        let _ = self.flush_redacted();
+    }
+}
+
+/// Build the formatted console tracing layer with `.onion` redaction applied to
+/// every rendered log event (first-party and dependency crates alike).
+pub(crate) fn console_layer<S, M>(
+    format: crate::config::LogFormat,
+    filter: EnvFilter,
+    writer: M,
+) -> Box<dyn Layer<S> + Send + Sync>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    M: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    let writer = OnionRedactingMakeWriter(writer);
+    match format {
+        crate::config::LogFormat::Json => fmt::layer()
+            .json()
+            .with_writer(writer)
+            .with_filter(filter)
+            .boxed(),
+        crate::config::LogFormat::Pretty => fmt::layer()
+            .pretty()
+            .with_writer(writer)
+            .with_filter(filter)
+            .boxed(),
+    }
 }
 
 fn logging_filter(config: &crate::config::LoggingConfig) -> Result<EnvFilter> {
@@ -1291,5 +1373,102 @@ mod tests {
             };
             assert!(logging_filter(&config).is_ok());
         }
+    }
+
+    #[test]
+    fn console_layer_redacts_dependency_onion_logs_and_keeps_clearnet_visible() {
+        for format in [
+            crate::config::LogFormat::Json,
+            crate::config::LogFormat::Pretty,
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let writer = Arc::new(file.reopen().unwrap());
+            let filter = configured_logging_filter("info").unwrap();
+            let subscriber =
+                tracing_subscriber::registry().with(console_layer(format, filter, writer));
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            tracing::info!(
+                target: "nostr_sdk::relay::inner",
+                "Connected to 'ws://secretdep123456.onion:8080/relay'"
+            );
+            tracing::error!(
+                target: "nostr_sdk::relay::inner",
+                url = "wss://secretdep789012.onion:443/v1",
+                error = "timeout",
+                "Connection failed."
+            );
+            tracing::info!(
+                target: "nostr_sdk::relay::inner",
+                "Connected to 'wss://relay.example.com'"
+            );
+            tracing::info!(
+                target: "nostr_sdk::relay::inner",
+                "Connected to 'wss://relay.example/path.onion'"
+            );
+
+            drop(_guard);
+            let output = std::fs::read_to_string(file.path()).unwrap();
+            assert!(!output.contains("secretdep123456"), "{format:?}:\n{output}");
+            assert!(!output.contains("secretdep789012"), "{format:?}:\n{output}");
+            assert!(
+                output.contains("ws://[REDACTED-ONION]"),
+                "{format:?}:\n{output}"
+            );
+            assert!(
+                output.contains("wss://[REDACTED-ONION]"),
+                "{format:?}:\n{output}"
+            );
+            assert!(
+                output.contains("wss://relay.example.com"),
+                "{format:?}:\n{output}"
+            );
+            assert!(
+                output.contains("wss://relay.example/path.onion"),
+                "{format:?}:\n{output}"
+            );
+            if format == crate::config::LogFormat::Json {
+                let lines: Vec<&str> = output.lines().collect();
+                assert_eq!(lines.len(), 4, "{output}");
+                for line in lines {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .unwrap_or_else(|e| panic!("invalid JSON line ({e}): {line}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn onion_redacting_writer_buffers_split_writes_on_flush_and_drop() {
+        use std::io::Write;
+
+        let mut flushed = Vec::new();
+        {
+            let mut writer = OnionRedactingWriter {
+                inner: &mut flushed,
+                buf: Vec::new(),
+            };
+            writer.write_all(b"Connected to 'ws://split").unwrap();
+            writer.write_all(b"123456.onion:8080/ws'\n").unwrap();
+            writer.flush().unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(flushed).unwrap(),
+            "Connected to 'ws://[REDACTED-ONION]'\n"
+        );
+
+        let mut dropped = Vec::new();
+        {
+            let mut writer = OnionRedactingWriter {
+                inner: &mut dropped,
+                buf: Vec::new(),
+            };
+            writer.write_all(b"url=wss://drop.oni").unwrap();
+            writer.write_all(b"on/v1\n").unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(dropped).unwrap(),
+            "url=wss://[REDACTED-ONION]\n"
+        );
     }
 }
