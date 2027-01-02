@@ -8,6 +8,7 @@
 //! not target-scoped, every outgoing event additionally passes through the
 //! mechanical redaction backstop in `scrub_event` (see [`crate::redaction`]).
 
+use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -451,7 +452,11 @@ fn redact_value(value: &mut Value) {
 }
 
 /// Initialize the tracing subscriber based on configuration.
-pub fn init_logging(config: &crate::config::LoggingConfig) -> Result<()> {
+///
+/// Configured `.onion` relay hostnames in `onion_relays` are redacted from
+/// formatted console output across both first-party code and dependency crates
+/// (such as `nostr_sdk` and Arti), while ClearNet relay URLs stay visible.
+pub fn init_logging(config: &crate::config::LoggingConfig, onion_relays: &[String]) -> Result<()> {
     let filter = logging_filter(config)?;
 
     // `logging.format` is a validated enum, so there is no silent fallthrough
@@ -462,7 +467,7 @@ pub fn init_logging(config: &crate::config::LoggingConfig) -> Result<()> {
     // verbosity — a tightened `RUST_LOG` or `level = "off"` does not silence
     // it. The GlitchTip layer carries its own ERROR-level filter (see
     // `telemetry`).
-    let console_layer = console_layer(config.format, filter, std::io::stdout);
+    let console_layer = console_layer(config.format, filter, std::io::stdout, onion_relays);
 
     tracing_subscriber::registry()
         .with(console_layer)
@@ -472,13 +477,107 @@ pub fn init_logging(config: &crate::config::LoggingConfig) -> Result<()> {
     Ok(())
 }
 
+/// Validated, deduplicated list of configured lowercase pure-ASCII `.onion`
+/// hostnames ordered longest-first so a configured subdomain matches before a
+/// shorter configured suffix.
+#[derive(Clone, Debug, Default)]
+struct ConfiguredOnionHosts(Arc<[String]>);
+
+impl ConfiguredOnionHosts {
+    fn from_relays(onion_relays: &[String]) -> Self {
+        let mut hosts: Vec<String> = onion_relays
+            .iter()
+            .filter_map(|raw| {
+                let url = nostr_sdk::prelude::Url::parse(raw.trim()).ok()?;
+                let domain = url.domain()?;
+                let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+                let prefix = normalized.strip_suffix(".onion")?;
+                if prefix.is_empty()
+                    || !normalized.is_ascii()
+                    || prefix.split('.').any(str::is_empty)
+                {
+                    return None;
+                }
+                Some(normalized)
+            })
+            .collect();
+        // Longest-first guarantees a configured subdomain matches before any
+        // shorter configured suffix; lexicographic tie-breaking makes `dedup`
+        // remove duplicates deterministically.
+        hosts.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        hosts.dedup();
+        Self(Arc::from(hosts))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Replace ASCII case-insensitive occurrences of any configured `.onion`
+    /// hostname in `input` with `[REDACTED-ONION]` using a single-pass,
+    /// O(1)-stack iterative byte scan.
+    ///
+    /// Because every pattern byte is pure ASCII (`0x00..=0x7F`), matches inside
+    /// valid UTF-8 always start and end on UTF-8 character boundaries.
+    fn redact<'a>(&self, input: &'a str) -> Cow<'a, str> {
+        if self.0.is_empty() || !contains_onion_ascii(input) {
+            return Cow::Borrowed(input);
+        }
+
+        let bytes = input.as_bytes();
+        let mut output: Option<String> = None;
+        let mut copied_up_to = 0;
+        let mut i = 0;
+
+        while i < bytes.len() {
+            let remaining = &bytes[i..];
+            let matched_len = self.0.iter().find_map(|host| {
+                let needle = host.as_bytes();
+                (remaining.len() >= needle.len()
+                    && remaining[..needle.len()].eq_ignore_ascii_case(needle))
+                .then_some(needle.len())
+            });
+
+            if let Some(len) = matched_len {
+                let buf = output.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[copied_up_to..i]);
+                buf.push_str("[REDACTED-ONION]");
+                i += len;
+                copied_up_to = i;
+            } else {
+                i += 1;
+            }
+        }
+
+        match output {
+            Some(mut buf) => {
+                buf.push_str(&input[copied_up_to..]);
+                Cow::Owned(buf)
+            }
+            None => Cow::Borrowed(input),
+        }
+    }
+}
+
+fn contains_onion_ascii(input: &str) -> bool {
+    input
+        .as_bytes()
+        .windows(6)
+        .any(|window| window.eq_ignore_ascii_case(b".onion"))
+}
+
 /// `MakeWriter` adapter that buffers each rendered console log event and
-/// redacts `.onion` URLs/hostnames before flushing to the underlying writer.
+/// redacts configured `.onion` hostnames before flushing to the underlying
+/// writer.
 ///
-/// Covers every crate writing to the console subscriber — including
-/// `nostr_sdk` and Arti — regardless of `RUST_LOG` overrides, while preserving
-/// ClearNet relay URLs for operations debugging.
-struct OnionRedactingMakeWriter<M>(M);
+/// When no `.onion` relays are configured, writes pass straight through without
+/// buffering, scanning, or allocating. When `.onion` relays are configured,
+/// every crate writing to the console subscriber — including `nostr_sdk` and
+/// Arti — is covered regardless of `RUST_LOG`, while ClearNet URLs stay intact.
+struct OnionRedactingMakeWriter<M> {
+    inner: M,
+    hosts: ConfiguredOnionHosts,
+}
 
 impl<'a, M> MakeWriter<'a> for OnionRedactingMakeWriter<M>
 where
@@ -488,7 +587,8 @@ where
 
     fn make_writer(&'a self) -> Self::Writer {
         OnionRedactingWriter {
-            inner: self.0.make_writer(),
+            inner: self.inner.make_writer(),
+            hosts: self.hosts.clone(),
             buf: Vec::new(),
         }
     }
@@ -496,6 +596,7 @@ where
 
 struct OnionRedactingWriter<W: io::Write> {
     inner: W,
+    hosts: ConfiguredOnionHosts,
     buf: Vec<u8>,
 }
 
@@ -505,7 +606,7 @@ impl<W: io::Write> OnionRedactingWriter<W> {
             return Ok(());
         }
         let text = String::from_utf8_lossy(&self.buf);
-        let redacted = redaction::redact_onion_in_text(&text);
+        let redacted = self.hosts.redact(&text);
         let result = self.inner.write_all(redacted.as_bytes());
         self.buf.clear();
         result
@@ -514,6 +615,9 @@ impl<W: io::Write> OnionRedactingWriter<W> {
 
 impl<W: io::Write> io::Write for OnionRedactingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.hosts.is_empty() {
+            return self.inner.write(buf);
+        }
         self.buf.extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -530,18 +634,23 @@ impl<W: io::Write> Drop for OnionRedactingWriter<W> {
     }
 }
 
-/// Build the formatted console tracing layer with `.onion` redaction applied to
-/// every rendered log event (first-party and dependency crates alike).
+/// Build the formatted console tracing layer with configured `.onion` hostname
+/// redaction applied to every rendered log event (first-party and dependency
+/// crates alike).
 pub(crate) fn console_layer<S, M>(
     format: crate::config::LogFormat,
     filter: EnvFilter,
     writer: M,
+    onion_relays: &[String],
 ) -> Box<dyn Layer<S> + Send + Sync>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
     M: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
-    let writer = OnionRedactingMakeWriter(writer);
+    let writer = OnionRedactingMakeWriter {
+        inner: writer,
+        hosts: ConfiguredOnionHosts::from_relays(onion_relays),
+    };
     match format {
         crate::config::LogFormat::Json => fmt::layer()
             .json()
@@ -1376,7 +1485,102 @@ mod tests {
     }
 
     #[test]
+    fn configured_onion_hosts_extracts_dedups_and_sorts_longest_first() {
+        let configured = [
+            "ws://secret.onion:8080/relay",
+            "WSS://SUB.SECRET.ONION.:443/v1",
+            "wss://SECRET.ONION",
+            "not a url",
+            "wss://relay.example.com",
+            "ws://127.0.0.1:8080",
+            "ws://.onion",
+            "ws://onion",
+            "ws://foo..onion",
+        ]
+        .map(String::from);
+
+        let hosts = ConfiguredOnionHosts::from_relays(&configured);
+        assert_eq!(hosts.0.as_ref(), ["sub.secret.onion", "secret.onion"]);
+
+        // Subdomain matches before shorter configured parent suffix; uppercase,
+        // arbitrary surrounding punctuation, and Unicode neighbors all redact
+        // safely without panicking.
+        for (input, expected) in [
+            (
+                "Connected to 'wss://SUB.SECRET.ONION:443/v1'",
+                "Connected to 'wss://[REDACTED-ONION]:443/v1'",
+            ),
+            (
+                "Connected to 'ws://SECRET.ONION:8080/relay'",
+                "Connected to 'ws://[REDACTED-ONION]:8080/relay'",
+            ),
+            (
+                "dialing `ws://secret.onion` ws://secret.onion! ws://secret.onion|next",
+                "dialing `ws://[REDACTED-ONION]` ws://[REDACTED-ONION]! ws://[REDACTED-ONION]|next",
+            ),
+            (
+                "_secret.onion_ and ws://secret.onion|ops@clear.example and \"secret.onion\" 'secret.onion'",
+                "_[REDACTED-ONION]_ and ws://[REDACTED-ONION]|ops@clear.example and \"[REDACTED-ONION]\" '[REDACTED-ONION]'",
+            ),
+            (
+                "\u{212A}secret.onion\u{212A}xxxx",
+                "\u{212A}[REDACTED-ONION]\u{212A}xxxx",
+            ),
+        ] {
+            assert_eq!(hosts.redact(input), expected, "{input}");
+        }
+
+        // ClearNet URLs (even with `.onion` in the path) and the TOML config key
+        // stay untouched and borrowed.
+        for clean in [
+            "Connected to 'wss://relay.example.com'",
+            "Connected to 'wss://relay.example/path.onion'",
+            "Entry 1 of relays.onion must have a .onion host",
+        ] {
+            let output = hosts.redact(clean);
+            assert!(matches!(output, Cow::Borrowed(_)), "{clean} -> {output}");
+            assert_eq!(output, clean);
+        }
+
+        // Empty host list is a pure borrowed pass-through.
+        let empty = ConfiguredOnionHosts::from_relays(&[]);
+        assert!(empty.is_empty());
+        let raw = "Connected to 'ws://secret.onion'";
+        assert!(matches!(empty.redact(raw), Cow::Borrowed(s) if s == raw));
+    }
+
+    #[test]
+    fn configured_onion_hosts_redacts_399kb_pathological_input_without_stack_overflow() {
+        let hosts = ConfiguredOnionHosts::from_relays(&["ws://secret.onion".to_string()]);
+        let mut input = "a://|".repeat(80_000);
+        input.push_str("secret.onion");
+        assert!(input.len() > crate::nostr::client::MAX_RELAY_MESSAGE_LEN);
+
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || hosts.redact(&input).into_owned())
+            .expect("spawn 2 MiB stack worker thread");
+        let output = handle
+            .join()
+            .expect("pathological 399 KB input must not overflow a 2 MiB stack");
+
+        assert!(output.ends_with("a://|[REDACTED-ONION]"));
+        assert!(!output.contains("secret.onion"));
+    }
+
+    #[test]
     fn console_layer_redacts_dependency_onion_logs_and_keeps_clearnet_visible() {
+        let onion_relays = [
+            "ws://secretdep123456.onion:8080/relay",
+            "wss://secretdep789012.onion:443/v1",
+            "ws://secretclose123456.onion",
+            "ws://sub.secretclose123456.onion",
+            "ws://secretbt123456.onion",
+            "ws://secretbang123456.onion",
+            "ws://secretpipe123456.onion",
+        ]
+        .map(String::from);
+
         for format in [
             crate::config::LogFormat::Json,
             crate::config::LogFormat::Pretty,
@@ -1384,8 +1588,12 @@ mod tests {
             let file = tempfile::NamedTempFile::new().unwrap();
             let writer = Arc::new(file.reopen().unwrap());
             let filter = configured_logging_filter("info").unwrap();
-            let subscriber =
-                tracing_subscriber::registry().with(console_layer(format, filter, writer));
+            let subscriber = tracing_subscriber::registry().with(console_layer(
+                format,
+                filter,
+                writer,
+                &onion_relays,
+            ));
             let _guard = tracing::subscriber::set_default(subscriber);
 
             tracing::info!(
@@ -1394,7 +1602,7 @@ mod tests {
             );
             tracing::error!(
                 target: "nostr_sdk::relay::inner",
-                url = "wss://secretdep789012.onion:443/v1",
+                url = "wss://SECRETDEP789012.ONION:443/v1",
                 error = "timeout",
                 "Connection failed."
             );
@@ -1406,14 +1614,10 @@ mod tests {
                 target: "nostr_sdk::relay::inner",
                 "Connected to 'wss://relay.example/path.onion'"
             );
-            // Relay-controlled close reason containing Unicode Kelvin sign U+212A,
-            // JSON-escaped newline, and prose punctuation (`backticks`, `!`, `|`)
-            // adjacent to onion URLs must never panic, leak, or emit invalid JSON
-            // in either console format.
             tracing::info!(
                 target: "nostr_sdk::relay::inner",
                 code = 1000u16,
-                reason = "a.onion\u{212A}xxxx\nsecretclose123456.onion `ws://secretbt123456.onion` ws://secretbang123456.onion! ws://secretpipe123456.onion|next",
+                reason = "sub.secretclose123456.onion\u{212A}\nsecretclose123456.onion_ `ws://secretbt123456.onion` ws://secretbang123456.onion! ws://secretpipe123456.onion|ops@clear.example",
                 "Connection closed by peer."
             );
 
@@ -1423,6 +1627,7 @@ mod tests {
                 "secretdep123456",
                 "secretdep789012",
                 "secretclose123456",
+                "sub.[REDACTED-ONION]",
                 "secretbt123456",
                 "secretbang123456",
                 "secretpipe123456",
@@ -1457,13 +1662,19 @@ mod tests {
     }
 
     #[test]
-    fn onion_redacting_writer_buffers_split_writes_on_flush_and_drop() {
+    fn onion_redacting_writer_buffers_split_writes_and_passes_through_when_empty() {
         use std::io::Write;
+
+        let hosts = ConfiguredOnionHosts::from_relays(&[
+            "ws://split123456.onion:8080/ws".to_string(),
+            "wss://drop.onion/v1".to_string(),
+        ]);
 
         let mut flushed = Vec::new();
         {
             let mut writer = OnionRedactingWriter {
                 inner: &mut flushed,
+                hosts: hosts.clone(),
                 buf: Vec::new(),
             };
             writer.write_all(b"Connected to 'ws://split").unwrap();
@@ -1472,13 +1683,14 @@ mod tests {
         }
         assert_eq!(
             String::from_utf8(flushed).unwrap(),
-            "Connected to 'ws://[REDACTED-ONION]'\n"
+            "Connected to 'ws://[REDACTED-ONION]:8080/ws'\n"
         );
 
         let mut dropped = Vec::new();
         {
             let mut writer = OnionRedactingWriter {
                 inner: &mut dropped,
+                hosts,
                 buf: Vec::new(),
             };
             writer.write_all(b"url=wss://drop.oni").unwrap();
@@ -1486,7 +1698,28 @@ mod tests {
         }
         assert_eq!(
             String::from_utf8(dropped).unwrap(),
-            "url=wss://[REDACTED-ONION]\n"
+            "url=wss://[REDACTED-ONION]/v1\n"
+        );
+
+        // When no onion relays are configured, writes pass straight through
+        // without buffering or allocating.
+        let mut passthrough = Vec::new();
+        {
+            let mut writer = OnionRedactingWriter {
+                inner: &mut passthrough,
+                hosts: ConfiguredOnionHosts::default(),
+                buf: Vec::new(),
+            };
+            writer
+                .write_all(b"Connected to 'wss://relay.example.com'\n")
+                .unwrap();
+            assert!(writer.buf.is_empty());
+            assert_eq!(writer.buf.capacity(), 0);
+            writer.flush().unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(passthrough).unwrap(),
+            "Connected to 'wss://relay.example.com'\n"
         );
     }
 }

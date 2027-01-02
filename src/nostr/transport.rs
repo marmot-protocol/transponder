@@ -48,7 +48,7 @@ pub(super) const MAX_TRANSPORT_MESSAGE_LEN: usize = 2 * 1024 * 1024;
 /// Classification of a URL's host with respect to the RFC 7686 `.onion`
 /// special-use namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OnionHost {
+pub(super) enum OnionHost {
     /// Not in the `.onion` namespace (ClearNet domain or IP address).
     NotOnion,
     /// A canonical `<label>.onion` host with no trailing DNS root dot.
@@ -59,9 +59,15 @@ pub(crate) enum OnionHost {
     NonCanonical,
 }
 
-/// Classify a domain name with respect to the RFC 7686 `.onion` special-use
-/// namespace after canonicalizing trailing DNS root dots.
-pub(crate) fn classify_onion_domain(domain: &str) -> OnionHost {
+/// Classify `url`'s host after canonicalizing trailing DNS root dots.
+///
+/// `RelayUrl::is_onion()` checks a literal `.onion` suffix and therefore treats
+/// rooted `example.onion.` as non-onion. Trimming trailing dots ensures rooted
+/// `.onion.` hosts fail closed everywhere instead of leaking to ClearNet DNS.
+pub(super) fn classify_onion_host(url: &Url) -> OnionHost {
+    let Some(domain) = url.domain() else {
+        return OnionHost::NotOnion;
+    };
     let trimmed = domain.trim_end_matches('.');
     let is_onion = trimmed
         .rsplit('.')
@@ -76,18 +82,6 @@ pub(crate) fn classify_onion_domain(domain: &str) -> OnionHost {
     } else {
         OnionHost::NonCanonical
     }
-}
-
-/// Classify `url`'s host after canonicalizing trailing DNS root dots.
-///
-/// `RelayUrl::is_onion()` checks a literal `.onion` suffix and therefore treats
-/// rooted `example.onion.` as non-onion. Trimming trailing dots ensures rooted
-/// `.onion.` hosts fail closed everywhere instead of leaking to ClearNet DNS.
-pub(super) fn classify_onion_host(url: &Url) -> OnionHost {
-    let Some(domain) = url.domain() else {
-        return OnionHost::NotOnion;
-    };
-    classify_onion_domain(domain)
 }
 
 /// Display wrapper for console logs that keeps ClearNet relay URLs readable

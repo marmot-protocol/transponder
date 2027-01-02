@@ -824,81 +824,89 @@ mod tests {
         // Point Arti's data dir at a regular file so initialization fails
         // locally and deterministically without opening any network sockets,
         // exercising nostr-sdk's Connecting / Connection failed / Disconnected
-        // console logs end-to-end.
+        // console logs end-to-end in both JSON and pretty formats.
         let data = tempfile::tempdir().unwrap();
         let blocked_dir = data.path().join("arti");
         std::fs::write(&blocked_dir, b"not a directory").unwrap();
 
-        let mut config = test_relay_config(vec![]);
-        config.onion = vec!["ws://secretrealclient123456.onion:8080/relay".into()];
-        config.tor_data_dir = blocked_dir.to_string_lossy().into_owned();
-        config.connection_timeout_secs = 0;
-
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let writer = Arc::new(file.reopen().unwrap());
-        let filter = tracing_subscriber::EnvFilter::try_new("debug").unwrap();
-        let subscriber = tracing_subscriber::registry().with(crate::telemetry::console_layer(
+        for format in [
             crate::config::LogFormat::Json,
-            filter,
-            writer,
-        ));
-        let _guard = tracing::subscriber::set_default(subscriber);
+            crate::config::LogFormat::Pretty,
+        ] {
+            let mut config = test_relay_config(vec![]);
+            config.onion = vec!["ws://secretrealclient123456.onion:8080/relay".into()];
+            config.tor_data_dir = blocked_dir.to_string_lossy().into_owned();
+            config.connection_timeout_secs = 0;
 
-        let (client, _events) = test_client(config).await;
-        let _ = client.connect().await;
-        timeout(Duration::from_secs(5), async {
-            loop {
-                let text = std::fs::read_to_string(file.path()).unwrap();
-                if text.contains("Connection failed.") {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("nostr-sdk must log the failed onion connection");
-        client.disconnect().await;
-        timeout(Duration::from_secs(5), async {
-            loop {
-                let text = std::fs::read_to_string(file.path()).unwrap();
-                if text.contains("Auto connect loop terminated.") {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("nostr-sdk must finish relay shutdown");
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let writer = Arc::new(file.reopen().unwrap());
+            let filter = tracing_subscriber::EnvFilter::try_new("debug").unwrap();
+            let subscriber = tracing_subscriber::registry().with(crate::telemetry::console_layer(
+                format,
+                filter,
+                writer,
+                &config.onion,
+            ));
+            let _guard = tracing::subscriber::set_default(subscriber);
 
-        drop(_guard);
-        let output = std::fs::read_to_string(file.path()).unwrap();
-        assert!(
-            output.contains("nostr_sdk::relay::inner"),
-            "expected nostr-sdk to emit relay lifecycle logs:\n{output}"
-        );
-        assert!(
-            output.contains("Connection failed."),
-            "expected SDK ERROR log:\n{output}"
-        );
-        assert!(
-            output.contains("Completely disconnected from"),
-            "expected SDK INFO disconnect log:\n{output}"
-        );
-        assert!(
-            !output.contains("secretrealclient123456"),
-            "onion host leaked via SDK logs:\n{output}"
-        );
-        assert!(
-            !output.contains(".onion"),
-            ".onion suffix leaked via SDK logs:\n{output}"
-        );
-        assert!(
-            output.contains("ws://[REDACTED-ONION]"),
-            "expected redacted onion placeholder in SDK logs:\n{output}"
-        );
-        for line in output.lines() {
-            serde_json::from_str::<serde_json::Value>(line)
-                .unwrap_or_else(|e| panic!("invalid JSON log line ({e}): {line}"));
+            let (client, _events) = test_client(config).await;
+            let _ = client.connect().await;
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let text = std::fs::read_to_string(file.path()).unwrap();
+                    if text.contains("Connection failed.") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("nostr-sdk must log the failed onion connection");
+            client.disconnect().await;
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let text = std::fs::read_to_string(file.path()).unwrap();
+                    if text.contains("Auto connect loop terminated.") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("nostr-sdk must finish relay shutdown");
+
+            drop(_guard);
+            let output = std::fs::read_to_string(file.path()).unwrap();
+            assert!(
+                output.contains("nostr_sdk::relay::inner"),
+                "{format:?}: expected nostr-sdk to emit relay lifecycle logs:\n{output}"
+            );
+            assert!(
+                output.contains("Connection failed."),
+                "{format:?}: expected SDK ERROR log:\n{output}"
+            );
+            assert!(
+                output.contains("Completely disconnected from"),
+                "{format:?}: expected SDK INFO disconnect log:\n{output}"
+            );
+            assert!(
+                !output.contains("secretrealclient123456"),
+                "{format:?}: onion host leaked via SDK logs:\n{output}"
+            );
+            assert!(
+                !output.contains(".onion"),
+                "{format:?}: .onion suffix leaked via SDK logs:\n{output}"
+            );
+            assert!(
+                output.contains("ws://[REDACTED-ONION]"),
+                "{format:?}: expected redacted onion placeholder in SDK logs:\n{output}"
+            );
+            if format == crate::config::LogFormat::Json {
+                for line in output.lines() {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .unwrap_or_else(|e| panic!("invalid JSON log line ({e}): {line}"));
+                }
+            }
         }
     }
 
