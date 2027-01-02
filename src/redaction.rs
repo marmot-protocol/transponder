@@ -215,26 +215,101 @@ fn is_bare_onion_host(token: &str) -> bool {
     })
 }
 
-/// Separate trailing log/sentence punctuation (`:` or a period following a port
-/// or path) from a URL's `rest` slice, classify its authority host, and return
-/// the preserved trailing punctuation when the host is in `.onion`.
-fn redact_onion_url_rest(rest: &str) -> Option<&str> {
-    let after_userinfo = rest.rsplit_once('@').map_or(rest, |(_, tail)| tail);
-    let has_port_or_path = after_userinfo.contains([':', '/', '?', '#']);
-    let (core, trailing) = if let Some(core) = rest.strip_suffix(':') {
-        (core, ":")
-    } else if has_port_or_path && let Some(core) = rest.strip_suffix('.') {
-        (core, ".")
+fn is_hostname_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+}
+
+fn is_url_tail_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b':'
+                | b'/'
+                | b'?'
+                | b'#'
+                | b'@'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'('
+                | b'*'
+                | b'+'
+                | b'='
+                | b'%'
+        )
+}
+
+/// Inspect `<scheme>://<rest>` independently of surrounding prose punctuation.
+/// Returns `Some(replacement)` when the URL targets an `.onion` host or when
+/// non-URL trailing text attached to a ClearNet URL contains an `.onion` host.
+fn redact_onion_url(scheme: &str, rest: &str) -> Option<String> {
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host_offset = rest[..authority_end].rfind('@').map_or(0, |at| at + 1);
+    let after_userinfo = &rest[host_offset..];
+
+    let (host, after_host) = if let Some(bracket_end) = after_userinfo
+        .strip_prefix('[')
+        .and_then(|tail| tail.find(']'))
+    {
+        // Bracketed IPv6 literal (`[::1]`), never an `.onion` domain.
+        let end = bracket_end + 2;
+        (&after_userinfo[..end], &after_userinfo[end..])
     } else {
-        (rest, "")
+        let host_len = after_userinfo
+            .bytes()
+            .take_while(|&b| is_hostname_byte(b))
+            .count();
+        (&after_userinfo[..host_len], &after_userinfo[host_len..])
     };
 
-    let authority = core.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, tail)| tail);
-    let host = host_port.split(':').next().unwrap_or("");
-    (classify_onion_domain(host) != OnionHost::NotOnion).then_some(trailing)
+    // Consume an optional `:port` only when followed by ASCII digits.
+    let after_port = match after_host.strip_prefix(':') {
+        Some(port_rest) => {
+            let digits = port_rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 {
+                &port_rest[digits..]
+            } else {
+                after_host
+            }
+        }
+        None => after_host,
+    };
+
+    // Consume an optional path/query/fragment, leaving trailing prose
+    // punctuation (`.`, `:`, `!`) outside the URL span.
+    let trailing = if after_port.starts_with(['/', '?', '#']) {
+        let tail_len = after_port
+            .bytes()
+            .take_while(|&b| is_url_tail_byte(b))
+            .count();
+        let trimmed_len = after_port[..tail_len]
+            .trim_end_matches(['.', ':', '!'])
+            .len();
+        &after_port[trimmed_len..]
+    } else {
+        after_port
+    };
+
+    if classify_onion_domain(host) != OnionHost::NotOnion {
+        let trailing = redact_onion_in_text(trailing);
+        return Some(format!(
+            "{}://[REDACTED-ONION]{trailing}",
+            scheme.to_ascii_lowercase()
+        ));
+    }
+
+    if let Cow::Owned(redacted_trailing) = redact_onion_in_text(trailing) {
+        let url_len = rest.len() - trailing.len();
+        return Some(format!(
+            "{scheme}://{}{redacted_trailing}",
+            &rest[..url_len]
+        ));
+    }
+
+    None
 }
 
 /// Redact `.onion` relay URLs and bare `.onion` hostnames in console log lines
@@ -250,12 +325,9 @@ pub(crate) fn redact_onion_in_text(input: &str) -> Cow<'_, str> {
     let mut changed = false;
     let replaced = CONSOLE_ONION_TOKEN.replace_all(input, |captures: &regex::Captures<'_>| {
         if let (Some(scheme), Some(rest)) = (captures.name("scheme"), captures.name("rest")) {
-            if let Some(trailing) = redact_onion_url_rest(rest.as_str()) {
+            if let Some(redacted) = redact_onion_url(scheme.as_str(), rest.as_str()) {
                 changed = true;
-                return format!(
-                    "{}://[REDACTED-ONION]{trailing}",
-                    scheme.as_str().to_ascii_lowercase()
-                );
+                return redacted;
             }
         } else if let Some(bare) = captures.name("bare")
             && is_bare_onion_host(bare.as_str())
@@ -697,6 +769,10 @@ mod tests {
                 "ws://[REDACTED-ONION]: timed out",
             ),
             (
+                "ws://secret.onion: timed out",
+                "ws://[REDACTED-ONION]: timed out",
+            ),
+            (
                 "failed to reach ws://secret.onion:8080.",
                 "failed to reach ws://[REDACTED-ONION].",
             ),
@@ -704,10 +780,29 @@ mod tests {
                 "ws://secret.onion; retrying",
                 "ws://[REDACTED-ONION]; retrying",
             ),
+            (
+                "dialing `ws://secret.onion`",
+                "dialing `ws://[REDACTED-ONION]`",
+            ),
+            (
+                "dialing `ws://secret.onion:8080/relay`",
+                "dialing `ws://[REDACTED-ONION]`",
+            ),
+            ("ws://secret.onion!", "ws://[REDACTED-ONION]!"),
+            ("ws://secret.onion/relay!", "ws://[REDACTED-ONION]!"),
+            ("ws://secret.onion|next", "ws://[REDACTED-ONION]|next"),
+            (
+                "ws://secret.onion|ws://other.onion",
+                "ws://[REDACTED-ONION]|ws://[REDACTED-ONION]",
+            ),
+            (
+                "wss://relay.example.com|secret.onion",
+                "wss://relay.example.com|[REDACTED-ONION]",
+            ),
             ("tcp://secret.onion:80", "tcp://[REDACTED-ONION]"),
             (
-                r#"{"msg":"line1\nsecret.onion\tother.onion"}"#,
-                r#"{"msg":"line1\n[REDACTED-ONION]\t[REDACTED-ONION]"}"#,
+                r#"{"msg":"line1\nsecret.onion\tother.onion\u001bthird.onion"}"#,
+                r#"{"msg":"line1\n[REDACTED-ONION]\t[REDACTED-ONION]\u001b[REDACTED-ONION]"}"#,
             ),
             // Unicode Kelvin sign U+212A must not panic under case-insensitive matching.
             ("a.onion\u{212A}xxxx", "[REDACTED-ONION]\u{212A}xxxx"),
