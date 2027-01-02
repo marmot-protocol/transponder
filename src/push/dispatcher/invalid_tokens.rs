@@ -41,9 +41,6 @@ pub(super) struct InvalidTokenCache {
     /// an attacker and mean nothing outside this process.
     key: Zeroizing<[u8; 32]>,
     ttl: Duration,
-    /// Entries ordered by `recorded_at` (oldest at the LRU tail, newest at the
-    /// head). [`Self::contains`] peeks without promoting so that order stays
-    /// monotonic and [`Self::cleanup`] can sweep from the tail in O(expired).
     entries: Mutex<LruCache<[u8; 16], Instant>>,
 }
 
@@ -84,14 +81,13 @@ impl InvalidTokenCache {
 
     /// Return whether `token` is currently within its negative-cache TTL.
     ///
-    /// Expired entries are popped immediately on lookup. Live hits peek without
-    /// reordering the LRU so [`Self::cleanup`] can sweep expired entries from
-    /// the tail without scanning the whole cache.
+    /// Expired entries are popped immediately on lookup. Live hits promote the
+    /// entry in the LRU without extending its original expiration timestamp.
     #[must_use]
     pub(super) fn contains(&self, token: &str) -> bool {
         let key = self.mac(token);
         let mut entries = self.lock();
-        let Some(&recorded_at) = entries.peek(&key) else {
+        let Some(&recorded_at) = entries.get(&key) else {
             return false;
         };
         if Instant::now().saturating_duration_since(recorded_at) < self.ttl {
@@ -102,19 +98,14 @@ impl InvalidTokenCache {
         }
     }
 
-    /// Remove every entry whose TTL has elapsed, returning how many were
-    /// removed.
+    /// Remove every entry whose TTL has elapsed regardless of LRU recency,
+    /// returning how many were removed.
     pub(super) fn cleanup(&self) -> usize {
         let mut entries = self.lock();
+        let before = entries.len();
         let now = Instant::now();
-        let mut removed = 0;
-        while let Some((_, &recorded_at)) = entries.peek_lru()
-            && now.saturating_duration_since(recorded_at) >= self.ttl
-        {
-            entries.pop_lru();
-            removed += 1;
-        }
-        removed
+        entries.retain(|_, recorded_at| now.saturating_duration_since(*recorded_at) < self.ttl);
+        before - entries.len()
     }
 
     /// How many entries are currently retained in memory.
@@ -173,8 +164,8 @@ mod tests {
         advance(Duration::from_secs(100)).await;
         cache.insert("newer");
 
-        // Looking up the older entry must not move it past the newer entry and
-        // hide it from tail-first cleanup.
+        // Promote `"older"` to MRU ahead of `"newer"`; periodic cleanup must
+        // still sweep `"older"` once its original TTL elapses.
         assert!(cache.contains("older"));
 
         advance(INVALID_TOKEN_TTL - Duration::from_secs(100)).await;
@@ -188,17 +179,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn capacity_cap_evicts_oldest_entries_without_unbounded_growth() {
+    async fn capacity_cap_evicts_least_recently_used_without_unbounded_growth() {
         let cap = NonZeroUsize::new(2).unwrap();
         let cache = InvalidTokenCache::with_limits(cap, INVALID_TOKEN_TTL);
 
         cache.insert("first");
         cache.insert("second");
+        // Reading `"first"` promotes it to MRU so `"second"` is evicted next.
+        assert!(cache.contains("first"));
         cache.insert("third");
 
         assert_eq!(cache.len(), 2);
-        assert!(!cache.contains("first"));
-        assert!(cache.contains("second"));
+        assert!(cache.contains("first"));
+        assert!(!cache.contains("second"));
         assert!(cache.contains("third"));
 
         for idx in 0..50 {

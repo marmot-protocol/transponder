@@ -1141,4 +1141,22 @@ mod tests {
         sleep(INVALID_TOKEN_TTL + INVALID_TOKEN_CLEANUP_INTERVAL).await;
         assert_eq!(lane.lane.state.invalid_tokens.len(), 0);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn lane_cleanup_stops_on_shutdown_and_drop() {
+        // Cancelling shutdown exits the sweeper loop cleanly.
+        let lane = TestLane::open();
+        let cleanup = lane.lane._cleanup.as_ref().expect("tokio runtime active");
+        assert!(!cleanup.is_finished());
+        lane.shut_down();
+        sleep(Duration::from_millis(1)).await;
+        assert!(cleanup.is_finished());
+
+        // Dropping a lane aborts its sweeper and releases its `Arc<LaneState>`.
+        let lane = TestLane::open();
+        let weak_state = Arc::downgrade(&lane.lane.state);
+        drop(lane);
+        sleep(Duration::from_millis(1)).await;
+        assert!(weak_state.upgrade().is_none());
+    }
 }
