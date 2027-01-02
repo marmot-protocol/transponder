@@ -84,6 +84,29 @@ pub(super) fn classify_onion_host(url: &Url) -> OnionHost {
     }
 }
 
+/// Display wrapper for console logs that keeps ClearNet relay URLs readable
+/// while hiding `.onion` hidden-service hostnames, ports, and paths.
+pub(crate) struct RedactedRelayUrl<'a>(&'a RelayUrl);
+
+impl fmt::Display for RedactedRelayUrl<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let url = <&Url>::from(self.0);
+        match classify_onion_host(url) {
+            OnionHost::NotOnion => fmt::Display::fmt(self.0, f),
+            OnionHost::Canonical | OnionHost::NonCanonical => {
+                write!(f, "{}://[REDACTED-ONION]", url.scheme())
+            }
+        }
+    }
+}
+
+/// Format `relay_url` for console logs, redacting `.onion` hosts while
+/// keeping ClearNet relay URLs visible.
+#[must_use]
+pub(crate) fn redact_onion_relay(relay_url: &RelayUrl) -> RedactedRelayUrl<'_> {
+    RedactedRelayUrl(relay_url)
+}
+
 /// Never retain arbitrary upstream errors: they can embed destination
 /// identities or private relay URLs.
 pub(super) fn transport_error(reason: &'static str) -> Error {
@@ -310,6 +333,41 @@ mod tests {
         ] {
             let url = Url::parse(raw).unwrap();
             assert_eq!(classify_onion_host(&url), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn redact_onion_relay_hides_onion_hosts_and_preserves_clearnet_urls() {
+        for clearnet in [
+            "wss://relay.example.com",
+            "ws://127.0.0.1:8080/path",
+            "wss://relay.example/path.onion",
+        ] {
+            let relay = RelayUrl::parse(clearnet).unwrap();
+            assert_eq!(
+                redact_onion_relay(&relay).to_string(),
+                relay.to_string(),
+                "{clearnet}"
+            );
+        }
+
+        for (raw, expected) in [
+            ("ws://example.onion", "ws://[REDACTED-ONION]"),
+            (
+                "wss://secret1234567890.onion:8080/relay",
+                "wss://[REDACTED-ONION]",
+            ),
+            ("WSS://EXAMPLE.ONION:8080", "wss://[REDACTED-ONION]"),
+            ("wss://example.onion.", "wss://[REDACTED-ONION]"),
+            ("ws://EXAMPLE.ONION..", "ws://[REDACTED-ONION]"),
+            ("wss://onion", "wss://[REDACTED-ONION]"),
+            ("wss://onion.", "wss://[REDACTED-ONION]"),
+            ("wss://.onion", "wss://[REDACTED-ONION]"),
+        ] {
+            let relay = RelayUrl::parse(raw).unwrap();
+            let formatted = redact_onion_relay(&relay).to_string();
+            assert_eq!(formatted, expected, "{raw}");
+            assert!(!formatted.contains(".onion"), "{raw}: {formatted}");
         }
     }
 

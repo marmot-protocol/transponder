@@ -20,6 +20,19 @@ use crate::error::{Error, Result};
 /// Kind for Marmot Push notification requests (rumor inside seal).
 pub const KIND_NOTIFICATION_REQUEST: u16 = 446;
 
+/// Maximum age of a kind 446 notification rumor relative to current wall-clock
+/// time (1 hour).
+///
+/// While NIP-59 randomizes the outer gift-wrap `created_at` up to 48 hours in
+/// the past, the inner rumor carries the sender's creation time. Enforcing a
+/// freshness window limits replay after short-lived deduplication expires or
+/// across restarts.
+pub const MAX_RUMOR_AGE_SECS: u64 = 60 * 60;
+
+/// Maximum future clock skew permitted for a kind 446 notification rumor
+/// relative to current wall-clock time (10 minutes).
+pub const MAX_RUMOR_FUTURE_SKEW_SECS: u64 = 10 * 60;
+
 const TAG_VERSION: &str = "v";
 const VERSION_MARMOT_PUSH_V1: &str = "marmot-push-v1";
 const VERSION_MARMOT_PUSH_V2: &str = "marmot-push-v2";
@@ -191,7 +204,9 @@ impl Nip59Handler {
     ///    optional `id` when present
     /// 5. Verify the rumor author matches the seal signer (the rumor is
     ///    unsigned, so its `pubkey` field is otherwise attacker-chosen)
-    /// 6. Verify the rumor is kind 446 and return its metadata and content
+    /// 6. Verify the rumor is kind 446
+    /// 7. Verify the rumor's `created_at` timestamp falls within the accepted
+    ///    freshness window (`[now - MAX_RUMOR_AGE_SECS, now + MAX_RUMOR_FUTURE_SKEW_SECS]`)
     pub async fn unwrap(&self, event: &Event) -> Result<UnwrappedNotification> {
         self.unwrap_sync(event)
     }
@@ -200,6 +215,15 @@ impl Nip59Handler {
     /// runtime can offload the CPU-heavy NIP-44 decrypts, JSON parses, and
     /// Schnorr verification onto the blocking pool.
     pub(crate) fn unwrap_sync(&self, event: &Event) -> Result<UnwrappedNotification> {
+        self.unwrap_sync_at(event, Timestamp::now())
+    }
+
+    /// Deterministic core of [`Self::unwrap_sync`] evaluated against `now`.
+    pub(crate) fn unwrap_sync_at(
+        &self,
+        event: &Event,
+        now: Timestamp,
+    ) -> Result<UnwrappedNotification> {
         // Step 1: verify this is a gift wrap event.
         if event.kind != Kind::GiftWrap {
             return Err(Error::Crypto(format!(
@@ -278,6 +302,23 @@ impl Nip59Handler {
                 "Expected notification request (kind 446), got kind {}",
                 rumor.kind.as_u16()
             )));
+        }
+
+        // Step 7: enforce inner rumor freshness relative to `now`.
+        // `rumor.content` is already moved into `Zeroizing` above so rejected
+        // rumors still wipe decrypted content on drop.
+        let min_created_at = Timestamp::from_secs(now.as_secs().saturating_sub(MAX_RUMOR_AGE_SECS));
+        if rumor.created_at < min_created_at {
+            return Err(Error::Crypto(
+                "Notification rumor timestamp is stale".to_string(),
+            ));
+        }
+        let max_created_at =
+            Timestamp::from_secs(now.as_secs().saturating_add(MAX_RUMOR_FUTURE_SKEW_SECS));
+        if rumor.created_at > max_created_at {
+            return Err(Error::Crypto(
+                "Notification rumor timestamp is too far in the future".to_string(),
+            ));
         }
 
         Ok(UnwrappedNotification {
@@ -870,6 +911,140 @@ mod tests {
 
         let error = handler.unwrap(&gift_wrap).await.unwrap_err().to_string();
         assert!(error.contains("Expected notification request (kind 446), got kind 1"));
+    }
+
+    fn notification_wrap_at(
+        server_keys: &Keys,
+        sender_keys: &Keys,
+        created_at: Timestamp,
+        content: &str,
+    ) -> Event {
+        let rumor = EventBuilder::new(Kind::Custom(KIND_NOTIFICATION_REQUEST), content)
+            .custom_created_at(created_at)
+            .finalize_unsigned(sender_keys.public_key());
+        GiftWrapBuilder::new(server_keys.public_key(), rumor)
+            .finalize(sender_keys)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_unwrap_rejects_stale_and_future_rumors() {
+        let server_keys = Keys::generate();
+        let sender_keys = Keys::generate();
+        let handler = Nip59Handler::new(server_keys.clone());
+        let now = Timestamp::now().as_secs();
+        let secret = "secret-encrypted-token-payload";
+
+        let stale = notification_wrap_at(
+            &server_keys,
+            &sender_keys,
+            Timestamp::from_secs(now.saturating_sub(3600 + 60)),
+            secret,
+        );
+        let stale_err = handler.unwrap(&stale).await.unwrap_err().to_string();
+        assert_eq!(
+            stale_err,
+            "Crypto error: Notification rumor timestamp is stale"
+        );
+        assert!(!stale_err.contains(secret));
+
+        let future = notification_wrap_at(
+            &server_keys,
+            &sender_keys,
+            Timestamp::from_secs(now.saturating_add(600 + 60)),
+            secret,
+        );
+        let future_err = handler.unwrap(&future).await.unwrap_err().to_string();
+        assert_eq!(
+            future_err,
+            "Crypto error: Notification rumor timestamp is too far in the future"
+        );
+        assert!(!future_err.contains(secret));
+    }
+
+    #[test]
+    fn test_unwrap_sync_at_enforces_exact_freshness_boundaries() {
+        let server_keys = Keys::generate();
+        let sender_keys = Keys::generate();
+        let handler = Nip59Handler::new(server_keys.clone());
+        let now = Timestamp::from_secs(1_800_000_000);
+
+        for created_at in [
+            now,
+            Timestamp::from_secs(now.as_secs() - MAX_RUMOR_AGE_SECS),
+            Timestamp::from_secs(now.as_secs() + MAX_RUMOR_FUTURE_SKEW_SECS),
+        ] {
+            let wrap = notification_wrap_at(&server_keys, &sender_keys, created_at, "token-blob");
+            let unwrapped = handler.unwrap_sync_at(&wrap, now).unwrap();
+            assert_eq!(*unwrapped.content, "token-blob");
+        }
+
+        let too_old = notification_wrap_at(
+            &server_keys,
+            &sender_keys,
+            Timestamp::from_secs(now.as_secs() - MAX_RUMOR_AGE_SECS - 1),
+            "secret-old",
+        );
+        assert_eq!(
+            handler
+                .unwrap_sync_at(&too_old, now)
+                .unwrap_err()
+                .to_string(),
+            "Crypto error: Notification rumor timestamp is stale"
+        );
+
+        let too_new = notification_wrap_at(
+            &server_keys,
+            &sender_keys,
+            Timestamp::from_secs(now.as_secs() + MAX_RUMOR_FUTURE_SKEW_SECS + 1),
+            "secret-future",
+        );
+        assert_eq!(
+            handler
+                .unwrap_sync_at(&too_new, now)
+                .unwrap_err()
+                .to_string(),
+            "Crypto error: Notification rumor timestamp is too far in the future"
+        );
+
+        // Verify saturating arithmetic at u64 boundaries.
+        let epoch_wrap =
+            notification_wrap_at(&server_keys, &sender_keys, Timestamp::from_secs(0), "ok");
+        assert!(
+            handler
+                .unwrap_sync_at(&epoch_wrap, Timestamp::from_secs(0))
+                .is_ok()
+        );
+        let past_epoch_future = notification_wrap_at(
+            &server_keys,
+            &sender_keys,
+            Timestamp::from_secs(MAX_RUMOR_FUTURE_SKEW_SECS + 1),
+            "future",
+        );
+        assert_eq!(
+            handler
+                .unwrap_sync_at(&past_epoch_future, Timestamp::from_secs(0))
+                .unwrap_err()
+                .to_string(),
+            "Crypto error: Notification rumor timestamp is too far in the future"
+        );
+
+        let max_ts = Timestamp::from_secs(u64::MAX);
+        let max_wrap = notification_wrap_at(&server_keys, &sender_keys, max_ts, "ok");
+        assert!(handler.unwrap_sync_at(&max_wrap, max_ts).is_ok());
+        let max_stale = notification_wrap_at(
+            &server_keys,
+            &sender_keys,
+            Timestamp::from_secs(u64::MAX - MAX_RUMOR_AGE_SECS - 1),
+            "stale",
+        );
+        assert_eq!(
+            handler
+                .unwrap_sync_at(&max_stale, max_ts)
+                .unwrap_err()
+                .to_string(),
+            "Crypto error: Notification rumor timestamp is stale"
+        );
     }
 
     #[test]

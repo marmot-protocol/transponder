@@ -8,3 +8,5 @@ mod relays;
 #[cfg(feature = "tor")]
 mod tor_transport;
 mod transport;
+
+pub(crate) use transport::redact_onion_relay;
