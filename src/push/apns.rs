@@ -178,19 +178,18 @@ impl ApnsClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be read or holds no key that can
-    /// sign. It names the setting and not its value, because someone may have
-    /// put the key itself there.
+    /// Returns an error if the file cannot be read, has unsafe permissions,
+    /// exceeds the credential size limit, or holds no key that can sign. It
+    /// names the setting and not its value, because someone may have put the
+    /// key itself there.
     pub async fn new(config: ApnsConfig, metrics: Metrics) -> Result<Self> {
-        let pem = tokio::fs::read(&config.private_key_path).await;
         // `jsonwebtoken::EncodingKey` owns parsed key material internally and
         // exposes no zeroize hook; the avoidable local PEM buffer is wiped on
         // drop.
-        let pem = Zeroizing::new(pem.map_err(|e| {
-            Error::Apns(format!(
-                "Failed to read the file in apns.private_key_path: {e}"
-            ))
-        })?);
+        let pem =
+            crate::push::read_credential_file(&config.private_key_path, "apns.private_key_path")
+                .await
+                .map_err(Error::Apns)?;
         let encoding_key = EncodingKey::from_ec_pem(&pem)
             // A key for another curve can be read as well.
             .and_then(|key| encode(&Header::new(Algorithm::ES256), &(), &key).map(|_| key))
@@ -677,6 +676,134 @@ h/+6xmqgmXA4782f8DyTf9SnUN3JtsEEwVPm9gT1Ym5TEJ9PzvglhX4=
             assert!(error.contains(expected), "{error}");
             assert!(error.contains("apns.private_key_path"), "{error}");
             assert!(!error.contains("KEY-----"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn key_file_permissions_enforce_owner_and_group_policy() {
+        use std::fs::{Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret-apns-key-marker.p8");
+        std::fs::write(&path, APNS_KEY).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+
+        // World-readable/accessible modes are rejected without leaking the path.
+        for mode in [0o644, 0o604, 0o666, 0o601] {
+            set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            let err = client_with_key_file(&path)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("mode {mode:03o} must be rejected"));
+            let msg = err.to_string();
+            assert!(
+                matches!(&err, Error::Apns(_)),
+                "mode {mode:03o}: expected Error::Apns, got {err:?}"
+            );
+            assert!(
+                msg.contains("apns.private_key_path"),
+                "mode {mode:03o}: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("{mode:03o}")),
+                "mode {mode:03o}: {msg}"
+            );
+            assert!(msg.contains("chmod 600"), "mode {mode:03o}: {msg}");
+            assert!(
+                !msg.contains("secret-apns-key-marker"),
+                "mode {mode:03o} leaked filename: {msg}"
+            );
+            assert!(
+                !msg.contains(&path_str),
+                "mode {mode:03o} leaked path: {msg}"
+            );
+        }
+
+        // Group-accessible modes succeed and emit a WARN naming the setting without the path.
+        for mode in [0o640, 0o660, 0o440] {
+            set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            let log = LogCapture::start(tracing::Level::WARN);
+            let client = client_with_key_file(&path).await;
+            assert!(
+                client.is_ok(),
+                "mode {mode:03o} should succeed: {:?}",
+                client.err()
+            );
+            let output = log.text();
+            assert!(output.contains("WARN"), "mode {mode:03o}: {output}");
+            assert!(
+                output.contains("apns.private_key_path"),
+                "mode {mode:03o}: {output}"
+            );
+            assert!(
+                output.contains(&format!("{mode:03o}")),
+                "mode {mode:03o}: {output}"
+            );
+            assert!(
+                !output.contains("secret-apns-key-marker"),
+                "mode {mode:03o} leaked filename in warning: {output}"
+            );
+            assert!(
+                !output.contains(&path_str),
+                "mode {mode:03o} leaked path in warning: {output}"
+            );
+        }
+
+        // Owner-only modes succeed silently with zero warnings.
+        for mode in [0o600, 0o400] {
+            set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            let log = LogCapture::start(tracing::Level::WARN);
+            let client = client_with_key_file(&path).await;
+            assert!(
+                client.is_ok(),
+                "mode {mode:03o} should succeed: {:?}",
+                client.err()
+            );
+            assert!(
+                log.text().is_empty(),
+                "mode {mode:03o} must not warn: {}",
+                log.text()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn key_file_rejects_oversized_empty_and_missing_files_without_leaking_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = dir.path().join("oversized-apns-key-marker.p8");
+        let empty = dir.path().join("empty-apns-key-marker.p8");
+        let missing = dir.path().join("missing-apns-key-marker.p8");
+
+        let oversized_content = format!(
+            "{APNS_KEY}\n{}",
+            " ".repeat(crate::push::MAX_CREDENTIAL_FILE_BYTES)
+        );
+        std::fs::write(&oversized, &oversized_content).unwrap();
+        std::fs::write(&empty, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::fs::{Permissions, set_permissions};
+            use std::os::unix::fs::PermissionsExt;
+            set_permissions(&oversized, Permissions::from_mode(0o600)).unwrap();
+            set_permissions(&empty, Permissions::from_mode(0o600)).unwrap();
+        }
+
+        for (path, marker, expected) in [
+            (&oversized, "oversized-apns-key-marker", "size exceeds"),
+            (&empty, "empty-apns-key-marker", "is empty"),
+            (&missing, "missing-apns-key-marker", "Failed to read"),
+        ] {
+            let err = client_with_key_file(path)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{marker} must fail"));
+            let msg = err.to_string();
+            assert!(matches!(&err, Error::Apns(_)), "{marker}: {err:?}");
+            assert!(msg.contains("apns.private_key_path"), "{marker}: {msg}");
+            assert!(msg.contains(expected), "{marker}: {msg}");
+            assert!(!msg.contains(marker), "{marker} leaked filename: {msg}");
         }
     }
 

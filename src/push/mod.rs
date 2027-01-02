@@ -10,11 +10,14 @@ pub use apns::ApnsClient;
 pub use dispatcher::PushDispatcher;
 pub use fcm::FcmClient;
 
+use std::fs::File;
 use std::future::Future;
+use std::io::Read;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
+use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::crypto::Platform;
@@ -48,6 +51,14 @@ const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// socket is dropped in the background and a stalled request fails on whichever
 /// of this timeout or [`REQUEST_TIMEOUT`] expires first.
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum number of bytes accepted from an APNs or FCM credential file.
+///
+/// Legitimate `.p8` ECDSA keys (~250 bytes) and GCP service-account JSON files
+/// (~2–4 KiB) are tiny; capping reads at 256 KiB prevents accidental huge files
+/// or infinite streams from triggering unbounded allocation while bounding the
+/// single preallocated [`Zeroizing`] buffer.
+pub(crate) const MAX_CREDENTIAL_FILE_BYTES: usize = 256 * 1024;
 
 /// Maximum number of bytes read from a provider error response before JSON
 /// parsing.
@@ -93,6 +104,101 @@ pub(crate) trait Provider: Send + Sync + 'static {
         device_token: &str,
         expires_at: Instant,
     ) -> impl Future<Output = SendAttemptResult> + Send;
+}
+
+/// Read a credential file from `path` using fd-based metadata checks and a
+/// single preallocated [`Zeroizing`] buffer.
+///
+/// Runs blocking filesystem operations on Tokio's blocking pool so the async
+/// runtime is never stalled while avoiding `tokio::fs::File`'s internal
+/// unzeroized read buffer. On Unix, world-accessible files (`mode & 0o007 != 0`)
+/// are refused, group-accessible files (`mode & 0o070 != 0`) emit a warning
+/// while allowing startup, and owner-only files succeed silently.
+///
+/// Errors and warnings name `setting` and never interpolate `path`, because an
+/// operator may have mistakenly pasted credential material into the setting.
+pub(crate) async fn read_credential_file(
+    path: &str,
+    setting: &'static str,
+) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
+    let owned_path = Zeroizing::new(path.to_owned());
+    let (bytes, group_mode) =
+        tokio::task::spawn_blocking(move || read_credential_file_sync(&owned_path, setting))
+            .await
+            .map_err(|err| format!("Failed to read the file in {setting}: {err}"))??;
+
+    if let Some(mode) = group_mode {
+        warn!(
+            setting,
+            mode = format_args!("{mode:03o}"),
+            "Credential file permissions allow group access; restrict with `chmod 600` if group access is not needed"
+        );
+    }
+
+    Ok(bytes)
+}
+
+/// Blocking fd-based implementation of [`read_credential_file`].
+fn read_credential_file_sync(
+    path: &str,
+    setting: &str,
+) -> std::result::Result<(Zeroizing<Vec<u8>>, Option<u32>), String> {
+    let failed = |err| format!("Failed to read the file in {setting}: {err}");
+    let mut file = File::open(path).map_err(failed)?;
+    let metadata = file.metadata().map_err(failed)?;
+
+    #[cfg(unix)]
+    let group_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o007 != 0 {
+            return Err(format!(
+                "Refusing to load the file in {setting}: permissions {mode:03o} allow world access; restrict with `chmod 600` (or `chmod 640` for a shared service group)"
+            ));
+        }
+        (mode & 0o070 != 0).then_some(mode)
+    };
+    #[cfg(not(unix))]
+    let group_mode: Option<u32> = None;
+
+    let file_len = metadata.len();
+    if file_len > MAX_CREDENTIAL_FILE_BYTES as u64 {
+        return Err(format!(
+            "Refusing to load the file in {setting}: size exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes"
+        ));
+    }
+
+    // Preallocate one fixed buffer sized for the file plus an EOF probe byte
+    // (or the full cap when metadata reports 0 bytes, such as a pipe or
+    // non-regular file). Reading directly into this slice avoids growing `Vec`
+    // reallocations that would leave earlier credential copies unzeroized in
+    // freed heap memory.
+    let buf_len = if file_len == 0 {
+        MAX_CREDENTIAL_FILE_BYTES
+    } else {
+        file_len as usize
+    } + 1;
+    let mut buf = Zeroizing::new(vec![0u8; buf_len]);
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(failed(err)),
+        }
+    }
+    if total == buf.len() {
+        return Err(format!(
+            "Refusing to load the file in {setting}: size exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes or grew while reading"
+        ));
+    }
+    buf.truncate(total);
+    if buf.is_empty() {
+        return Err(format!("The file in {setting} is empty"));
+    }
+
+    Ok((buf, group_mode))
 }
 
 #[derive(Debug)]
@@ -537,5 +643,128 @@ mod tests {
         .await
         .expect("second request must open a fresh connection instead of stalling");
         assert_eq!(second_resp.unwrap().status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn read_credential_file_preallocates_exact_buffer_and_enforces_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let exact_path = dir.path().join("exact-cap-marker.key");
+        let exact_bytes = vec![b'k'; MAX_CREDENTIAL_FILE_BYTES];
+        std::fs::write(&exact_path, &exact_bytes).unwrap();
+        let over_path = dir.path().join("over-cap-marker.key");
+        std::fs::write(&over_path, vec![b'k'; MAX_CREDENTIAL_FILE_BYTES + 1]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::fs::{Permissions, set_permissions};
+            use std::os::unix::fs::PermissionsExt;
+            set_permissions(&exact_path, Permissions::from_mode(0o600)).unwrap();
+            set_permissions(&over_path, Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let loaded = read_credential_file(exact_path.to_str().unwrap(), "test.credential_path")
+            .await
+            .unwrap();
+        assert_eq!(loaded.as_slice(), exact_bytes.as_slice());
+        assert_eq!(loaded.capacity(), MAX_CREDENTIAL_FILE_BYTES + 1);
+
+        let err = read_credential_file(over_path.to_str().unwrap(), "test.credential_path")
+            .await
+            .unwrap_err();
+        assert!(err.contains("test.credential_path"), "{err}");
+        assert!(err.contains("size exceeds"), "{err}");
+        assert!(!err.contains("over-cap-marker"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_credential_file_checks_symlink_targets_and_non_regular_pipes() {
+        use std::fs::{Permissions, set_permissions};
+        use std::io::Write;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Symlink checks inspect the opened target fd via fstat, not the symlink's 0777 mode.
+        let target = dir.path().join("symlink-target-marker.key");
+        let link = dir.path().join("symlink-link-marker.key");
+        std::fs::write(&target, b"target-secret").unwrap();
+        symlink(&target, &link).unwrap();
+
+        set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+        let loaded = read_credential_file(link.to_str().unwrap(), "test.credential_path")
+            .await
+            .unwrap();
+        assert_eq!(loaded.as_slice(), b"target-secret");
+        assert_eq!(loaded.capacity(), b"target-secret".len() + 1);
+
+        set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
+        let err = read_credential_file(link.to_str().unwrap(), "test.credential_path")
+            .await
+            .unwrap_err();
+        assert!(err.contains("test.credential_path"), "{err}");
+        assert!(err.contains("644"), "{err}");
+        assert!(!err.contains("symlink-"), "{err}");
+
+        // Opening an owner-only directory passes fstat and fails during read without leaking path.
+        let subdir = dir.path().join("dir-marker");
+        std::fs::create_dir(&subdir).unwrap();
+        set_permissions(&subdir, Permissions::from_mode(0o700)).unwrap();
+        let err = read_credential_file(subdir.to_str().unwrap(), "test.credential_path")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Failed to read the file in test.credential_path"),
+            "{err}"
+        );
+        assert!(!err.contains("dir-marker"), "{err}");
+
+        // Non-regular file (FIFO, metadata.len() == 0): reads within cap and rejects overflow.
+        let fifo = dir.path().join("pipe-marker.fifo");
+        let status = Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        set_permissions(&fifo, Permissions::from_mode(0o600)).unwrap();
+
+        let fifo_writer = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fifo_writer)
+                .unwrap();
+            file.write_all(b"pipe-secret").unwrap();
+        });
+        let loaded = timeout(
+            Duration::from_secs(5),
+            read_credential_file(fifo.to_str().unwrap(), "test.credential_path"),
+        )
+        .await
+        .expect("FIFO read should finish")
+        .unwrap();
+        writer.join().unwrap();
+        assert_eq!(loaded.as_slice(), b"pipe-secret");
+
+        let fifo_writer = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fifo_writer)
+                .unwrap();
+            let _ = file.write_all(&vec![b'x'; MAX_CREDENTIAL_FILE_BYTES + 1]);
+        });
+        let err = timeout(
+            Duration::from_secs(5),
+            read_credential_file(fifo.to_str().unwrap(), "test.credential_path"),
+        )
+        .await
+        .expect("oversized FIFO read should finish")
+        .unwrap_err();
+        writer.join().unwrap();
+        assert!(err.contains("test.credential_path"), "{err}");
+        assert!(err.contains("grew while reading"), "{err}");
+        assert!(!err.contains("pipe-marker"), "{err}");
     }
 }

@@ -388,21 +388,22 @@ impl FcmClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be read or holds no service account
-    /// with a key that can sign, or if the project ID or `token_uri` is
-    /// invalid. It names the setting and not its value, because someone may
-    /// have put the content of the file there.
+    /// Returns an error if the file cannot be read, has unsafe permissions,
+    /// exceeds the credential size limit, or holds no service account with a
+    /// key that can sign, or if the project ID or `token_uri` is invalid. It
+    /// names the setting and not its value, because someone may have put the
+    /// content of the file there.
     pub async fn new(config: &FcmConfig, metrics: Metrics) -> Result<Self> {
-        let json = tokio::fs::read_to_string(&config.service_account_path).await;
-        // The raw JSON and parsed private-key string are zeroizing; the
+        // The raw JSON bytes and parsed private-key string are zeroizing; the
         // `jsonwebtoken::EncodingKey` copy is dependency-owned and has no
         // zeroize hook short of replacing the signer.
-        let json = Zeroizing::new(json.map_err(|e| {
-            Error::Fcm(format!(
-                "Failed to read the file in fcm.service_account_path: {e}"
-            ))
-        })?);
-        let account: ServiceAccount = serde_json::from_str(&json).map_err(|e| {
+        let json = crate::push::read_credential_file(
+            &config.service_account_path,
+            "fcm.service_account_path",
+        )
+        .await
+        .map_err(Error::Fcm)?;
+        let account: ServiceAccount = serde_json::from_slice(&json).map_err(|e| {
             // The error itself can repeat what is in the file, and so the key.
             Error::Fcm(format!(
                 "The file in fcm.service_account_path holds no service account in JSON (line {}, column {})",
@@ -1210,6 +1211,139 @@ iwIDAQAB
             assert!(error.contains("fcm.service_account_path"), "{error}");
             assert!(!error.contains("KEY-----"), "{error}");
             assert!(!error.contains("evil.example"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn account_file_permissions_enforce_owner_and_group_policy() {
+        use std::fs::{Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let account = service_account_file("");
+        let account_json = std::fs::read_to_string(account.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret-fcm-account-marker.json");
+        std::fs::write(&path, &account_json).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+
+        // World-readable/accessible modes are rejected without leaking the path.
+        for mode in [0o644, 0o604, 0o666, 0o601] {
+            set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            let err = client_with_account_file(&path)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("mode {mode:03o} must be rejected"));
+            let msg = err.to_string();
+            assert!(
+                matches!(&err, Error::Fcm(_)),
+                "mode {mode:03o}: expected Error::Fcm, got {err:?}"
+            );
+            assert!(
+                msg.contains("fcm.service_account_path"),
+                "mode {mode:03o}: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("{mode:03o}")),
+                "mode {mode:03o}: {msg}"
+            );
+            assert!(msg.contains("chmod 600"), "mode {mode:03o}: {msg}");
+            assert!(
+                !msg.contains("secret-fcm-account-marker"),
+                "mode {mode:03o} leaked filename: {msg}"
+            );
+            assert!(
+                !msg.contains(&path_str),
+                "mode {mode:03o} leaked path: {msg}"
+            );
+        }
+
+        // Group-accessible modes succeed and emit a WARN naming the setting without the path.
+        for mode in [0o640, 0o660, 0o440] {
+            set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            let log = LogCapture::start(tracing::Level::WARN);
+            let client = client_with_account_file(&path).await;
+            assert!(
+                client.is_ok(),
+                "mode {mode:03o} should succeed: {:?}",
+                client.err()
+            );
+            let output = log.text();
+            assert!(output.contains("WARN"), "mode {mode:03o}: {output}");
+            assert!(
+                output.contains("fcm.service_account_path"),
+                "mode {mode:03o}: {output}"
+            );
+            assert!(
+                output.contains(&format!("{mode:03o}")),
+                "mode {mode:03o}: {output}"
+            );
+            assert!(
+                !output.contains("secret-fcm-account-marker"),
+                "mode {mode:03o} leaked filename in warning: {output}"
+            );
+            assert!(
+                !output.contains(&path_str),
+                "mode {mode:03o} leaked path in warning: {output}"
+            );
+        }
+
+        // Owner-only modes succeed silently with zero warnings.
+        for mode in [0o600, 0o400] {
+            set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            let log = LogCapture::start(tracing::Level::WARN);
+            let client = client_with_account_file(&path).await;
+            assert!(
+                client.is_ok(),
+                "mode {mode:03o} should succeed: {:?}",
+                client.err()
+            );
+            assert!(
+                log.text().is_empty(),
+                "mode {mode:03o} must not warn: {}",
+                log.text()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn account_file_rejects_oversized_empty_and_missing_files_without_leaking_path() {
+        let account = service_account_file("");
+        let account_json = std::fs::read_to_string(account.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = dir.path().join("oversized-fcm-account-marker.json");
+        let empty = dir.path().join("empty-fcm-account-marker.json");
+        let missing = dir.path().join("missing-fcm-account-marker.json");
+
+        // Trailing spaces keep the oversized file valid JSON so only the size cap rejects it.
+        let oversized_content = format!(
+            "{account_json}{}",
+            " ".repeat(crate::push::MAX_CREDENTIAL_FILE_BYTES)
+        );
+        std::fs::write(&oversized, &oversized_content).unwrap();
+        std::fs::write(&empty, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::fs::{Permissions, set_permissions};
+            use std::os::unix::fs::PermissionsExt;
+            set_permissions(&oversized, Permissions::from_mode(0o600)).unwrap();
+            set_permissions(&empty, Permissions::from_mode(0o600)).unwrap();
+        }
+
+        for (path, marker, expected) in [
+            (&oversized, "oversized-fcm-account-marker", "size exceeds"),
+            (&empty, "empty-fcm-account-marker", "is empty"),
+            (&missing, "missing-fcm-account-marker", "Failed to read"),
+        ] {
+            let err = client_with_account_file(path)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{marker} must fail"));
+            let msg = err.to_string();
+            assert!(matches!(&err, Error::Fcm(_)), "{marker}: {err:?}");
+            assert!(msg.contains("fcm.service_account_path"), "{marker}: {msg}");
+            assert!(msg.contains(expected), "{marker}: {msg}");
+            assert!(!msg.contains(marker), "{marker} leaked filename: {msg}");
         }
     }
 
