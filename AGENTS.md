@@ -113,7 +113,7 @@ src/
 ## Key Implementation Details
 
 ### Marmot Push Token Decryption (crypto/token.rs)
-- Uses ECDH with secp256k1 for key agreement
+- Uses ECDH with secp256k1 for key agreement and rejects an all-zero `shared_x`
 - HKDF-SHA256 uses salt `marmot-push-token-v1` and info `marmot-push-token-encryption`
 - ChaCha20-Poly1305 for authenticated encryption
 - Length-prefixed plaintext: platform byte, u16 big-endian token length, device token, ignored random padding
@@ -123,24 +123,28 @@ src/
 - HPKE Base mode: `MLKEM768-X25519` (X-Wing, `kem_id 0x647a`, hpke-rs `XWingDraft06`), HKDF-SHA384, ChaCha20Poly1305, empty AAD
 - `EncryptedTokenV2` is 2,170 bytes: `kem_id[2] || server_key_id[8] || enc[1120] || ciphertext[1040]`
 - `server_key_id = SHA-256("marmot-push-server-key-v2" || 0x647a || server_kem_pk)[..8]`; `info = "marmot-push-token-v2" || 0x647a || server_nostr_pubkey[32] || server_key_id[8]`
-- `PushV2Keyring` holds the active keypair first, then grace-retained keypairs; `select` rejects a foreign `kem_id` or unknown `server_key_id` before any HPKE work
+- `PushV2Keyring` holds the active keypair first, then grace-retained keypairs, caches `Hpke`, per-key `hpke_infos`, and `HpkePrivateKey`, and runs `select` to reject a foreign `kem_id` or unknown `server_key_id` before rate limiting or HPKE work
 - Private keys are 32-byte X-Wing seeds; the public key is regenerated from the seed at startup
 
 ### Relay Intake (nostr/intake.rs)
-- Wraps the WebSocket transport and handles every message in its relay's own read loop, in the order sent, so EOSE separates stored events from new ones
-- Takes gift wraps before nostr-sdk sees them: live-subscription check, dedup by event ID across relays, signature and expiry checks, then a bounded queue that slows relays down instead of dropping events
+- Wraps the WebSocket transport (`ClearnetTransport` in `nostr/transport.rs`, or `TorTransport` when onion relays are configured; both share 2 MiB frame/message caps and a cached `rustls` `ring` + `webpki-roots` TLS config, and `ClearnetTransport` fails closed on `.onion` / rooted `.onion.` hosts) and handles every message in its relay's own read loop, in the order sent, so EOSE separates stored events from new ones
+- Startup rejects relay URLs with credentials, `?query` strings (including bare `?`), `#fragments`, or non-canonical/rooted `.onion.` hosts
+- Takes gift wraps before nostr-sdk sees them: live-subscription check, synchronous outer `created_at` age bound (`<= 48h15m`) and exact lowercase `"p"` tag check (canonical server pubkey hex), dedup by event ID across relays, tag-value/expiry checks and blocking-pool signature verification (`available_parallelism().clamp(2, 16)`), then a bounded queue that slows relays down instead of dropping events
 - Passes other readable messages on to nostr-sdk, but of events only the server's own kind 10050 list, checked like a gift wrap: nostr-sdk logs a message it rejects in full
 
 ### Relay State (nostr/relays.rs)
 - Connections report every change themselves: the intake when a relay is connected, sends EOSE or CLOSED, and is lost. There is no second source, such as the status nostr-sdk keeps, and nothing is polled
-- A single loop (`RelayClient::stay_subscribed`) sends the subscription requests that are due: at once for a new connection, later after a CLOSED or if it could not be sent
+- A single loop (`RelayClient::stay_subscribed`) sends the subscription requests that are due: at once for a new connection, later after a CLOSED, an EOSE timeout (30 s, emitting best-effort `CLOSE` before retrying with capped exponential backoff `2s..=60s`), or a send failure. A subscription must stay live for 60 s before a later `CLOSED` resets backoff
+- Kind 10050 inbox-relay-list publishing is tracked and retried independently per configured relay; `transponder_inbox_relay_publish_failed_total` counts each failed per-relay publish attempt
 - `/ready` and the relay gauges read this state when they are asked
 
 ### Event Processing (nostr/events/)
-- Replay protection retains `(v, SHA-256(decoded kind 446 content))` keys in memory for minutes; it never keys on outer gift-wrap IDs or persists trigger state
+- Runtime is explicitly bounded (`worker_threads <= 32`, `max_blocking_threads = 64`), and NIP-59 unwrap/parse and batch token decryption run on Tokio's blocking pool under a bounded semaphore (`available_parallelism().clamp(2, 32)`)
+- NIP-59 unwrap enforces empty seal tags, verifies optional `rumor.id`, wraps `seal_json`, `rumor_json`, and `content` in `Zeroizing`, and requires kind 446 `rumor.created_at` within `[now - 1h, now + 10m]`
+- Replay protection retains `(v, SHA-256(decoded kind 446 content))` keys in a sharded in-memory LRU (`SeenEventStore`, up to 16 `std::sync::Mutex` stripes with per-process `RandomState` hasher and immediate lookup-time expiry) for up to `dedup_retention_secs` (`1..=3600`); it never keys on outer gift-wrap IDs or persists trigger state. Deduplication is trigger-level: if at least one push in a multi-token trigger is admitted, the trigger is marked processed even if sibling tokens were rate-limited, preventing duplicate pushes on redelivery
 - The parser requires `["v", "marmot-push-v1"]` or `["v", "marmot-push-v2"]` as the rumor's only tag (v2 only when a KEM key is configured) and standard padded base64 content of 1,084-byte (v1) or 2,170-byte (v2) chunks
 - Silently ignores invalid, stale, or replayed notification triggers as local push hygiene under the adopted feature
-- Has no limit on events in total: anyone could use it up and keep every push out. `max_concurrent_event_processing` bounds the CPU, and relays are read more slowly when it is reached
+- Has no limit on events in total: anyone could use it up and keep every push out. `max_concurrent_event_processing` bounds in-flight tasks (while the crypto semaphore bounds blocking CPU work), and relays are read more slowly when it is reached
 - Logs what any sender can cause at debug level at most. Otherwise senders would decide how much is logged. Where an error about a device token can also mean a wrong setting, the push clients warn once
 - Concurrent push dispatch (doesn't wait for completion)
 
@@ -152,19 +156,22 @@ src/
 
 ### Push Dispatcher (push/dispatcher/)
 - Each configured provider has its own lane with two limits: 100 requests in progress, and 10,000 pushes in total. So a throttled or failing provider cannot stall the other
+- Each lane keeps a 5-minute LRU negative cache (`invalid_tokens.rs`: up to 100,000 keyed 128-bit `HMAC-SHA256` digests with a random `Zeroizing<[u8; 32]>` key, lookup-time expiry + 60 s sweep) that drops repeated provider-rejected tokens as `invalid_token` before queueing or contacting the provider
+- Push HTTP clients use 15 s TCP keep-alive, 30 s/10 s idle HTTP/2 PING keep-alive, no redirects or automatic `Referer`, and HTTPS-only in production. FCM validates `token_uri` is empty or `https://oauth2.googleapis.com/token`; OAuth honors `Retry-After` across callers (`100ms..=5m`) and applies a 30 s cooldown on permanent mint failures. APNs validates `apns.bundle_id` as an HTTP header value, pre-serializes static payload/headers, sanitizes error `reason` strings before logging, and treats `403 TooManyProviderTokenUpdates` as throttled (honoring `Retry-After`, preserving the cached JWT, leaving `/ready` unaffected). Both clients cache pre-formatted `Arc<Zeroizing<String>>` `Authorization` headers. Unparseable/empty/oversized FCM `400` bodies classify as `Permanent`, not `InvalidToken`
 - Each push is a task until it ends. It has no request in progress while it waits for another try, so failed pushes do not hold up new ones
 - A lane knows its provider only through the `Provider` trait (push/mod.rs): how it writes a device token, and how to try once to send a push. The rest is the same code for every provider
-- The lane sends a failed push again until it is five minutes old, counted from when the lane accepted it. Clients only say what kind of failure it was, and push/retry.rs how long to wait. What the provider may already have is never sent again
+- The lane sends a failed push again until it is five minutes old, counted from when the lane accepted it. Clients only say what kind of failure it was, and push/retry.rs how long to wait. What the provider may already have is never sent again; retries cancelled by shutdown record `transponder_push_failed_total{reason="shutdown"}`
 - A push is valid for 24 hours from when the lane accepted it. Every try tells the provider this same moment, so another try does not make it last longer
-- Every failed try counts against readiness at once, unless the provider only throttles the server or asks it to sign in again. If only pushes that were given up counted, an outage would show minutes late
+- Every failed try counts against readiness at once, unless the provider only throttles the server (`429` or APNs `403 TooManyProviderTokenUpdates`) or asks it to sign in again. If only pushes that were given up counted, an outage would show minutes late
 - Logs at most one warning a minute about failed pushes for each provider
 - Batch admission is atomic per lane; a full lane rejects only its own share, and the processor refunds those tokens' rate-limit charges
-- Graceful shutdown waits for in-flight requests
+- Graceful shutdown waits for in-flight requests within `server.shutdown_timeout_secs` (`1..=300`), reserving up to 2 s at the end to disconnect relays and shut down embedded Tor
 
 ### Health Server (server/health.rs)
 - `/health` - Always returns 200 OK (liveness)
 - `/ready` - Returns 200 if a relay has a live gift-wrap subscription (EOSE received) AND at least one push service is configured and delivering
-- `/metrics` - Prometheus metrics endpoint (when metrics enabled)
+- `/metrics` - Prometheus metrics endpoint (when metrics enabled); simultaneous scrapes coalesce onto one detached blocking render, and `Metrics` is wrapped in `Arc` with lazy `OnceLock` static label handles
+- Enforces a 128-connection TCP cap, 10 s header-read / 15 s idle / 5 s write / 5 s request timeouts, a 1 KiB request-body cap, separate 32-request caps for `/health`+`/ready` and `/metrics` (shedding excess `/metrics` scrapes with `503` + `Connection: close`), and disabled redirects in `transponder healthcheck`
 
 ### Metrics (metrics.rs)
 - All metrics prefixed with `transponder_`
@@ -178,23 +185,27 @@ src/
 ## Security Considerations
 
 - **Never log device tokens or private keys** - these are sensitive
-- **`ERROR` logs and panics are forwarded to GlitchTip.** Transponder-target `error!` events, plus any panic, are sent to the error reporter (see `src/telemetry.rs`; panics go through Sentry's global hook and are *not* target-scoped, so they can originate anywhere). Never interpolate a device token, encrypted blob, private key, recipient identity, a provider's error message in free text (FCM's could repeat the device token), or a raw `reqwest::Error` (whose APNs URL contains the device token) into an `error!`, `panic!`, `expect`, or `unwrap` message - fail or log with a redacted id or status instead. The same rule already governs `warn!`/`debug!`, but for anything reportable it is a hard privacy boundary, not just hygiene. As a mechanical backstop, `scrub_event` (`src/telemetry.rs` + `src/redaction.rs`) redacts secret-shaped substrings (64+ char hex runs, `/3/device/<hex>` paths, `wss://` URLs, `.onion` hosts, `nsec1` keys) from every outgoing event — this catches dependency panics, which are not target-scoped. The backstop does not relax the no-secrets rule.
+- **`ERROR` logs and panics are forwarded to GlitchTip.** Transponder-target `error!` events, plus any panic, are sent to the error reporter (see `src/telemetry.rs`; panics go through Sentry's global hook and are *not* target-scoped, so they can originate anywhere). Never interpolate a device token, encrypted blob, private key, recipient identity, a provider's error message in free text (FCM's could repeat the device token), or a raw `reqwest::Error` (whose APNs URL contains the device token) into an `error!`, `panic!`, `expect`, or `unwrap` message - fail or log with a redacted id or status instead. The same rule already governs `warn!`/`debug!`, but for anything reportable it is a hard privacy boundary, not just hygiene. As a mechanical backstop, `scrub_event` (`src/telemetry.rs` + `src/redaction.rs`) strips `server_name`, `user`, and non-allowlisted contexts (keeping only `Other` and `Trace`, dropping `os`/`device`/`rust`/etc.), scrubs `culprit`/`exception.ty`/`thread.name`/`frame.vars`/messages/breadcrumbs/requests/tags/extra, and redacts secret-shaped substrings (`/3/device/<hex>` paths, PEM private keys, `ws(s)://` URLs, `http(s)://<userinfo>@` credentials, `>= 100`-char FCM tokens before inner patterns plus `<id>:APA91...`, `Bearer` tokens, `nsec1` keys, bare `eyJ` JWTs, `.onion` hosts, and `64+`-char hex runs) from every outgoing event — this catches dependency panics, which are not target-scoped. The backstop does not relax the no-secrets rule.
+- **Configured `.onion` relay hostnames are redacted from console logs.** First-party relay log sites format relay URLs with `redact_onion_relay`, and `init_logging` wraps the console writer in `OnionRedactingMakeWriter` (`ConfiguredOnionHosts` in `src/telemetry.rs`) so configured `.onion` hostnames are replaced with `[REDACTED-ONION]` across both Transponder and dependency crates (`nostr_sdk`, Arti), while ClearNet relay URLs stay visible.
+- **Secret and credential file checks.** Server key files (`server.private_key_file`, `server.push_v2_kem_keys_file`) enforce strict `0600` (`mode & 0o077 != 0` refuses startup) and a 64 KiB cap in `src/keys.rs`. Push credential files (`apns.private_key_path`, `fcm.service_account_path`) use fd-based `read_credential_file` in `src/push/mod.rs` capped at 256 KiB in a single preallocated `Zeroizing<Vec<u8>>`: world-accessible modes (`mode & 0o007 != 0`) refuse startup, group-accessible modes (`mode & 0o070 != 0`, e.g. `0640`) log a `WARN` and allow startup, and owner-only (`0600`/`0400`) succeeds silently.
 - **Hold keys, device tokens and encrypted tokens in `Zeroizing`.** It wipes them on drop and hides them from `{:?}`, so types that hold them can derive `Debug`. nostr's `Keys` and `SecretKey` do both by themselves; the `SecretKey` of `secp256k1` does not wipe the key.
 - **Never persist device tokens, trigger plaintext, trigger/content hashes, group identifiers, or recipient linkage.** The adopted feature permits only short-lived in-memory trigger/content-hash retention needed to dispatch and suppress immediate replay.
 - **Silently ignore invalid, stale, and replayed notification triggers** under the adopted push-notification feature
 - **Never count an error about a device token against readiness.** Senders choose the tokens, so anyone could make `/ready` fail with tokens of another app
 - Use `tracing` at debug level for push results, never include user-identifying info
 - All credentials should come from environment variables or config files, never hardcoded
-- The server private key enables decryption of all v1 tokens, and each `marmot-push-v2` KEM seed decrypts every v2 token sealed to it - protect them carefully. Never log, print, or interpolate a KEM seed; only the public `server_key_id` and `server_kem_pk` may appear in output
+- The server private key enables decryption of all v1 tokens, and each `marmot-push-v2` KEM seed decrypts every v2 token sealed to it - protect them carefully. Never log, print, or interpolate a server private key or KEM seed in runtime output; only the public `server_key_id` and `server_kem_pk` may appear. On the CLI, `transponder generate-keys` and `transponder generate-push-v2-key` hide private keys and KEM seeds by default and print them only when an operator explicitly passes `--show-private-key` in a trusted terminal.
 
 ## Key Dependencies
 
 | Crate | Purpose |
 |-------|---------|
-| `nostr-sdk` | Nostr protocol client; optional direct Arti transport is owned by Transponder |
+| `nostr-sdk` | Nostr protocol client; ClearNet and optional direct Arti WebSocket transports are owned by Transponder |
+| `tokio-tungstenite` | Bounded 2 MiB WebSocket client for ClearNet and Tor relays |
+| `tokio-happy-eyeballs` | Dual-stack Happy Eyeballs TCP connect for ClearNet relays |
 | `arti-client`, `tor-rtcompat` | Optional embedded Tor runtime for onion relay connections |
 | `chacha20poly1305` | ChaCha20-Poly1305 AEAD encryption |
-| `hmac`, `sha2` | HKDF-SHA256 key derivation (manual extract/expand so the PRK is zeroizable; `hkdf` remains a dev-dependency for the test-vector encryption side) |
+| `hmac`, `sha2` | HKDF-SHA256 key derivation (manual extract/expand so the PRK is zeroizable; `hkdf` remains a dev-dependency for the test-vector encryption side) and keyed negative-cache digests |
 | `secp256k1` | ECDH key agreement |
 | `hpke-rs`, `hpke-rs-rust-crypto` | `marmot-push-v2` HPKE with the X-Wing KEM (same provider as MDK) |
 | `reqwest` | HTTP client for APNs/FCM |
@@ -205,7 +216,7 @@ src/
 | `config` | Configuration loading with env overrides |
 | `prometheus` | Prometheus metrics collection |
 | `sentry` | GlitchTip/Sentry error and panic reporting |
-| `rustls` | Installs the `ring` crypto provider for sentry's `rustls-no-provider` transport (keeps the build off `aws-lc-rs`) |
+| `rustls` | Shared `ring` + `webpki-roots` TLS config for ClearNet/Tor `wss://` relays and Sentry's `rustls-no-provider` transport (keeps the build off `aws-lc-rs`) |
 
 ## Configuration
 

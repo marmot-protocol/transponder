@@ -30,9 +30,15 @@ unsupported version, as the spec requires for versions a server has not enabled.
   (62 bytes), where `server_pubkey` is the server's raw Nostr account key
 - the same 1,024-byte `TokenPlaintext` as v1: platform `0x01`/`0x02`, big-endian
   `token_length` in `1..=1021`, token, random padding
-- kind `446` rumor inside the NIP-59 gift wrap with exactly one tag,
+- kind `446` rumor inside the NIP-59 gift wrap (kind `13` seal with empty tags;
+  optional rumor `id` verified when present) with exactly one tag,
   `["v", "marmot-push-v2"]`; a rumor is one version, never both, and any other
-  `v` is rejected
+  `v` is rejected. Inner `rumor.created_at` must fall within
+  `[now - 1 hour, now + 10 minutes]`, and relay intake locally enforces an exact
+  lowercase `p` tag matching the server's canonical hex public key and an outer
+  `created_at` age limit of 48 hours and 15 minutes (48-hour NIP-59
+  timestamp-randomization window plus 15-minute grace) before deduplication or
+  signature verification.
 - standard padded base64 content decoding to 1 to 32 concatenated 2,170-byte
   chunks; the encoded length is bounded before decoding, and the decoded length
   must be a non-zero multiple of 2,170. Both checks run before any HPKE work.

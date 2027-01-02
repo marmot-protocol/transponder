@@ -90,14 +90,15 @@ private_key = ""
 # Inline alternative (comma- or whitespace-separated, first is active):
 # push_v2_kem_keys = ""
 
-# Graceful shutdown timeout in seconds (must be >= 1; 0 skips the drain)
+# Graceful shutdown timeout in seconds (allowed: 1..=300; 0 and values above
+# 300 are rejected at startup)
 shutdown_timeout_secs = 10
 
 # Volatile decoded-content hash deduplication cache size
 # (default: 100000; must be >= 1).
 # max_dedup_cache_size = 100000
 
-# Short-lived volatile content-hash retention (default: 300 seconds).
+# Short-lived volatile content-hash retention (allowed: 1..=3600; default: 300 seconds).
 # This controls decoded-trigger deduplication only, not relay catch-up.
 # Trigger/replay material is never persisted.
 # dedup_retention_secs = 300
@@ -112,12 +113,14 @@ shutdown_timeout_secs = 10
 # device_token_rate_limit_per_minute = 240     # Per device (spam protection)
 # device_token_rate_limit_per_hour = 5000
 
-# Events processed at once, and so how many CPU cores decrypting can take
+# Events processed at once. Blocking crypto work is additionally capped at
+# available_parallelism().clamp(2, 32).
 # max_concurrent_event_processing = 64
 
 [relays]
 # ClearNet relays to subscribe to. Clients find them in a public list, which the
-# server publishes (kind 10050).
+# server publishes (kind 10050). Relay URLs must not include credentials
+# (user:pass@), ?query strings, or #fragments (rejected at startup).
 clearnet = [
     "wss://relay.eu.whitenoise.chat",
     "wss://relay.us.whitenoise.chat"
@@ -129,9 +132,10 @@ allow_unencrypted_clearnet_relays = false
 
 # Tor/onion relays (optional)
 # Requires a build with `--features tor` and a host that can support Tor traffic.
-# Each entry must be a ws:// or wss:// URL with a .onion host; a clearnet or
-# malformed entry here is rejected at startup instead of silently degrading to
-# clearnet.
+# Each entry must be a ws:// or wss:// URL with a canonical .onion host (no
+# trailing dot, credentials, ?query string, or #fragment); clearnet or
+# malformed entries here are rejected at startup instead of silently degrading
+# to clearnet. Configured .onion hostnames are redacted in console logs.
 onion = []
 
 # Reconnection settings
@@ -150,7 +154,8 @@ enabled = false
 # Token-based auth credentials:
 # - key_id: The 10-character Key ID from Apple Developer Console
 # - team_id: Your 10-character Apple Team ID
-# - private_key_path: Path to the .p8 file downloaded from Apple
+# - private_key_path: Path to the .p8 file downloaded from Apple (must not be
+#   world-readable: mode & 0o007 != 0 refuses startup; 0640 warns; 0600 recommended)
 key_id = ""
 team_id = ""
 private_key_path = ""
@@ -159,7 +164,7 @@ private_key_path = ""
 # Use "sandbox" for development/testing, "production" for App Store builds
 environment = "production"
 
-# Your iOS app's bundle identifier (e.g., "com.example.myapp")
+# Your iOS app's bundle identifier (e.g., "com.example.myapp"; must be a valid HTTP header value)
 bundle_id = ""
 
 # APNs payload mode: "silent", "generic_alert", or "mutable_alert".
@@ -178,6 +183,9 @@ enabled = false
 
 # Path to the Firebase service account JSON file
 # Download from: Firebase Console > Project Settings > Service Accounts
+# Must not be world-readable (mode & 0o007 != 0 refuses startup; 0640 warns;
+# 0600 recommended). Its token_uri must be empty (defaults to
+# https://oauth2.googleapis.com/token) or https://oauth2.googleapis.com/token.
 service_account_path = ""
 
 # Firebase project ID (optional if present in service account JSON)
@@ -403,6 +411,8 @@ docker compose logs -f transponder
 Services and ports:
 - **Transponder**: `http://localhost:8080` (health, readiness, metrics)
 
+The container runs as UID/GID `65532:65532`, so mounted secret and credential files must be readable by that user while staying restricted (`0600` files in `0700` directories); see [File Ownership and Preflight Check](docs/deployment.md#file-ownership-and-preflight-check).
+
 ### Runtime Notes
 
 - The production image now uses Docker Hardened Images for both build and runtime stages.
@@ -501,7 +511,7 @@ The default bind address is `127.0.0.1:8080` so these unauthenticated endpoints 
 }
 ```
 
-The answer shows the state at the moment of the request, and asking for it changes nothing. `relays_subscribed` is true only when at least one relay's live gift-wrap subscription has reached EOSE: a relay can stay connected after closing the subscription (for example `rate-limited`), and it delivers no triggers until Transponder re-subscribes. The `*_delivering` fields expose a passive per-provider signal derived from real send outcomes - a provider is reported as not delivering once its bounded failure score crosses the threshold, and `/ready` returns 503 when no configured provider is delivering. Every failed try increases the score, also when the push [is tried again](#failed-pushes) and gets through later; successful sends and definitive invalid-token responses decay it. A provider that only throttles the server (`429`), or asks it to sign in again, leaves it as it is. Senders choose the device tokens, so an error about a token never increases the score. A server set up for the wrong app or Firebase project therefore stays ready; it shows as `invalid_token` push failures and as warnings in the log. Bounding the score keeps recovery time independent of outage duration. The signal never probes the providers, so with zero push traffic it retains its last observed state.
+The answer shows the state at the moment of the request, and asking for it changes nothing. `relays_subscribed` is true only when at least one relay's live gift-wrap subscription has reached EOSE: a relay can stay connected after closing the subscription (for example `rate-limited`), and it delivers no triggers until Transponder re-subscribes. The `*_delivering` fields expose a passive per-provider signal derived from real send outcomes - a provider is reported as not delivering once its bounded failure score crosses the threshold, and `/ready` returns 503 when no configured provider is delivering. Every failed try increases the score, also when the push [is tried again](#failed-pushes) and gets through later; successful sends and definitive invalid-token responses decay it. A provider that only throttles the server (`429` or APNs `403 TooManyProviderTokenUpdates`), or asks it to sign in again, leaves it as it is. Senders choose the device tokens, so an error about a token never increases the score. A server set up for the wrong app or Firebase project therefore stays ready; it shows as `invalid_token` push failures and as warnings in the log. Bounding the score keeps recovery time independent of outage duration. The signal never probes the providers, so with zero push traffic it retains its last observed state.
 
 ## Metrics
 
@@ -571,9 +581,10 @@ A full limiter forgets the token unused for longest to make room for a new one, 
 
 Label values: `kind` = `transport` (there was no connection) or `provider` (the provider answered with an error). `reason` says why a push failed:
 
-- `invalid_token`: The device token is no longer in use, or belongs to another app.
+- `invalid_token`: The device token is no longer in use, belongs to another app, or was dropped by the lane's 5-minute negative cache after a recent provider rejection.
 - `error`: The provider rejected the push for good, or did not answer.
 - `throttled`, `retries_exhausted`: The push [was given up](#failed-pushes) after the provider got too many requests, or after another failure.
+- `shutdown`: The push was waiting for a retry when the server began shutting down.
 - `expired`: The push got too old before its turn came.
 - `invalid_encoding`, `unconfigured`: The push was never queued. Its provider cannot have issued the token, or is not configured.
 
@@ -586,7 +597,7 @@ Label values: `kind` = `transport` (there was no connection) or `provider` (the 
 | `transponder_relays_configured` | Gauge | `type` | Configured relays |
 | `transponder_relay_backlog_events_ignored_total` | Counter | - | Stored, pre-EOSE, or stale-subscription relay events ignored before processing |
 | `transponder_relay_subscription_lookback_seconds` | Gauge | - | Timestamp-filter lookback retained for the NIP-59 timestamp randomization window |
-| `transponder_inbox_relay_publish_failed_total` | Counter | - | Failed tries to publish the inbox relay list (kind 10050), which tells clients where to send triggers |
+| `transponder_inbox_relay_publish_failed_total` | Counter | - | Failed per-relay attempts to publish the inbox relay list (kind 10050), which tells clients where to send triggers |
 
 #### Server Info
 
@@ -617,13 +628,13 @@ Transponder can report errors and panics to a [GlitchTip](https://glitchtip.com/
 
 The production Compose template passes this variable through only when supplied by the host or `--env-file`. Omit it from both sources to use the file DSN. Run `python3 scripts/test-compose-glitchtip-env.py` to check these cases without starting containers (requires Docker Compose).
 
-To preserve the server's privacy guarantees, only `ERROR`-level events emitted by Transponder's own code, plus panics, are sent — dependency-crate errors (which can embed URLs and device tokens) and all lower log levels are dropped before transmission. Transponder never puts tokens, keys, or message content into log or panic messages (an invariant enforced in review; see AGENTS.md), so none reach GlitchTip. TLS trusts bundled roots, so reporting does not depend on the runtime's system CA store. A malformed DSN fails startup rather than silently disabling reporting.
+To preserve the server's privacy guarantees, only `ERROR`-level events emitted by Transponder's own code, plus panics, are sent — dependency-crate errors (which can embed URLs and device tokens) and all lower log levels are dropped before transmission. Transponder never puts tokens, keys, or message content into log or panic messages (an invariant enforced in review; see AGENTS.md), so none reach GlitchTip. Before transmission, `scrub_event` also strips host- and runtime-identifying metadata (`server_name`, `user`, and non-allowlisted contexts such as `os`, `device`, and `rust`) and applies mechanical secret-pattern redaction as a backstop against dependency panics. TLS trusts bundled roots, so reporting does not depend on the runtime's system CA store. A malformed DSN fails startup rather than silently disabling reporting.
 
 ## How It Works
 
 1. **Subscribe**: Transponder connects to configured Nostr relays and, as soon as a relay is connected, opens a live-only `kind:1059` subscription addressed to its public key. Each relay gets a fresh subscription ID with `limit:0`; events are admitted only after that relay's matching EOSE.
 
-2. **Unwrap**: When an event arrives, it unwraps the NIP-59 gift wrap to extract the inner `kind:446` notification trigger.
+2. **Unwrap**: When an event arrives, it unwraps the NIP-59 gift wrap to extract the inner `kind:446` notification trigger, checking that its `rumor.created_at` timestamp is at most 1 hour old and at most 10 minutes in the future (keep the host clock synchronized via NTP).
 
 3. **Decrypt**: Each encrypted token in the request is decrypted under the trigger's version. `marmot-push-v1` tokens use ECDH + HKDF + ChaCha20-Poly1305 with the server's Nostr key. `marmot-push-v2` tokens use HPKE (`MLKEM768-X25519`, HKDF-SHA384, ChaCha20Poly1305) with the server KEM key named by the chunk's `server_key_id`. A chunk that fails decryption, such as random padding, is skipped. The domain-separation values are defined by the [Marmot push-notifications feature](https://github.com/marmot-protocol/marmot/blob/master/features/push-notifications.md); see [Protocol Status](#protocol-status) for the exact implemented surface.
 
@@ -663,7 +674,7 @@ When APNs or FCM cannot take a push, Transponder tries again until the push is f
 |---|---|
 | No connection to the provider | 1 second |
 | An error on the provider's side (`408`, `425` or `5xx`) | 10 seconds |
-| Too many requests (`429`) | 60 seconds, unless the provider names a time |
+| Too many requests (`429`, or APNs `403 TooManyProviderTokenUpdates`) | 60 seconds, unless the provider names a time |
 
 This wait at least doubles with every further try. If the provider asks for a longer one (`Retry-After`), that one counts instead. Transponder also adds up to a quarter at random, so that pushes that failed together do not come back together.
 
@@ -726,8 +737,8 @@ The `marmot-push-v2` KEM private keys are equally sensitive: each one decrypts e
 
 Anyone who knows the server's public key can send it events, anonymously. The server therefore has no limit on events in total: one sender could use it up and keep everyone else's pushes out. The CPU is the limit. When it is busy, the server reads relays more slowly, and a valid trigger waits its turn, usually for a fraction of a second.
 
-- **CPU**: Decrypting takes at most `max_concurrent_event_processing` cores, and reading can take one more for each flooded relay. If other programs share the machine, lower the setting or limit the CPU of the service.
-- **Made-up device tokens**: Only APNs and FCM can tell these from real ones. They take up places in the provider's queue, so other pushes can be seconds late, and are dropped while the queue is full.
+- **CPU**: Blocking crypto work is capped at up to 32 concurrent tasks (`available_parallelism().clamp(2, 32)`) and further bounded by `max_concurrent_event_processing`, while reading can take one more core for each flooded relay. If other programs share the machine, lower `max_concurrent_event_processing` or limit the CPU of the service.
+- **Made-up device tokens**: Only APNs and FCM can tell these from real ones. First attempts take up places in the provider's queue, so other pushes can be seconds late, and are dropped while the queue is full. Once a provider rejects a token as invalid, that lane's 5-minute negative cache drops repeated sends to the same token before queueing or contacting the provider again.
 - **What to watch**: The rate of `transponder_events_received_total` shows a flood. With made-up device tokens, `transponder_push_failed_total{reason="invalid_token"}` rises too, and `transponder_push_queue_rejected_total` counts the dropped pushes. A flood does not fill the log: events that cannot be used are logged at debug level only.
 
 ### Memory of Past Triggers
@@ -737,11 +748,13 @@ To ignore repeated triggers and to limit rates, the server remembers a little ab
 | Remembered | As | What it could link | For how long |
 |---|---|---|---|
 | Gift wraps | Event ID, which is public | Copies of the same gift wrap | Until 35,000 newer ones have arrived |
-| Processed triggers | Version and SHA-256 hash of the content | Copies of the same trigger | `dedup_retention_secs`, 5 minutes by default, and up to a minute more |
+| Processed triggers | Version and SHA-256 hash of the content | Copies of the same trigger | `dedup_retention_secs` (5 minutes by default; expired on lookup, idle entries swept every 60 seconds) |
 | Encrypted tokens | Keyed hash and use counts | Triggers that carry the same encrypted token, such as those of one group for one device | At most 71 minutes after the last use |
 | Device tokens | Keyed hash of platform and token, and use counts | All pushes to one app installation, from any group and for any account on it | At most 71 minutes after the last use |
+| Rejected device tokens | Keyed 128-bit HMAC-SHA256 digest (up to 100,000 per provider lane) | Repeated triggers carrying a token that the provider recently rejected | 5 minutes (expired on lookup; idle entries swept every 60 seconds) |
 
-- The key of the hashes is random, never leaves the process, and is a different one for each limiter and after every restart. Without it, a hash cannot be matched to a token.
+- The key of the hashes is random, never leaves the process, and is a different one for each limiter, provider lane, and restart (the negative cache's 32-byte key is wiped on drop). Without it, a hash cannot be matched to a token.
+- Deduplication is trigger-level: if some tokens in a multi-token trigger are rate-limited while others are queued, the whole trigger is marked processed and is not re-dispatched on redelivery.
 - The use counts say how many uses fell into each 10 seconds of the last minute of use and each 10 minutes of its last hour. The limits need this much: with coarser counts, a device that reached a limit would stay blocked for longer.
 - A cleanup runs every minute. It removes everything that is due, whatever the other traffic is.
 - A push that waits to be sent is held with its device token, but without anything about the trigger it came from. It waits [five minutes at most](#failed-pushes), and a last try takes a little longer.
@@ -749,6 +762,7 @@ To ignore repeated triggers and to limit rates, the server remembers a little ab
 ### Logging Security
 
 - **Never logged**: Device tokens, private keys, decrypted content
+- **Onion relay hostnames**: Configured `.onion` hostnames are redacted as `[REDACTED-ONION]` in console logs across both Transponder and dependency crates, while ClearNet relay URLs remain visible
 - **Logged at debug level**: Push success/failure counts (no identifying info)
 - **Use JSON format** in production for structured log aggregation
 - **Set level to "info"** or higher in production
