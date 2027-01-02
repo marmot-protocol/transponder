@@ -33,6 +33,7 @@ use crate::metrics::Metrics;
 use crate::push::{ApnsClient, FcmClient};
 
 mod health;
+mod invalid_tokens;
 mod lane;
 
 use lane::Lane;
@@ -123,17 +124,25 @@ impl PushDispatcher {
 
     /// Turn a decrypted token into a push, unless it cannot be sent at all.
     ///
-    /// That is so if its provider is not configured or cannot have issued the
-    /// token. Call this before the token counts against a rate limit (#177).
-    /// Otherwise senders could fill the limiters with made-up tokens as fast as
-    /// the server decrypts them, since no provider is asked about them.
+    /// That is so if its provider is not configured, cannot have issued the
+    /// token, or recently rejected the token as invalid. Call this before the
+    /// token counts against a rate limit (#177). Otherwise senders could fill
+    /// the limiters with made-up tokens as fast as the server decrypts them,
+    /// since no provider is asked about them.
     #[must_use]
     pub fn prepare(&self, payload: &TokenPayload) -> Option<Push> {
         let platform = payload.platform;
         let token = match self.lane(platform) {
             Some(lane) => lane
                 .encode_token(&payload.device_token)
-                .ok_or("invalid_encoding"),
+                .ok_or("invalid_encoding")
+                .and_then(|token| {
+                    if lane.is_recently_invalid(&token) {
+                        Err("invalid_token")
+                    } else {
+                        Ok(token)
+                    }
+                }),
             None => Err("unconfigured"),
         };
         token
@@ -497,5 +506,101 @@ mod tests {
 
         assert!(!dispatcher.is_delivering(Platform::Apns));
         assert!(dispatcher.is_delivering(Platform::Fcm));
+    }
+
+    #[tokio::test]
+    async fn provider_rejected_token_is_suppressed_at_prepare_until_ttl_expires() {
+        let apns_server = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(410)
+                    .set_body_json(serde_json::json!({ "reason": "Unregistered" })),
+            )
+            .mount(&apns_server)
+            .await;
+        let fcm_server = provider_server(Duration::ZERO).await;
+        let metrics = Metrics::new();
+        let dispatcher = dispatcher_sending_to(&apns_server, &fcm_server, metrics.clone()).await;
+        let invalid_failed = || {
+            counter_value(
+                &metrics,
+                "transponder_push_failed_total",
+                &[("platform", "apns"), ("reason", "invalid_token")],
+            )
+        };
+
+        let token = || apns(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(dispatcher.dispatch_tokens(&[token()]).admitted, 1);
+        timeout(Duration::from_secs(5), async {
+            while !dispatcher.tasks.is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial push task did not finish");
+        assert_eq!(apns_server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(invalid_failed(), 1.0);
+
+        // Immediately after rejection, prepare suppresses the token without
+        // sending another request to APNs.
+        assert!(dispatcher.prepare(&token()).is_none());
+        assert_eq!(invalid_failed(), 2.0);
+        assert_eq!(apns_server.received_requests().await.unwrap().len(), 1);
+
+        // Advance virtual time close to the 5-minute TTL boundary: still suppressed
+        // (leave a 10s margin for the 5s-bounded real-clock HTTP round-trip before pausing).
+        tokio::time::pause();
+        tokio::time::advance(invalid_tokens::INVALID_TOKEN_TTL - Duration::from_secs(10)).await;
+        assert!(dispatcher.prepare(&token()).is_none());
+        assert_eq!(invalid_failed(), 3.0);
+
+        // Crossing the 5-minute TTL expires the entry; prepare accepts it again
+        // and the provider receives a new HTTP request.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::resume();
+        let push = dispatcher
+            .prepare(&token())
+            .expect("token must be accepted again once the 5-minute TTL expires");
+        assert_eq!(dispatcher.dispatch(vec![push]).admitted, 1);
+        dispatcher.wait_for_completion().await;
+
+        assert_eq!(apns_server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(invalid_failed(), 4.0);
+    }
+
+    #[tokio::test]
+    async fn apns_rejection_does_not_suppress_identical_fcm_token() {
+        let apns_server = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(410)
+                    .set_body_json(serde_json::json!({ "reason": "Unregistered" })),
+            )
+            .mount(&apns_server)
+            .await;
+        let fcm_server = provider_server(Duration::ZERO).await;
+        let dispatcher = dispatcher_sending_to(&apns_server, &fcm_server, Metrics::new()).await;
+
+        // APNs encodes `[0xaa, 0xbb]` as `"aabb"`, matching the FCM UTF-8 token `b"aabb"`.
+        let apns_token = || apns(&[0xaa, 0xbb]);
+        let fcm_token = fcm(b"aabb");
+        assert_eq!(dispatcher.dispatch_tokens(&[apns_token()]).admitted, 1);
+        timeout(Duration::from_secs(5), async {
+            while !dispatcher.tasks.is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("APNs push task did not finish");
+
+        assert!(dispatcher.prepare(&apns_token()).is_none());
+        let fcm_push = dispatcher
+            .prepare(&fcm_token)
+            .expect("APNs rejection must not suppress the identical token string on FCM");
+        assert_eq!(dispatcher.dispatch(vec![fcm_push]).admitted, 1);
+        dispatcher.wait_for_completion().await;
+
+        assert_eq!(devices_asked_for(&apns_server).await, ["/3/device/aabb"]);
+        assert_eq!(devices_asked_for(&fcm_server).await, ["aabb"]);
     }
 }

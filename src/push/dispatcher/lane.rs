@@ -15,13 +15,16 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, trace, warn};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
 use super::health::DELIVERY_FAILURE_STREAK_THRESHOLD;
 use super::health::DeliveryHealth;
+#[cfg(test)]
+use super::invalid_tokens::INVALID_TOKEN_TTL;
+use super::invalid_tokens::InvalidTokenCache;
 use crate::crypto::Platform;
 use crate::metrics::Metrics;
 use crate::push::Provider;
@@ -55,6 +58,10 @@ const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long the log is quiet about a failing provider after a warning.
 const WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How often a lane sweeps expired entries from its negative cache so idle
+/// rejections do not linger in memory past their TTL.
+const INVALID_TOKEN_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+
 /// One provider's part of the dispatcher.
 pub(super) struct Lane {
     state: Arc<LaneState>,
@@ -63,6 +70,9 @@ pub(super) struct Lane {
     start: Box<dyn Fn(Zeroizing<String>, OwnedSemaphorePermit) + Send + Sync>,
     /// The tasks of all lanes, closed by shutdown.
     tasks: TaskTracker,
+    /// Periodic sweeper for [`LaneState::invalid_tokens`]; stops on shutdown or
+    /// when the lane is dropped.
+    _cleanup: Option<AbortOnDropHandle<()>>,
     /// Whether a warning about the full queue was logged since the queue was
     /// last empty. Anyone can fill it, and would decide how much is logged.
     warned_full: AtomicBool,
@@ -72,6 +82,8 @@ pub(super) struct Lane {
 struct LaneState {
     platform: Platform,
     health: DeliveryHealth,
+    /// Short-lived negative cache of tokens recently rejected by this provider.
+    invalid_tokens: InvalidTokenCache,
     /// Limits the pushes, each of which holds a permit until it ends.
     places: Arc<Semaphore>,
     /// Limits the requests in progress.
@@ -100,6 +112,7 @@ impl Lane {
         let state = Arc::new(LaneState {
             platform: P::PLATFORM,
             health: DeliveryHealth::default(),
+            invalid_tokens: InvalidTokenCache::new(),
             places: Arc::new(Semaphore::new(MAX_PUSHES)),
             requests: Semaphore::new(MAX_CONCURRENT_PUSHES),
             metrics: metrics.clone(),
@@ -115,11 +128,34 @@ impl Lane {
                 tasks.spawn(send(provider, state, token, place, accepted, shutdown));
             }
         };
+        let cleanup = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            let state = Arc::clone(&state);
+            let shutdown = shutdown.clone();
+            AbortOnDropHandle::new(handle.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => break,
+                        () = sleep(INVALID_TOKEN_CLEANUP_INTERVAL) => {
+                            let removed = state.invalid_tokens.cleanup();
+                            if removed > 0 {
+                                debug!(
+                                    platform = state.platform.label(),
+                                    removed,
+                                    "Cleaned up invalid-token negative cache"
+                                );
+                            }
+                        }
+                    }
+                }
+            }))
+        });
         Self {
             state,
             encode_token: P::encode_token,
             start: Box::new(start),
             tasks: tasks.clone(),
+            _cleanup: cleanup,
             warned_full: AtomicBool::new(false),
         }
     }
@@ -139,6 +175,12 @@ impl Lane {
     #[must_use]
     pub(super) fn encode_token(&self, device_token: &[u8]) -> Option<Zeroizing<String>> {
         (self.encode_token)(device_token)
+    }
+
+    /// Whether this lane's provider recently rejected `token` as invalid.
+    #[must_use]
+    pub(super) fn is_recently_invalid(&self, token: &str) -> bool {
+        self.state.invalid_tokens.contains(token)
     }
 
     /// Queue a push to each of `tokens`, or none if there is no room for all.
@@ -259,12 +301,17 @@ impl LaneState {
                 request = self.requests.acquire() => request,
             };
             let request = request.expect("the semaphore is never closed");
+            // Suppress queued copies of a token rejected while waiting for a
+            // permit or retrying, without contacting the provider or decaying
+            // delivery health (only real provider responses prove liveness).
+            if self.invalid_tokens.contains(token) {
+                return Err("invalid_token");
+            }
             if let Some(kind) = failed_by {
                 self.metrics.record_push_retry(platform, kind);
             }
             // Boxed, because thousands of pushes may wait for their turn.
             let result = Box::pin(provider.send(token, expires_at)).await;
-            drop(request);
 
             let failure = match result {
                 SendAttemptResult::Sent => {
@@ -272,12 +319,16 @@ impl LaneState {
                     return Ok(());
                 }
                 // The provider let the server in and looked at the push.
+                // Record the rejection before releasing `request` so any queued
+                // copy woken by the permit handoff skips `provider.send`.
                 SendAttemptResult::InvalidToken => {
+                    self.invalid_tokens.insert(token);
                     self.health.record_processed();
                     return Err("invalid_token");
                 }
                 // There is nothing to wait for (#85).
                 SendAttemptResult::AuthRejected(error) if !signed_in_again => {
+                    drop(request);
                     self.log_failure(&error.to_string());
                     failed_by = Some("provider");
                     signed_in_again = true;
@@ -285,6 +336,7 @@ impl LaneState {
                 }
                 // This includes credentials the provider does not accept.
                 SendAttemptResult::AuthRejected(error) | SendAttemptResult::Permanent(error) => {
+                    drop(request);
                     self.health.record_hard_failure();
                     // The URL of an APNs request contains the device token
                     // (#172). The client has removed it already. This makes sure
@@ -292,7 +344,10 @@ impl LaneState {
                     self.log_failure(&error.redact_transport_url().to_string());
                     return Err("error");
                 }
-                SendAttemptResult::Retriable(failure) => failure,
+                SendAttemptResult::Retriable(failure) => {
+                    drop(request);
+                    failure
+                }
             };
 
             self.log_failure(&failure.error);
@@ -373,6 +428,8 @@ impl Lane {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+
     use reqwest::{ResponseBuilderExt, StatusCode};
     use tokio::sync::{mpsc, oneshot};
 
@@ -380,7 +437,7 @@ mod tests {
     use crate::error::Error;
     use crate::push::retry::TemporaryFailure;
     use crate::test_metrics::{
-        counter_value, gauge_value, histogram_sample_count, histogram_sample_sum,
+        counter_value, gauge_value, has_family, histogram_sample_count, histogram_sample_sum,
     };
     use crate::test_support::LogCapture;
 
@@ -388,6 +445,7 @@ mod tests {
     struct FakeProvider(mpsc::UnboundedSender<Request>);
 
     struct Request {
+        device_token: String,
         expires_at: Instant,
         answer: oneshot::Sender<SendAttemptResult>,
     }
@@ -399,9 +457,15 @@ mod tests {
             Some(Zeroizing::new(hex::encode(device_token)))
         }
 
-        async fn send(&self, _device_token: &str, expires_at: Instant) -> SendAttemptResult {
+        async fn send(&self, device_token: &str, expires_at: Instant) -> SendAttemptResult {
             let (answer, result) = oneshot::channel();
-            self.0.send(Request { expires_at, answer }).unwrap();
+            self.0
+                .send(Request {
+                    device_token: device_token.to_string(),
+                    expires_at,
+                    answer,
+                })
+                .unwrap();
             result.await.expect("the test dropped the request")
         }
     }
@@ -472,6 +536,7 @@ mod tests {
         metrics: Metrics,
         tasks: TaskTracker,
         shutdown: CancellationToken,
+        next_token: AtomicU64,
     }
 
     impl TestLane {
@@ -485,6 +550,7 @@ mod tests {
                 metrics,
                 tasks,
                 shutdown,
+                next_token: AtomicU64::new(0),
             }
         }
 
@@ -493,9 +559,19 @@ mod tests {
         }
 
         fn try_queue(&self, pushes: usize) -> bool {
-            let token = || self.lane.encode_token(b"device").unwrap();
-            let tokens = std::iter::repeat_with(token).take(pushes);
+            let tokens = std::iter::repeat_with(|| {
+                let id = self.next_token.fetch_add(1, Ordering::Relaxed);
+                self.lane.encode_token(&id.to_be_bytes()).unwrap()
+            })
+            .take(pushes);
             self.lane.queue(tokens.collect())
+        }
+
+        /// Queue `count` pushes targeting the exact same `device_token`.
+        fn queue_token(&self, device_token: &[u8], count: usize) {
+            let encoded = self.lane.encode_token(device_token).unwrap();
+            let tokens = std::iter::repeat_n(encoded, count).collect();
+            assert!(self.lane.queue(tokens), "the queue has no room");
         }
 
         /// The requests that came until every task waits for something.
@@ -979,5 +1055,108 @@ mod tests {
 
         lane.queue(1);
         assert_eq!(lane.answer(sent).await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_burst_of_rejected_token_is_suppressed_without_healing_health() {
+        let mut lane = TestLane::open();
+        lane.lane.fail_provider_for_test();
+        assert!(!lane.lane.is_delivering());
+
+        // Fill all request permits first and confirm they are in flight before
+        // queueing duplicates, so scheduling order cannot admit a duplicate
+        // ahead of the unrelated pushes.
+        let bad_token = b"bad-burst-token";
+        let encoded_bad = lane.lane.encode_token(bad_token).unwrap();
+        lane.queue_token(bad_token, 1);
+        lane.queue(MAX_CONCURRENT_PUSHES - 1);
+
+        let mut in_flight = lane.requests().await;
+        assert_eq!(in_flight.len(), MAX_CONCURRENT_PUSHES);
+
+        // Queue enough copies of the same bad token behind the full semaphore
+        // that calling `record_processed()` on cache hits would heal health.
+        let queued_duplicates = DELIVERY_FAILURE_STREAK_THRESHOLD as usize + 10;
+        lane.queue_token(bad_token, queued_duplicates);
+        let bad_idx = in_flight
+            .iter()
+            .position(|req| req.device_token == *encoded_bad)
+            .expect("the first bad token must be in flight");
+        in_flight
+            .remove(bad_idx)
+            .answer
+            .send(invalid_token())
+            .unwrap();
+
+        // All queued copies of `bad_token` must be suppressed without calling
+        // `provider.send` and without healing `DeliveryHealth`.
+        assert!(
+            lane.requests().await.is_empty(),
+            "queued copies of a rejected token must not contact the provider"
+        );
+        assert_eq!(lane.failed("invalid_token"), (1 + queued_duplicates) as f64);
+        assert!(
+            !lane.lane.is_delivering(),
+            "negative-cache hits must not heal DeliveryHealth"
+        );
+
+        for req in in_flight {
+            req.answer.send(sent()).unwrap();
+        }
+        assert!(lane.requests().await.is_empty());
+        assert!(lane.tasks.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retrying_push_for_newly_rejected_token_is_suppressed_without_counting_retry() {
+        let mut lane = TestLane::open();
+        let bad_token = b"retry-then-invalid";
+
+        // Copy 1 fails transiently and enters retry backoff.
+        lane.queue_token(bad_token, 1);
+        assert_eq!(lane.answer(try_again_in_a_minute).await, 1);
+
+        // Copy 2 reaches the provider and gets rejected as invalid.
+        lane.queue_token(bad_token, 1);
+        assert_eq!(lane.answer(invalid_token).await, 1);
+
+        // When copy 1 wakes from backoff, it must be suppressed without
+        // contacting the provider or recording a retry attempt.
+        sleep(Duration::from_secs(120)).await;
+        assert!(lane.requests().await.is_empty());
+        assert!(lane.tasks.is_empty());
+        assert!(!has_family(&lane.metrics, "transponder_push_retries_total"));
+        assert_eq!(lane.failed("invalid_token"), 2.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lane_cleanup_sweeps_expired_invalid_tokens_without_lookup() {
+        let mut lane = TestLane::open();
+        lane.queue_token(b"uninstalled-device", 1);
+        assert_eq!(lane.answer(invalid_token).await, 1);
+        assert_eq!(lane.lane.state.invalid_tokens.len(), 1);
+
+        // Without any further lookup, the lane's periodic sweeper removes the
+        // expired rejection once TTL + one cleanup interval have elapsed.
+        sleep(INVALID_TOKEN_TTL + INVALID_TOKEN_CLEANUP_INTERVAL).await;
+        assert_eq!(lane.lane.state.invalid_tokens.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lane_cleanup_stops_on_shutdown_and_drop() {
+        // Cancelling shutdown exits the sweeper loop cleanly.
+        let lane = TestLane::open();
+        let cleanup = lane.lane._cleanup.as_ref().expect("tokio runtime active");
+        assert!(!cleanup.is_finished());
+        lane.shut_down();
+        sleep(Duration::from_millis(1)).await;
+        assert!(cleanup.is_finished());
+
+        // Dropping a lane aborts its sweeper and releases its `Arc<LaneState>`.
+        let lane = TestLane::open();
+        let weak_state = Arc::downgrade(&lane.lane.state);
+        drop(lane);
+        sleep(Duration::from_millis(1)).await;
+        assert!(weak_state.upgrade().is_none());
     }
 }
