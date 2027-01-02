@@ -89,6 +89,19 @@ In `src/crypto/nip59.rs`, `Nip59Handler::unwrap` holds both decrypted NIP-44
 JSON payloads (`seal_json` and `rumor_json`) and the extracted rumor `content`
 in `Zeroizing<String>` buffers.
 
+### Push credentials, auth headers, and negative-cache keys
+
+- In `src/push/mod.rs`, `read_credential_file` loads APNs `.p8` keys and FCM
+  `service-account.json` via fd-based checks into a single preallocated
+  `Zeroizing<Vec<u8>>` capped at 256 KiB (avoiding growing-`Vec` reallocations
+  and `tokio::fs::File`'s unzeroized internal buffer).
+- In `src/push/auth.rs`, `TokenCache` stores pre-formatted provider
+  `Authorization` headers in `Arc<Zeroizing<String>>` so cached credentials are
+  wiped on drop once the cache and all in-flight callers release the handle.
+- In `src/push/dispatcher/invalid_tokens.rs`, `InvalidTokenCache` stores its
+  random 32-byte per-lane `HMAC-SHA256` key in `Zeroizing<[u8; 32]>` and wipes
+  the intermediate 32-byte HMAC output buffer after truncating to 16 bytes.
+
 ### HKDF PRK (Priority 1)
 
 `decrypt` performs the HKDF-SHA256 extract and expand steps manually with
@@ -123,34 +136,50 @@ no zeroize integration:
 - `nostr`'s NIP-44 decryption internals, `serde_json` parse intermediates, and
   parsed `Event`/`UnsignedEvent` fields outside `rumor.content` (such as
   `seal.content`) are not guaranteed to be zeroized by those crates. Likewise,
-  inline secrets loaded through `config`/TOML/environment parsing pass through
-  plain strings before `Zeroizing` deserialization wraps them; prefer key files
-  in production.
+  inline secrets loaded through TOML/environment parsing pass through plain
+  strings before `Zeroizing` wraps them (prefer key files in production),
+  `jsonwebtoken::EncodingKey` retains dependency-owned key material without a
+  zeroize hook, and `reqwest` serializes HTTP headers and bodies into its own
+  non-zeroized buffers.
 
-These temporaries are scoped to a single `decrypt` call, but their remnants
-after drop are not zeroed — the memory-dump/swap/core-dump protection this
-plan provides covers all *named* buffers, not these crate-internal
-temporaries. Upgrading to hmac/digest releases with zeroize integration would
-close most of the remainder.
+The HMAC, SHA-256, HPKE, and NIP-44/JSON temporaries are scoped to a single
+decrypt or unwrap call, while `jsonwebtoken::EncodingKey` lives for the client
+lifetime and inline config or HTTP serialization buffers live across startup or
+outbound push/auth-refresh requests. None of those crate-internal buffers are
+zeroed on drop — the memory-dump/swap/core-dump protection this plan provides
+covers all *named* buffers under program control, not these crate-internal
+buffers. Upgrading to hmac/digest releases with zeroize integration would close
+most of the per-decrypt remainder.
 
 ## Verification
 
-All verification steps completed successfully:
+Verification is enforced by the repository's pre-commit CI gate:
 
-1. ✅ All 193 tests pass (`cargo test`)
-2. ✅ No clippy warnings (`cargo clippy -- -D warnings`)
+1. ✅ Full test suite passes (`cargo test` and `cargo test --all-targets --features tor`)
+2. ✅ No clippy warnings (`cargo clippy --all-targets -- -D warnings` and `--features tor`)
 3. ✅ Code compiles in release mode (`cargo build --release`)
 
 ## Files Modified
 
 - `Cargo.toml` - Added `zeroize` dependency; later added `hmac` (manual HKDF
-  extract/expand) and demoted `hkdf` to a dev-dependency
+  extract/expand), enabled `x-wing`'s `zeroize` feature, and demoted `hkdf` to
+  a dev-dependency
 - `src/crypto/token.rs` - Wrapped the device token and local variables, derived
   the encryption key via manual HKDF so the PRK is a `Zeroizing` buffer
+- `src/crypto/token_v2.rs` - Held X-Wing seeds and decrypted plaintext in
+  `Zeroizing` buffers and cached `HpkePrivateKey`
 - `src/crypto/nip59.rs` - Wrapped `seal_json`, `rumor_json`, and extracted
   notification content in `Zeroizing` buffers
-- `src/keys.rs` - Bounded preallocated `Zeroizing` buffer for secret-file reads
-- `src/push/dispatcher/` - Wrapped token strings in `Zeroizing<String>`
+- `src/keys.rs` - Bounded preallocated `Zeroizing` buffer (64 KiB cap) for
+  secret-file reads
+- `src/push/mod.rs` - Bounded fd-based `read_credential_file` (256 KiB cap) in
+  a single preallocated `Zeroizing<Vec<u8>>` for APNs `.p8` and FCM
+  `service-account.json`
+- `src/push/auth.rs` - Stored pre-formatted `Authorization` headers in
+  `Arc<Zeroizing<String>>`
+- `src/push/dispatcher/` - Wrapped queued device tokens in `Zeroizing<String>`
+  and held the `InvalidTokenCache` HMAC key in `Zeroizing<[u8; 32]>`
+  (`invalid_tokens.rs`)
 
 ## Security Notes
 

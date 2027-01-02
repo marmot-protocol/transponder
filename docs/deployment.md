@@ -43,6 +43,7 @@ If you need to run on a smaller VM, lower the cache sizes in `config/production.
   upstream idle timeout below 15 s (or enable idempotent GET retries) so it does
   not reuse a socket as Transponder closes it.
 - Keep Transponder bound to localhost unless an external health endpoint is genuinely required
+- Keep the host clock synchronized with NTP (for example `systemd-timesyncd` or `chrony`): inner kind `446` notification rumors are accepted only within `[now - 1 hour, now + 10 minutes]`, and APNs/FCM JWT authentication also relies on accurate wall-clock time
 - Put APNs and FCM credential files in a directory readable only by the Transponder runtime user (UID `65532` in Docker, or the `transponder` service user under `systemd`)
 
 ## Firewall Guidance
@@ -104,7 +105,7 @@ chmod 700 credentials secrets
 - APNs: `credentials/AuthKey_XXXXXXXXXX.p8`
 - FCM: `credentials/service-account.json`
 
-   `generate-keys` and `generate-push-v2-key` create mode `0600` files owned by the invoking user, and Transponder refuses to start if a key file allows group or other access (`mode & 0o077 != 0`). For Docker Compose, transfer ownership of `secrets/` and `credentials/` to UID/GID `65532:65532` while keeping `0700` directories and `0600` files before starting the stack (see [Docker Compose Deployment](#docker-compose-deployment)). For native `systemd`, the `install` commands in [Native systemd Deployment](#native-systemd-deployment) copy these files into `/etc/transponder/` with the required service-user ownership and modes.
+   `generate-keys` and `generate-push-v2-key` create mode `0600` files owned by the invoking user. Server Nostr and KEM key files (`server.private_key_file`, `server.push_v2_kem_keys_file`) require strict `0600` permissions — Transponder refuses to start if they grant group or other access (`mode & 0o077 != 0`). Push provider credentials (`apns.private_key_path`, `fcm.service_account_path`) refuse startup when world-accessible (`mode & 0o007 != 0`), log a warning while still starting when group-accessible (`mode & 0o070 != 0`, such as `0640`), and load silently at `0600` owned by the runtime user (recommended). For Docker Compose, transfer ownership of `secrets/` and `credentials/` to UID/GID `65532:65532` while keeping `0700` directories and `0600` files before starting the stack (see [Docker Compose Deployment](#docker-compose-deployment)). For native `systemd`, the `install` commands in [Native systemd Deployment](#native-systemd-deployment) copy these files into `/etc/transponder/` with the required service-user ownership and modes.
 
 4. Edit `config/production.toml`:
 
@@ -145,7 +146,7 @@ To enable `marmot-push-v2`, uncomment `TRANSPONDER_SERVER_PUSH_V2_KEM_KEYS_FILE`
 
 ### File Ownership and Preflight Check
 
-The container image runs as `USER 65532:65532`, and Docker Compose bind mounts and file-backed secrets preserve host UID/GID and mode. Host-owned `0700` directories and `0600` secret files therefore fail with `EACCES` at startup, while widening permissions (`0640`/`0644`) triggers Transponder's refusal to load group- or world-readable key files (`mode & 0o077 != 0`).
+The container image runs as `USER 65532:65532`, and Docker Compose bind mounts and file-backed secrets preserve host UID/GID and mode. Host-owned `0700` directories and `0600` secret files therefore fail with `EACCES` at startup, while widening permissions triggers Transponder's permission checks: `0640`/`0644` is refused on server and KEM key files (`mode & 0o077 != 0`), world-readable modes (`mode & 0o007 != 0`) are refused on APNs/FCM credential files, and group-readable modes (`mode & 0o070 != 0`, such as `0640`) log a warning on APNs/FCM credential files.
 
 On standard Linux Docker Engine, assign ownership to `65532:65532` while keeping `0700` directories and `0600` secret/credential files (and ensure `config/production.toml` is readable by `65532:65532`):
 
@@ -338,6 +339,7 @@ systemctl restart transponder
   - `secrets/push_v2_kem_keys`, if `marmot-push-v2` is enabled. Losing it breaks every v2 token sealed to it until a new `server_kem_pk` ships and clients refresh their tokens.
   - `credentials/`
 - Rotate the Transponder private key carefully because clients need the new public key
+- Relay URLs must not contain credentials, `?query` strings (including a bare `?`), or `#fragments` — startup rejects them because Transponder publishes configured relay URLs in its public kind `10050` list (rotate any token previously placed in a relay query string). Configured `.onion` relay hostnames are automatically redacted as `[REDACTED-ONION]` from console logs across Transponder and dependency crates, while ClearNet relay URLs stay visible
 - Keep logging at `info` unless debugging an issue
 - Review unusual growth in queue size, token decryption failures, relay disconnects, or push failure rates
 - If you do not need onion relays, keep the default non-Tor build to reduce dependency and attack surface

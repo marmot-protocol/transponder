@@ -95,7 +95,8 @@ shutdown_timeout_secs = 10
 
 [relays]
 # ClearNet relays to subscribe to. Clients find them in a public list, which the
-# server publishes (kind 10050).
+# server publishes (kind 10050). Relay URLs must not contain credentials
+# (user:pass@), ?query strings, or #fragments (rejected at startup).
 clearnet = [
     "wss://relay.eu.whitenoise.chat",
     "wss://relay.us.whitenoise.chat"
@@ -133,7 +134,8 @@ connection_timeout_secs = 30
 # Whether APNs (iOS) push notifications are enabled
 enabled = false
 
-# Token auth credentials (.p8 key from Apple Developer Console)
+# Token auth credentials (.p8 key from Apple Developer Console).
+# private_key_path must not be world-readable (0600 recommended; 0640 warns).
 key_id = ""
 team_id = ""
 private_key_path = ""
@@ -166,7 +168,9 @@ collapse_id = ""
 # Whether FCM (Android) push notifications are enabled
 enabled = false
 
-# Path to Firebase service account JSON file
+# Path to Firebase service account JSON file. Must not be world-readable
+# (0600 recommended; 0640 warns). Its token_uri must be empty or
+# https://oauth2.googleapis.com/token.
 service_account_path = ""
 
 # Firebase project ID (optional, can be read from service account)

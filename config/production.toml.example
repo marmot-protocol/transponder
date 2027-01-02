@@ -16,6 +16,7 @@ private_key = ""
 # Generate with: transponder generate-push-v2-key --output /run/secrets/transponder_push_v2_kem_keys
 # push_v2_kem_keys_file = "/run/secrets/transponder_push_v2_kem_keys"
 
+# Graceful shutdown timeout in seconds (allowed: 1..=300).
 # Container/service stop grace periods (such as `stop_grace_period` in
 # compose.prod.yml or systemd `TimeoutStopSec`) must exceed this value so the
 # runtime can exit cleanly and flush GlitchTip instead of receiving SIGKILL.
@@ -24,8 +25,8 @@ shutdown_timeout_secs = 20
 # These defaults are reasonable for small to medium deployments.
 # Reduce them if you are running on a very small VM.
 # max_dedup_cache_size = 100000
-# Short-lived volatile SHA-256 deduplication of decoded trigger content.
-# Marmot Push never persists trigger or replay material.
+# Short-lived volatile SHA-256 deduplication of decoded trigger content
+# (allowed: 1..=3600). Marmot Push never persists trigger or replay material.
 dedup_retention_secs = 300
 # Tokens each rate limiter remembers, about 150 bytes each. When a limiter is
 # full, a new token replaces the one unused for longest.
@@ -42,6 +43,8 @@ dedup_retention_secs = 300
 # device_token_rate_limit_per_hour = 5000
 
 [relays]
+# Relay URLs are published in the public kind 10050 list and must not contain
+# credentials (user:pass@), ?query strings, or #fragments (rejected at startup).
 clearnet = [
     "wss://relay.eu.whitenoise.chat",
     "wss://relay.us.whitenoise.chat",
@@ -67,6 +70,7 @@ connection_timeout_secs = 30
 enabled = false
 key_id = ""
 team_id = ""
+# Must not be world-readable (0600 recommended; 0640 warns).
 private_key_path = "/credentials/AuthKey_XXXXXXXXXX.p8"
 environment = "production"
 bundle_id = ""
@@ -81,6 +85,8 @@ collapse_id = ""
 
 [fcm]
 enabled = false
+# Must not be world-readable (0600 recommended; 0640 warns). Its token_uri must
+# be empty or https://oauth2.googleapis.com/token.
 service_account_path = "/credentials/service-account.json"
 project_id = ""
 

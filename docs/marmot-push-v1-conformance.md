@@ -13,7 +13,8 @@ whose `marmot-app` notification implementation emits the adopted token and rumor
 
 ## Implemented Wire Contract
 
-- NIP-59 kind `1059` gift wrap containing a kind `13` seal and unsigned kind `446` rumor
+- NIP-59 kind `1059` gift wrap containing a kind `13` seal (with empty tags) and unsigned kind `446` rumor (with optional `id` verified when present)
+- inner kind `446` `rumor.created_at` freshness enforced within `[now - 1 hour, now + 10 minutes]`
 - exactly one rumor tag: `["v", "marmot-push-v1"]`
 - RFC 4648 standard padded base64 content, with no encoding tag
 - 1 to 32 concatenated chunks, each exactly `1084` decoded bytes and containing either an encrypted token or optional random padding
@@ -28,7 +29,10 @@ opens a fresh, unregistered subscription for every relay connection with kind
 `1059`, the server public-key tag, the full NIP-59 timestamp-randomization
 window, and `limit:0`. Event processing begins only after the matching EOSE.
 Stored events returned before EOSE and events from superseded subscription IDs
-are ignored.
+are ignored. Relay intake also locally enforces an exact lowercase `p` tag
+matching the server's canonical hex public key and an outer `created_at` age
+limit of 48 hours and 15 minutes (48-hour NIP-59 timestamp-randomization window
+plus 15-minute grace) before deduplication or signature verification.
 
 Consequently, push hints published while Transponder is offline or a relay is
 disconnected are intentionally not recovered. Normal Marmot message

@@ -611,8 +611,8 @@ impl Metrics {
             )),
             inbox_relay_publish_failed_total: definitions.add(IntCounter::new(
                 "transponder_inbox_relay_publish_failed_total",
-                "Total number of kind-10050 inbox-relay-list publications that failed \
-                 to reach any relay",
+                "Total number of failed per-relay attempts to publish the kind-10050 \
+                 inbox relay list",
             )),
 
             // === Server Metrics ===
@@ -938,10 +938,11 @@ impl Metrics {
             .set(seconds as i64);
     }
 
-    /// Record a kind-10050 inbox-relay-list publication that reached no relays.
+    /// Record a failed per-relay attempt to publish the kind-10050 inbox relay list.
     ///
-    /// Publishing the inbox relay list is best-effort and non-fatal at startup;
-    /// this counter lets operators alert on the routing breakage it implies.
+    /// Publishing the inbox relay list is best-effort and retried per configured
+    /// relay; this counter lets operators alert on the routing breakage persistent
+    /// failures imply.
     pub fn record_inbox_relay_publish_failed(&self) {
         self.inner.inbox_relay_publish_failed_total.inc();
     }
