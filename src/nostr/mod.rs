@@ -9,4 +9,4 @@ mod relays;
 mod tor_transport;
 mod transport;
 
-pub(crate) use transport::{OnionHost, classify_onion_host, redact_onion_relay};
+pub(crate) use transport::{OnionHost, classify_onion_domain, redact_onion_relay};

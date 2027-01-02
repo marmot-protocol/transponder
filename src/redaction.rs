@@ -23,10 +23,9 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use nostr_sdk::prelude::Url;
 use regex::Regex;
 
-use crate::nostr::{OnionHost, classify_onion_host};
+use crate::nostr::{OnionHost, classify_onion_domain};
 
 /// Patterns applied before [`redact_fcm_registration_tokens`].
 ///
@@ -176,24 +175,21 @@ pub(crate) fn redact_in_place(value: &mut String) {
     *value = redacted;
 }
 
-/// Candidate scheme-prefixed URLs examined by [`redact_onion_in_text`] when a
-/// line contains `.onion`. Stops before quotes, backslashes, brackets, commas,
-/// and control bytes (including ANSI CSI escapes) so JSON and pretty-formatted
-/// console output stays structurally valid.
-static CONSOLE_URL_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:wss?|https?)://[^\s"'\\<>,)\]}\x00-\x1f]+"#)
-        .expect("static console URL redaction regex is valid")
-});
-
-/// Candidate bare `.onion` hostnames (without a URL scheme) in console output,
-/// such as Tor/Arti dial targets (`<host>.onion:80`). Requires a non-path
-/// delimiter or ANSI SGR prefix so ClearNet paths like
-/// `wss://relay.example/path.onion` are not touched.
-static CONSOLE_BARE_ONION_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
+/// Single-pass token matcher used by [`redact_onion_in_text`] when a line
+/// contains `.onion`.
+///
+/// Case-insensitive mode (`(?i)`) is intentionally omitted and ASCII classes
+/// (`[A-Za-z]`, `[0-9]`, `[Oo][Nn][Ii][Oo][Nn]`) are written explicitly so
+/// hostname matching never folds multi-byte Unicode code points such as U+212A
+/// (`K`). Consuming ANSI SGR sequences, JSON escape sequences, and complete
+/// `<scheme>://…` URL spans before bare hostnames protects ClearNet URLs (such
+/// as `wss://relay.example/path.onion`) and preserves ANSI/JSON structure
+/// without a brittle punctuation allowlist.
+static CONSOLE_ONION_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(^|[\s"'=:@(\[,{]|\x1b\[[0-9;]*m)([A-Za-z0-9_.-]+\.onion[A-Za-z0-9_.-]*(?::\d+)?)"#,
+        r#"\x1b\[[0-9;]*m|\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4})|(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<rest>\[[0-9A-Fa-f:.]+\][^\s"'\\<>,;)\]}\x00-\x1f]*|[^\s"'\\<>,;)\]}\x00-\x1f]+)|(?P<bare>[A-Za-z0-9_.-]+\.[Oo][Nn][Ii][Oo][Nn][A-Za-z0-9_.-]*(?::[0-9]+)?)"#,
     )
-    .expect("static bare onion host redaction regex is valid")
+    .expect("static console onion redaction regex is valid")
 });
 
 fn contains_onion_ascii(input: &str) -> bool {
@@ -210,14 +206,35 @@ fn is_bare_onion_host(token: &str) -> bool {
     if token.eq_ignore_ascii_case("relays.onion") {
         return false;
     }
-    let host = token.rsplit_once(':').map_or(token, |(host, _port)| host);
+    let host = token.split(':').next().unwrap_or(token);
     let trimmed = host.trim_end_matches('.');
-    let Some(prefix) = trimmed.len().checked_sub(".onion".len()) else {
-        return false;
+    // Require a non-empty label before `.onion` so prose like
+    // `"must have a .onion host"` or `"..onion"` is left readable.
+    trimmed.rsplit_once('.').is_some_and(|(prefix, tld)| {
+        tld.eq_ignore_ascii_case("onion") && prefix.bytes().any(|b| b != b'.')
+    })
+}
+
+/// Separate trailing log/sentence punctuation (`:` or a period following a port
+/// or path) from a URL's `rest` slice, classify its authority host, and return
+/// the preserved trailing punctuation when the host is in `.onion`.
+fn redact_onion_url_rest(rest: &str) -> Option<&str> {
+    let after_userinfo = rest.rsplit_once('@').map_or(rest, |(_, tail)| tail);
+    let has_port_or_path = after_userinfo.contains([':', '/', '?', '#']);
+    let (core, trailing) = if let Some(core) = rest.strip_suffix(':') {
+        (core, ":")
+    } else if has_port_or_path && let Some(core) = rest.strip_suffix('.') {
+        (core, ".")
+    } else {
+        (rest, "")
     };
-    prefix > 0
-        && trimmed[prefix..].eq_ignore_ascii_case(".onion")
-        && trimmed[..prefix].bytes().any(|b| b != b'.')
+
+    let authority = core.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, tail)| tail);
+    let host = host_port.split(':').next().unwrap_or("");
+    (classify_onion_domain(host) != OnionHost::NotOnion).then_some(trailing)
 }
 
 /// Redact `.onion` relay URLs and bare `.onion` hostnames in console log lines
@@ -230,57 +247,34 @@ pub(crate) fn redact_onion_in_text(input: &str) -> Cow<'_, str> {
         return Cow::Borrowed(input);
     }
 
-    let mut output = Cow::Borrowed(input);
-    if CONSOLE_URL_CANDIDATE.is_match(&output) {
-        let mut changed = false;
-        let replaced =
-            CONSOLE_URL_CANDIDATE.replace_all(&output, |captures: &regex::Captures<'_>| {
-                let matched = captures
-                    .get(0)
-                    .expect("the full regex match is always present")
-                    .as_str();
-                if let Ok(url) = Url::parse(matched)
-                    && classify_onion_host(&url) != OnionHost::NotOnion
-                {
-                    changed = true;
-                    return format!("{}://[REDACTED-ONION]", url.scheme());
-                }
-                matched.to_string()
-            });
-        if changed {
-            output = Cow::Owned(replaced.into_owned());
+    let mut changed = false;
+    let replaced = CONSOLE_ONION_TOKEN.replace_all(input, |captures: &regex::Captures<'_>| {
+        if let (Some(scheme), Some(rest)) = (captures.name("scheme"), captures.name("rest")) {
+            if let Some(trailing) = redact_onion_url_rest(rest.as_str()) {
+                changed = true;
+                return format!(
+                    "{}://[REDACTED-ONION]{trailing}",
+                    scheme.as_str().to_ascii_lowercase()
+                );
+            }
+        } else if let Some(bare) = captures.name("bare")
+            && is_bare_onion_host(bare.as_str())
+        {
+            changed = true;
+            return "[REDACTED-ONION]".to_string();
         }
-    }
+        captures
+            .get(0)
+            .expect("the full regex match is always present")
+            .as_str()
+            .to_string()
+    });
 
-    if contains_onion_ascii(&output) && CONSOLE_BARE_ONION_CANDIDATE.is_match(&output) {
-        let mut changed = false;
-        let replaced =
-            CONSOLE_BARE_ONION_CANDIDATE.replace_all(&output, |captures: &regex::Captures<'_>| {
-                let prefix = captures
-                    .get(1)
-                    .expect("prefix capture group is always present")
-                    .as_str();
-                let token = captures
-                    .get(2)
-                    .expect("host capture group is always present")
-                    .as_str();
-                if is_bare_onion_host(token) {
-                    changed = true;
-                    format!("{prefix}[REDACTED-ONION]")
-                } else {
-                    captures
-                        .get(0)
-                        .expect("the full regex match is always present")
-                        .as_str()
-                        .to_string()
-                }
-            });
-        if changed {
-            output = Cow::Owned(replaced.into_owned());
-        }
+    if changed {
+        Cow::Owned(replaced.into_owned())
+    } else {
+        Cow::Borrowed(input)
     }
-
-    output
 }
 
 #[cfg(test)]
@@ -645,6 +639,7 @@ mod tests {
             "Connected to 'wss://relay.example.com'",
             "Failed to subscribe relay=ws://[REDACTED-ONION]",
             "Connected to 'wss://relay.example/path.onion'",
+            "Connected to 'ws://[::1]:8080/path.onion'",
             "Connected to 'wss://foo.onion.example.com'",
             "Entry 1 of relays.onion must have a .onion host",
             "host=foo.onion.example.com",
@@ -654,6 +649,7 @@ mod tests {
             assert!(matches!(output, Cow::Borrowed(_)), "{clean} -> {output}");
             assert_eq!(output, clean);
         }
+        assert!(!is_bare_onion_host("a.onion\u{212A}xxxx"));
 
         for (input, expected) in [
             (
@@ -692,6 +688,29 @@ mod tests {
                 "relays=[ws://a.onion/path, wss://b.onion/path]",
                 "relays=[ws://[REDACTED-ONION], wss://[REDACTED-ONION]]",
             ),
+            (
+                "dialing <secret.onion> and hosts=first.onion;second.onion",
+                "dialing <[REDACTED-ONION]> and hosts=[REDACTED-ONION];[REDACTED-ONION]",
+            ),
+            (
+                "ws://secret.onion:8080: timed out",
+                "ws://[REDACTED-ONION]: timed out",
+            ),
+            (
+                "failed to reach ws://secret.onion:8080.",
+                "failed to reach ws://[REDACTED-ONION].",
+            ),
+            (
+                "ws://secret.onion; retrying",
+                "ws://[REDACTED-ONION]; retrying",
+            ),
+            ("tcp://secret.onion:80", "tcp://[REDACTED-ONION]"),
+            (
+                r#"{"msg":"line1\nsecret.onion\tother.onion"}"#,
+                r#"{"msg":"line1\n[REDACTED-ONION]\t[REDACTED-ONION]"}"#,
+            ),
+            // Unicode Kelvin sign U+212A must not panic under case-insensitive matching.
+            ("a.onion\u{212A}xxxx", "[REDACTED-ONION]\u{212A}xxxx"),
         ] {
             let output = redact_onion_in_text(input);
             assert_eq!(output, expected, "{input}");

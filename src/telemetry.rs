@@ -1406,11 +1406,24 @@ mod tests {
                 target: "nostr_sdk::relay::inner",
                 "Connected to 'wss://relay.example/path.onion'"
             );
+            // Relay-controlled close reason containing Unicode Kelvin sign U+212A
+            // and JSON-escaped newline before an onion host must never panic or
+            // emit invalid JSON in either console format.
+            tracing::info!(
+                target: "nostr_sdk::relay::inner",
+                code = 1000u16,
+                reason = "a.onion\u{212A}xxxx\nsecretclose123456.onion",
+                "Connection closed by peer."
+            );
 
             drop(_guard);
             let output = std::fs::read_to_string(file.path()).unwrap();
             assert!(!output.contains("secretdep123456"), "{format:?}:\n{output}");
             assert!(!output.contains("secretdep789012"), "{format:?}:\n{output}");
+            assert!(
+                !output.contains("secretclose123456"),
+                "{format:?}:\n{output}"
+            );
             assert!(
                 output.contains("ws://[REDACTED-ONION]"),
                 "{format:?}:\n{output}"
@@ -1429,7 +1442,7 @@ mod tests {
             );
             if format == crate::config::LogFormat::Json {
                 let lines: Vec<&str> = output.lines().collect();
-                assert_eq!(lines.len(), 4, "{output}");
+                assert_eq!(lines.len(), 5, "{output}");
                 for line in lines {
                     serde_json::from_str::<serde_json::Value>(line)
                         .unwrap_or_else(|e| panic!("invalid JSON line ({e}): {line}"));
